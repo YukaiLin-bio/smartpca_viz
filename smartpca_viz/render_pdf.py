@@ -459,6 +459,7 @@ def generate_report_pdf_reportlab(
             config,
             project,
             png_path=tmp_png,
+            emit_svg=False,
         )
 
         doc = SimpleDocTemplate(

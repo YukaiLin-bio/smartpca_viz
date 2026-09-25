@@ -260,12 +260,17 @@ def generate_publication_pdf_matplotlib(
     config: dict[str, Any],
     project: str,
     png_path: Path | None = None,
+    emit_svg: bool = True,
 ) -> bool:
     """Generate publication-quality PDF using matplotlib. Returns True if successful.
 
     Supports two styles via config['pdf_style']:
     - 'sci' : standard scientific (default)
     - 'nature' : Nature-grade output
+
+    ``emit_svg=False`` suppresses the ``.svg`` sidecar that is otherwise written
+    next to ``path``; the report renders this figure into a throwaway path and
+    must not leave a hidden stray behind in the output directory.
     """
     if not HAS_MATPLOTLIB:
         return False
@@ -680,7 +685,7 @@ def generate_publication_pdf_matplotlib(
     with PdfPages(path) as pdf_pages:
         pdf_pages.savefig(fig, dpi=600 if is_nature else 300)
     # SVG export for editable vector graphics
-    if is_nature and config.get("publication_output_svg", True):
+    if emit_svg and is_nature and config.get("publication_output_svg", True):
         svg_path = path.with_suffix(".svg")
         fig.savefig(svg_path, dpi=300, bbox_inches="tight",
                     facecolor="white", edgecolor="none",

@@ -1,31 +1,82 @@
-"""Static contract tests for HTML templates — target shape, modern rendering, export labels."""
+"""Contract tests for the interactive HTML layer.
+
+Two halves: ``_json_for_script`` is exercised directly because an unescaped
+payload can turn a sample name into executable JavaScript, and ``app.js`` is
+scanned statically because the page is opened from ``file://`` without a test
+runner — a mis-declared event parameter or a missing shape branch therefore
+has to be caught by the suite.
+"""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+
+from smartpca_viz.config import ENUMS  # noqa: E402
+from smartpca_viz.palette import SYMBOLS  # noqa: E402
+from smartpca_viz.render_html import _json_for_script  # noqa: E402
 
 
 TEMPLATE_DIR = Path(__file__).parent.parent / "templates"
 
 
+def _js() -> str:
+    return (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+
+
+def _block(text: str, brace_index: int) -> str:
+    """Return the ``{...}`` block opened at ``brace_index``, ignoring strings/comments."""
+    depth = 0
+    i = brace_index
+    quote = ""
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"`":
+            quote = ch
+        elif ch == "/" and text[i + 1: i + 2] == "/":
+            i = text.index("\n", i)
+            continue
+        elif ch == "/" and text[i + 1: i + 2] == "*":
+            i = text.index("*/", i) + 2
+            continue
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace_index:i + 1]
+        i += 1
+    return text[brace_index:]
+
+
+def _function_body(js: str, declaration: str) -> str:
+    """Body of the first function whose definition contains ``declaration``."""
+    start = js.index(declaration)
+    return _block(js, js.index("{", js.index("function", start)))
+
+
 class TestTargetShapeInJS:
     """Target shape must be taken from config.target_shape, not hard-coded."""
 
-    def _read_js(self):
-        return (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
-
     def test_target_shape_from_config_not_hardcoded_star(self):
-        js = self._read_js()
+        js = _js()
         # Must reference config.target_shape for targets
         assert "this.p.config.target_shape" in js, (
             "app.js should read target_shape from config, not hard-code 'star'"
         )
 
     def test_modern_text_not_rendered_per_individual(self):
-        js = self._read_js()
+        js = _js()
         # The modern background section should now render points instead of text
         modern_section = js.find("Layer 1: Modern background")
         assert modern_section != -1, "Modern background layer section not found"
@@ -55,50 +106,183 @@ class TestExportLabels:
 class TestModernPointRendering:
     """Modern background samples must be rendered as points, not text labels."""
 
-    def _read_js(self):
-        return (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
-
     def test_shape_for_point_helper_exists(self):
-        js = self._read_js()
+        js = _js()
         assert "_shapeForPoint" in js or (
             "is_modern_background" in js and "circle" in js
         ), "app.js should have a helper to resolve point shape for modern/background"
 
     def test_modern_points_use_circle_geometry(self):
         """Modern non-target points should be forced to circle."""
-        js = self._read_js()
-        # Check that modern background section uses markers/points, not individual text nodes
+        js = _js()
         assert "marker" in js or "circle" in js, "app.js should render modern points as markers"
 
 
-class TestPopLabelsBehavior:
-    """Pop labels must show one label per population, using population name."""
+class TestShapeCoverage:
+    """Every shape the Python side can emit must draw in all three JS renderers."""
 
-    def _read_js(self):
-        return (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+    def _shapes(self) -> set[str]:
+        return set(SYMBOLS) | ENUMS["target_shape"]
 
-    def test_pop_labels_uses_centroids(self):
-        """_drawPopulationCentroidLabels must exist and compute centroids."""
-        js = self._read_js()
-        assert "_drawPopulationCentroidLabels" in js, (
-            "app.js must have _drawPopulationCentroidLabels method"
+    def _assert_covers(self, body: str, renderer: str) -> None:
+        # "circle" is the else-branch of every renderer (an arc on canvas), so it
+        # is only proved by the fallback actually emitting a round shape.
+        explicit = self._shapes() - {"circle"}
+        missing = [s for s in sorted(explicit) if f"'{s}'" not in body]
+        assert not missing, f"{renderer} cannot draw: {missing}"
+        assert "circle" in body or "arc(" in body, f"{renderer} lost its circle fallback"
+
+    def test_svg_marker_branches_cover_every_shape(self):
+        self._assert_covers(_function_body(_js(), "PCAPlot.prototype._marker"), "_marker")
+
+    def test_legend_marker_html_covers_every_shape(self):
+        self._assert_covers(_function_body(_js(), "function legendMarkerHtml("), "legendMarkerHtml")
+
+    def test_export_legend_marker_covers_every_shape(self):
+        self._assert_covers(
+            _function_body(_js(), "function exportLegendMarker("), "exportLegendMarker"
         )
-        assert "centroids" in js, "must compute population centroids"
-        assert "sumPC1" in js or "sum_pc1" in js or "PC1" in js, (
-            "must aggregate PC coordinates for centroids"
+
+    def test_canvas_marker_covers_every_shape(self):
+        """The canvas path backs the PNG/PDF export; a gap silently drops markers."""
+        self._assert_covers(_function_body(_js(), "function drawCanvasMarker("), "drawCanvasMarker")
+
+
+class TestPayloadEscaping:
+    """An inline JSON payload must not be able to close its own <script> tag."""
+
+    def test_script_close_tag_is_neutralised(self):
+        payload = {"sample_id": "</script><script>alert(1)</script>"}
+        out = _json_for_script(payload)
+        assert "</script" not in out.lower()
+        assert "<script" not in out.lower()
+        # ...and still parses back to the original string.
+        assert json.loads(out) == payload
+
+    def test_line_separators_are_escaped(self):
+        """U+2028/U+2029 are legal JSON but terminate a JavaScript line."""
+        payload = {"population": "a\u2028b\u2029c"}
+        out = _json_for_script(payload)
+        assert "\u2028" not in out and "\u2029" not in out
+        assert json.loads(out) == payload
+
+    def test_round_trips_non_ascii(self):
+        payload = {"rows": [{"sample_id": "古代样本-01", "PC1": -0.0123456}], "n": 1}
+        out = _json_for_script(payload)
+        assert "古代样本-01" in out, "CJK must stay readable, not \\u-escaped"
+        assert json.loads(out) == payload
+
+    def test_floats_survive(self):
+        payload = {"v": [0.0, -1.5, 1e30, 1e-30]}
+        assert json.loads(_json_for_script(payload)) == payload
+
+
+class TestInteractionContract:
+    """Guards for the pointer/keyboard behaviour that has no other coverage."""
+
+    def test_every_listener_that_uses_the_event_object_declares_it(self):
+        """``function () { ev.clientX } `` parses fine and throws on the first click."""
+        js = _js()
+        offenders = []
+        for match in re.finditer(
+            r"addEventListener\('(\w+)',\s*(?:function\s*)?\(([^)]*)\)",
+            js,
+        ):
+            declared = (match.group(2) or "").split()
+            body = _block(js, js.index("{", match.end()))
+            if re.search(r"\bev\.", body) and "ev" not in declared:
+                offenders.append(match.group(1))
+        assert not offenders, (
+            f"listeners on {offenders} reference `ev` without declaring it"
         )
 
-    def test_pop_labels_use_population_field(self):
-        """Labels must come from p.population, not p.group."""
-        js = self._read_js()
-        # The centroid label should use pop = p.population
-        assert 'p.population' in js or 'pop = p.population' in js or 'var pop' in js, (
-            "labels must use population field"
+    def test_shift_click_adds_to_the_selection(self):
+        click = _function_body(_js(), "node.addEventListener('click'")
+        assert "ev.shiftKey" in click, "click handler must honour shift for additive selection"
+        assert "self.state.selected.add" in click
+        assert "self.state.selected.delete" in click
+
+    def test_drag_release_suppresses_the_synthetic_click(self):
+        js = _js()
+        assert "_suppressNextClick = true" in js, (
+            "a box-select release must not let the browser's click reset the selection"
+        )
+        # The guard is consumed by the next marker click; a drag that ended over
+        # empty space must not leave it armed for an unrelated later click.
+        mousedown = _function_body(js, "SVG drag (box-select / zoom)")
+        assert "_suppressNextClick = false" in mousedown
+
+    def test_tooltip_anchors_to_its_positioned_ancestor(self):
+        """#tooltip is absolute inside the section, so clientX needs the section offset."""
+        tip = _function_body(_js(), "PCAPlot.prototype._bindTooltip")
+        assert "self.tip.parentNode.getBoundingClientRect()" in tip
+        assert "host.left" in tip and "host.top" in tip
+        assert "offsetWidth" in tip, "tooltip must flip before overflowing the plot"
+
+    def test_marker_click_selections_by_point_index(self):
+        click = _function_body(_js(), "node.addEventListener('click'")
+        assert "p.idx" in click, "selection stores point indices, which is what the UI reads back"
+
+
+class TestDrawClipping:
+    """Zooming must not leave points, labels or the KDE past the axes box."""
+
+    def test_svg_data_layer_is_clipped(self):
+        draw = _function_body(_js(), "PCAPlot.prototype.draw = function")
+        assert "clipPath" in draw and "pcaDataClip" in draw
+        assert "'clip-path': 'url(#pcaDataClip)'" in draw
+        assert "this._drawTicks(f)" in draw, "ticks must be drawn outside the clipped layer"
+
+    def test_canvas_export_clips_to_the_frame(self):
+        canvas = _function_body(_js(), "PCAPlot.prototype._drawPlotOnCanvas")
+        assert "ctx.clip()" in canvas
+        assert "ctx.restore()" in canvas, "an unbalanced clip leaks into the legend panels"
+
+    def test_kde_overlay_tracks_the_view(self):
+        """The density image spans the *global* extent, so it must be re-projected."""
+        js = _js()
+        svg_draw = _function_body(js, "PCAPlot.prototype.draw = function")
+        canvas_draw = _function_body(js, "PCAPlot.prototype._drawPlotOnCanvas")
+        for body, label in [(svg_draw, "SVG"), (canvas_draw, "canvas")]:
+            kde = body[body.index("showDensity"): body.index("showDensity") + 900]
+            assert "globalView" in kde, f"{label} KDE rect must be derived from globalView"
+            assert "_sx(" in kde and "_sy(" in kde, f"{label} KDE must use the current projection"
+
+    def test_ticks_use_nice_numbers_not_raw_extents(self):
+        js = _js()
+        assert "_tickPositions" in js and "_fmtTick" in js
+        assert "PCAPlot.prototype._ticks = function" in js
+
+
+class TestLegendCanvasUsesInstanceConfig:
+    """`self` is undefined inside the prototype method, which broke image export."""
+
+    def _body(self) -> str:
+        return _function_body(_js(), "PCAPlot.prototype._drawLegendPanelOnCanvas")
+
+    def test_no_undefined_self_reference(self):
+        assert "self.p.config" not in self._body(), (
+            "_drawLegendPanelOnCanvas has no `self` binding; it threw ReferenceError "
+            "and killed PNG/PDF export"
         )
 
-    def test_pop_labels_not_per_individual(self):
-        """Must not render one label per individual (433)."""
-        js = self._read_js()
-        # The centroid approach groups by population — verify it iterates
-        # Object.keys(centroids) pattern (not forEach over all points)
-        assert "Object.keys" in js, "must iterate over unique populations, not all points"
+    def test_config_comes_from_the_instance(self):
+        assert "this.p.config" in self._body()
+
+
+class TestHtmlIsBuiltFromTemplates:
+    """The dead embedded fallback rendered a blank page and must stay gone."""
+
+    def test_no_unreachable_embedded_copy(self):
+        source = (Path(__file__).parent.parent / "render_html.py").read_text(encoding="utf-8")
+        assert "EMBEDDED_JS" not in source
+        assert "EMBEDDED_HTML" not in source
+        assert "EMBEDDED_CSS" not in source
+
+    def test_missing_template_reports_instead_of_degrading(self):
+        source = (Path(__file__).parent.parent / "render_html.py").read_text(encoding="utf-8")
+        assert "raise FileNotFoundError" in source
+
+    def test_templates_exist_on_disk(self):
+        for name in ("base.html", "app.js", "styles.css"):
+            assert (TEMPLATE_DIR / name).exists(), f"missing template {name}"

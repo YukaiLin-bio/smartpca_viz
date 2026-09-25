@@ -316,6 +316,10 @@
 
     // Build initial view
     this.state.view = this._ext();
+    // The KDE overlay is rendered over the full-data extent, so it has to be
+    // positioned from these data coordinates rather than the current frame;
+    // otherwise zooming left the density sitting still while points moved.
+    this.state.globalView = this.state.view;
 
     // Bind events
     this._bindEvents();
@@ -523,6 +527,19 @@
       });
       for (var k in attrs) star.setAttribute(k, attrs[k]);
       g.appendChild(star);
+    } else if (shape === 'pentagon' || shape === 'hexagon') {
+      // The legend helpers draw these; the plot used to fall through to the
+      // circle branch, so a population's legend symbol and its points disagreed.
+      var n = shape === 'pentagon' ? 5 : 6;
+      var polyPts = [];
+      for (var i = 0; i < n; i++) {
+        var ang = -Math.PI / 2 + i * 2 * Math.PI / n;
+        polyPts.push((x + Math.cos(ang) * r * 1.15) + ','
+          + (y + Math.sin(ang) * r * 1.15));
+      }
+      var poly = this._el('polygon', { points: polyPts.join(' ') });
+      for (var k in attrs) poly.setAttribute(k, attrs[k]);
+      g.appendChild(poly);
     } else if (shape === 'cross') {
       var path = this._el('path', {
         d: 'M' + x + ',' + (y - r) + 'L' + x + ',' + (y + r)
@@ -568,20 +585,36 @@
   PCAPlot.prototype._bindTooltip = function (node, p) {
     var self = this;
     node.addEventListener('mousemove', function (ev) {
-      self.tip.style.display = 'block';
-      self.tip.style.left = (ev.clientX + 12) + 'px';
-      self.tip.style.top = (ev.clientY + 12) + 'px';
       self.tip.innerHTML = '<b>' + esc(p.sample_id) + '</b><br>'
         + 'population: ' + esc(p.population) + '<br>'
         + 'group: ' + esc(p.group) + '<br>'
         + 'PC1: ' + (+p.PC1).toFixed(5) + '<br>'
         + 'PC2: ' + (+p.PC2).toFixed(5);
+      self.tip.style.display = 'block';
+      // #tooltip is position:absolute inside the <section>, so its origin is the
+      // section's box, not the viewport: clientX/clientY have to be offset by the
+      // section's own position or the tooltip trails the cursor by the sidebar width.
+      var host = self.tip.parentNode.getBoundingClientRect();
+      var x = ev.clientX - host.left + 12;
+      var y = ev.clientY - host.top + 12;
+      var tw = self.tip.offsetWidth, th = self.tip.offsetHeight;
+      if (x + tw > host.width - 4) x = ev.clientX - host.left - tw - 12;
+      if (y + th > host.height - 4) y = ev.clientY - host.top - th - 12;
+      self.tip.style.left = Math.max(2, x) + 'px';
+      self.tip.style.top = Math.max(2, y) + 'px';
     });
     node.addEventListener('mouseleave', function () {
       self.tip.style.display = 'none';
     });
-    node.addEventListener('click', function () {
-      self.state.selected = new Set([p.idx]);
+    node.addEventListener('click', function (ev) {
+      // A click that ends a box-select drag must not throw the selection away.
+      if (self._suppressNextClick) { self._suppressNextClick = false; return; }
+      if (ev.shiftKey) {
+        if (self.state.selected.has(p.idx)) self.state.selected.delete(p.idx);
+        else self.state.selected.add(p.idx);
+      } else {
+        self.state.selected = new Set([p.idx]);
+      }
       self.draw();
     });
   };
@@ -602,12 +635,33 @@
       x: 0, y: 0, width: w, height: h, fill: 'white'
     }));
 
-    // KDE heatmap overlay
+    // Everything data-driven is clipped to the axes box. Without it, points,
+    // labels and the density overlay spilled over the frame and the axis labels
+    // as soon as the view was zoomed or panned.
+    var defs = this._el('defs', {});
+    var clip = this._el('clipPath', { id: 'pcaDataClip' });
+    clip.appendChild(this._el('rect', {
+      x: f.left, y: f.top, width: f.right - f.left, height: f.bottom - f.top
+    }));
+    defs.appendChild(clip);
+    this.svg.appendChild(defs);
+
+    // Gridlines and tick text go under the data, so they are drawn before the
+    // clipped layer exists.
+    this._drawTicks(f);
+
+    var layer = this._el('g', { 'clip-path': 'url(#pcaDataClip)' });
+    this.svg.appendChild(layer);
+
+    // KDE heatmap overlay, placed in data coordinates so it tracks the view
     if (this.state.showDensity && this.p.kdeImage) {
-      this.svg.appendChild(this._el('image', {
+      var gv = this.state.globalView;
+      var kx0 = this._sx(gv.minX), kx1 = this._sx(gv.maxX);
+      var ky0 = this._sy(gv.maxY), ky1 = this._sy(gv.minY);
+      layer.appendChild(this._el('image', {
         href: 'data:image/png;base64,' + this.p.kdeImage,
-        x: f.left, y: f.top,
-        width: f.right - f.left, height: f.bottom - f.top,
+        x: kx0, y: ky0,
+        width: Math.max(1, kx1 - kx0), height: Math.max(1, ky1 - ky0),
         preserveAspectRatio: 'none'
       }));
     }
@@ -650,12 +704,12 @@
         var r = self._pointRadius(p);
         var m = self._marker(p, x, y, r);
         self._bindTooltip(m, p);
-        self.svg.appendChild(m);
+        layer.appendChild(m);
       });
     }
 
     // Population centroid labels (one per modern population)
-    this._drawPopulationCentroidLabels();
+    this._drawPopulationCentroidLabels(layer);
 
     // Layer 2: Non-target, non-modern points
     this.p.points.forEach(function (p) {
@@ -667,8 +721,8 @@
       var r = self._pointRadius(p);
       var m = self._marker(p, x, y, r);
       self._bindTooltip(m, p);
-      self.svg.appendChild(m);
-      self._drawPointLabelSvg(p, x, y, r, false);
+      layer.appendChild(m);
+      self._drawPointLabelSvg(p, x, y, r, false, layer);
     });
 
     // Layer 3: Target points
@@ -680,7 +734,7 @@
       var r = self._targetRadius();
       var m = self._marker(p, x, y, r);
       self._bindTooltip(m, p);
-      self.svg.appendChild(m);
+      layer.appendChild(m);
       if (self.state.showTargetLabels) {
         var t = self._el('text', {
           x: x + 9, y: y - 9,
@@ -688,9 +742,9 @@
           'font-size': 12, 'font-weight': '700', fill: '#111'
         });
         t.textContent = p.target_label || p.sample_id;
-        self.svg.appendChild(t);
+        layer.appendChild(t);
       }
-      self._drawPointLabelSvg(p, x, y, r, true);
+      self._drawPointLabelSvg(p, x, y, r, true, layer);
     });
 
     // Selection circles
@@ -699,7 +753,7 @@
       selArr.forEach(function (idx) {
         var p = self.p.points[idx];
         if (!self._visible(p)) return;
-        self.svg.appendChild(self._el('circle', {
+        layer.appendChild(self._el('circle', {
           cx: self._sx(+p.PC1), cy: self._sy(+p.PC2),
           r: 10, fill: 'none', stroke: '#111', 'stroke-width': 1.5
         }));
@@ -710,7 +764,75 @@
     this._updateSelected();
   };
 
-  PCAPlot.prototype._drawPointLabelSvg = function (p, x, y, r, isTarget) {
+  PCAPlot.prototype._ticks = function (min, max) {
+    var span = max - min;
+    if (!(span > 0)) return [min];
+    var raw = span / 6;
+    var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+    var norm = raw / mag;
+    var step = (norm >= 5 ? 5 : norm >= 2 ? 2 : 1) * mag;
+    var out = [];
+    for (var v = Math.ceil(min / step) * step; v <= max + step * 1e-6; v += step) {
+      out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+    }
+    return out;
+  };
+
+  PCAPlot.prototype._fmtTick = function (v) {
+    var a = Math.abs(v);
+    if (a > 0 && (a >= 10000 || a < 0.01)) return v.toExponential(1);
+    return String(Math.round(v * 1000) / 1000);
+  };
+
+  PCAPlot.prototype._tickPositions = function () {
+    var v = this.state.view;
+    return { xs: this._ticks(v.minX, v.maxX), ys: this._ticks(v.minY, v.maxY) };
+  };
+
+  PCAPlot.prototype._drawTicks = function (f) {
+    var self = this;
+    var pos = this._tickPositions();
+    pos.xs.forEach(function (t) {
+      var x = self._sx(t);
+      if (x < f.left - 0.5 || x > f.right + 0.5) return;
+      self.svg.appendChild(self._el('line', {
+        x1: x, y1: f.top, x2: x, y2: f.bottom,
+        stroke: '#e8edf2', 'stroke-width': 0.6
+      }));
+      self.svg.appendChild(self._el('line', {
+        x1: x, y1: f.bottom, x2: x, y2: f.bottom + 5,
+        stroke: '#1b252e', 'stroke-width': 1
+      }));
+      var label = self._el('text', {
+        x: x, y: f.bottom + 18, 'text-anchor': 'middle',
+        'font-family': 'Arial,Helvetica,sans-serif', 'font-size': 10,
+        fill: '#3d4b57'
+      });
+      label.textContent = self._fmtTick(t);
+      self.svg.appendChild(label);
+    });
+    pos.ys.forEach(function (t) {
+      var y = self._sy(t);
+      if (y < f.top - 0.5 || y > f.bottom + 0.5) return;
+      self.svg.appendChild(self._el('line', {
+        x1: f.left, y1: y, x2: f.right, y2: y,
+        stroke: '#e8edf2', 'stroke-width': 0.6
+      }));
+      self.svg.appendChild(self._el('line', {
+        x1: f.left - 5, y1: y, x2: f.left, y2: y,
+        stroke: '#1b252e', 'stroke-width': 1
+      }));
+      var label = self._el('text', {
+        x: f.left - 8, y: y + 3.5, 'text-anchor': 'end',
+        'font-family': 'Arial,Helvetica,sans-serif', 'font-size': 10,
+        fill: '#3d4b57'
+      });
+      label.textContent = self._fmtTick(t);
+      self.svg.appendChild(label);
+    });
+  };
+
+  PCAPlot.prototype._drawPointLabelSvg = function (p, x, y, r, isTarget, host) {
     var label = this._pointLabel(p);
     if (!label) return;
     var t = this._el('text', {
@@ -721,15 +843,16 @@
       opacity: this._dim(p) ? 0.2 : 0.95
     });
     t.textContent = label;
-    this.svg.appendChild(t);
+    (host || this.svg).appendChild(t);
   };
 
   /* ---------------------------------------------------------------
      Population centroid labels (one per modern population)
      --------------------------------------------------------------- */
 
-  PCAPlot.prototype._drawPopulationCentroidLabels = function () {
+  PCAPlot.prototype._drawPopulationCentroidLabels = function (host) {
     if (!this.state.modernBackground || !this.state.showPopLabels) return;
+    host = host || this.svg;
     var self = this;
     // Compute centroids per modern population
     var centroids = {};
@@ -755,7 +878,7 @@
         x1: cx, y1: cy, x2: lx, y2: ly,
         stroke: mutedColor(c.color), 'stroke-width': 0.4, opacity: 0.6
       });
-      self.svg.appendChild(line);
+      host.appendChild(line);
       var t = self._el('text', {
         x: lx + 3, y: ly + 3,
         'font-family': 'Arial,Helvetica,sans-serif',
@@ -764,7 +887,7 @@
         opacity: 0.82
       });
       t.textContent = pop;
-      self.svg.appendChild(t);
+      host.appendChild(t);
     });
   };
 
@@ -1210,6 +1333,9 @@
     var drag = null;
     this.svg.addEventListener('mousedown', function (ev) {
       if (ev.button !== 0) return;
+      // A previous drag may have left the guard set with no marker under the
+      // cursor to consume it; starting a new gesture invalidates it.
+      self._suppressNextClick = false;
       var r = self.svg.getBoundingClientRect();
       drag = {
         x0: ev.clientX - r.left,
@@ -1236,11 +1362,17 @@
 
     this.svg.addEventListener('mouseup', function (ev) {
       if (!drag) return;
+      if (drag.rect.parentNode) drag.rect.parentNode.removeChild(drag.rect);
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
       var y = ev.clientY - r.top;
       var x1 = Math.min(x, drag.x0), x2 = Math.max(x, drag.x0);
       var y1 = Math.min(y, drag.y0), y2 = Math.max(y, drag.y0);
+      // A drag that travelled is a selection gesture; the click event that the
+      // browser still fires on the marker under the cursor must not replace it.
+      if (Math.abs(x - drag.x0) > 3 || Math.abs(y - drag.y0) > 3) {
+        self._suppressNextClick = true;
+      }
       drag = null;
 
       if (self.state.zoomMode) {
@@ -1275,13 +1407,6 @@
 
     // ── Space+drag pan ──
     var panState = null;
-    this.svg.addEventListener('mousedown', function (ev) {
-      if (ev.button !== 0) return;
-      // Space key pressed → pan mode
-      if (ev.target && ev.target.id === 'plot' && (ev.target === document.activeElement || !document.activeElement || document.activeElement.tagName !== 'INPUT')) {
-        // Check space key via ev.originalEvent or key state
-      }
-    });
     // Track space key state
     this._spaceDown = false;
     document.addEventListener('keydown', function (ev) {
@@ -1477,11 +1602,59 @@
 
     var self = this;
 
-    // KDE heatmap overlay (canvas export)
+    // Gridlines and ticks, matching the on-screen SVG
+    var pos = this._tickPositions();
+    ctx.strokeStyle = '#e8edf2';
+    ctx.lineWidth = 0.6;
+    ctx.beginPath();
+    pos.xs.forEach(function (t) {
+      var x = self._sx(t);
+      if (x < f.left - 0.5 || x > f.right + 0.5) return;
+      ctx.moveTo(x, f.top); ctx.lineTo(x, f.bottom);
+    });
+    pos.ys.forEach(function (t) {
+      var y = self._sy(t);
+      if (y < f.top - 0.5 || y > f.bottom + 0.5) return;
+      ctx.moveTo(f.left, y); ctx.lineTo(f.right, y);
+    });
+    ctx.stroke();
+    ctx.strokeStyle = '#1b252e';
+    ctx.lineWidth = 1;
+    ctx.fillStyle = '#3d4b57';
+    ctx.font = '10px Arial, Helvetica, sans-serif';
+    ctx.beginPath();
+    pos.xs.forEach(function (t) {
+      var x = self._sx(t);
+      if (x < f.left - 0.5 || x > f.right + 0.5) return;
+      ctx.moveTo(x, f.bottom); ctx.lineTo(x, f.bottom + 5);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(self._fmtTick(t), x, f.bottom + 8);
+    });
+    pos.ys.forEach(function (t) {
+      var y = self._sy(t);
+      if (y < f.top - 0.5 || y > f.bottom + 0.5) return;
+      ctx.moveTo(f.left - 5, y); ctx.lineTo(f.left, y);
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(self._fmtTick(t), f.left - 8, y);
+    });
+    ctx.stroke();
+
+    // Clip to the axes box, as the SVG layer does
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(f.left, f.top, f.right - f.left, f.bottom - f.top);
+    ctx.clip();
+
+    // KDE heatmap overlay (canvas export), tracked to the current view
     if (this.state.showDensity && this._kdeCanvasImg && this._kdeCanvasImg.complete && this._kdeCanvasImg.naturalWidth > 0) {
+      var gv = this.state.globalView;
+      var kx0 = this._sx(gv.minX), kx1 = this._sx(gv.maxX);
+      var ky0 = this._sy(gv.maxY), ky1 = this._sy(gv.minY);
       try {
-        ctx.drawImage(this._kdeCanvasImg, f.left, f.top, f.right - f.left, f.bottom - f.top);
-      } catch(e) {}
+        ctx.drawImage(this._kdeCanvasImg, kx0, ky0, kx1 - kx0, ky1 - ky0);
+      } catch (e) {}
     }
 
     // Modern background as points (not text)
@@ -1539,6 +1712,8 @@
         ctx.stroke();
       });
     }
+
+    ctx.restore();   // undo the axes-box clip
   };
 
   PCAPlot.prototype._drawPointLabelCanvas = function (ctx, p, x, y, r) {
@@ -1583,12 +1758,12 @@
       ctx.fillText(group + ' (bg)', 28, 18);
     } else {
       var markerColor = target
-        ? (PAYLOAD.config.target_color || '#FFD400')
+        ? (this.p.config.target_color || '#FFD400')
         : color;
       drawCanvasMarker(ctx,
-        target ? (self.p.config.target_shape || 'star') : 'circle',
+        target ? (this.p.config.target_shape || 'star') : 'circle',
         14, 14, 5.5, markerColor,
-        target ? (PAYLOAD.config.target_outline_color || '#FF0000') : color,
+        target ? (this.p.config.target_outline_color || '#FF0000') : color,
         1, true);
       ctx.fillStyle = '#1b252e';
       ctx.font = 'bold 12px Arial, Helvetica, sans-serif';

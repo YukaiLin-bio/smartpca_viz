@@ -431,3 +431,39 @@ class TestLongLabelLegendLayout:
             assert gap > 0.05, (
                 f"Column gap too small: col at x={sorted_x[i]}, next at x={sorted_x[i+1]}, gap={gap:.2f}"
             )
+
+
+class TestReportLeavesNoTempFiles(TestRealRendering):
+    """The report renders into throwaway paths; nothing may survive in out_dir."""
+
+    def test_report_pdf_is_the_only_artifact(self, tmp_path):
+        from smartpca_viz.render_matplotlib import HAS_MATPLOTLIB
+        from smartpca_viz.render_pdf import HAS_REPORTLAB, generate_report_pdf
+
+        if not (HAS_MATPLOTLIB and HAS_REPORTLAB):
+            import pytest; pytest.skip("matplotlib and reportlab are both required")
+
+        rows = self._synthetic_rows()
+        config = default_config()
+        config["pdf_style"] = "nature"
+        config["modern_background"] = True
+        config["modern_groups"] = ["Grp3"]
+        config["publication_output_svg"] = True
+        styles = self._make_styles({"Grp1": "#D81B60", "Grp2": "#4477AA", "Grp3": "#6699CC"})
+
+        report = tmp_path / "report.pdf"
+        generate_report_pdf(
+            report, tmp_path / "plot.pdf", rows,
+            ["Grp1", "Grp2", "Grp3"], ["PopA", "PopB", "PopC", "PopD"],
+            styles, [1.0, 0.5, 0.2],
+            {"evec": Path("x.evec")}, [report], config, "t",
+            provenance={"renderer": "matplotlib"},
+        )
+
+        assert report.exists() and report.stat().st_size > 1000
+        # v2.0.0 leaked a hidden ".report_plot.tmp.svg" sidecar here: the report
+        # re-uses the publication renderer, which wrote its SVG next to whatever
+        # path it was handed.
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["report.pdf"], (
+            f"stray artifacts: {sorted(p.name for p in tmp_path.iterdir())}"
+        )

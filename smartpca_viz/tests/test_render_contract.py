@@ -723,3 +723,77 @@ class TestKdeSharedScale:
         assert shared.sum() < per_group.sum(), (
             "kde_shared_scale changed nothing in the rendered alpha"
         )
+
+
+class TestSciLegendDedup:
+    """The sci legend lists target populations once, matching the HTML legend."""
+
+    class _RecordingAxes:
+        transAxes = object()
+
+        def __init__(self):
+            self.texts: list[str] = []
+
+        def set_axis_off(self) -> None:
+            pass
+
+        def add_patch(self, patch: object) -> None:
+            pass
+
+        def scatter(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def text(self, x: float, y: float, label: str, **kwargs: object) -> None:
+            self.texts.append(label)
+
+    def _legend_texts(self, target_pops: list[str]) -> list[str]:
+        from smartpca_viz.render_matplotlib import (
+            HAS_MATPLOTLIB,
+            draw_population_legend_axes,
+        )
+
+        if not HAS_MATPLOTLIB:
+            pytest.skip("matplotlib is required")
+
+        rows = [
+            {"sample_id": "S1", "population": "PopA", "group": "Grp1",
+             "PC1": 0.0, "PC2": 0.0, "is_target": False,
+             "is_modern_background": False, "group_color": "#4477AA",
+             "target_label": ""},
+        ]
+        for i, pop in enumerate(target_pops):
+            rows.append({
+                "sample_id": f"T{i}", "population": pop, "group": "Grp1",
+                "PC1": 0.1 * i, "PC2": 0.1 * i, "is_target": True,
+                "is_modern_background": False, "group_color": "#4477AA",
+                "target_label": f"Ind{i}",
+            })
+
+        class Styles:
+            group_colors = {"Grp1": "#4477AA"}
+            population_symbols = {"PopA": "o", "PopT": "*", "PopX": "*", "PopY": "*"}
+
+        config = default_config()
+        config["target_shape"] = "star"
+        ax = self._RecordingAxes()
+        draw_population_legend_axes(
+            ax, rows, ["Grp1"], ["PopA"] + sorted(set(target_pops)), Styles(), config
+        )
+        return ax.texts
+
+    def test_targets_share_one_legend_row_per_population(self):
+        texts = self._legend_texts(["PopT"] * 47)
+        assert texts.count("PopT") == 1, (
+            "every target got its own legend row, so 47 samples from one "
+            "population printed the same label 47 times"
+        )
+        assert "Target" in texts
+
+    def test_dedup_groups_without_dropping_populations(self):
+        texts = self._legend_texts(["PopX", "PopY", "PopX", "PopX"])
+        assert texts.count("PopX") == 1
+        assert texts.count("PopY") == 1
+
+    def test_no_targets_means_no_target_block(self):
+        texts = self._legend_texts([])
+        assert "Target" not in texts

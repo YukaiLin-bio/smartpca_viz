@@ -881,8 +881,16 @@ def draw_population_legend_axes(
         target_color = config.get("target_color", "#D81B60")
         target_shape = config.get("target_shape", "star")
         entries.append(("__GROUP__", "Target", target_color, ""))
+        # One row per target population: labelling by population meant 47
+        # identical entries for a 47-sample cluster, which pushed the legend
+        # past its own height without adding information.
+        seen_pops: set[str] = set()
         for row in target_rows:
-            entries.append(("TARGET", row["population"], target_color, target_shape))
+            pop = row["population"]
+            if pop in seen_pops:
+                continue
+            seen_pops.add(pop)
+            entries.append(("TARGET", pop, target_color, target_shape))
 
     columns = 4
     rows_per_col = math.ceil(len(entries) / columns)

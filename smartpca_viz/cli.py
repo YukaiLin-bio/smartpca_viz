@@ -199,28 +199,35 @@ def main(argv: list[str] | None = None) -> int:
     warnings.extend(config_issues)
 
     # ── Parse inputs ─────────────────────────────────────────
-    pca_rows, evec_eigvals, evec_warnings = parse_evec(args.evec, num_pc=args.num_pc)
-    warnings.extend(evec_warnings)
-    if not pca_rows:
-        print("ERROR: No valid samples parsed from evec file. Aborting.", file=sys.stderr)
+    # A malformed metadata or targets file is a mistake in the user's input, so
+    # it ends the run with a one-line error; the parsers raise ValueError for
+    # it, and without this boundary that became a Python traceback.
+    try:
+        pca_rows, evec_eigvals, evec_warnings = parse_evec(args.evec, num_pc=args.num_pc)
+        warnings.extend(evec_warnings)
+        if not pca_rows:
+            print("ERROR: No valid samples parsed from evec file. Aborting.", file=sys.stderr)
+            return 1
+        info("Read evec file")
+
+        eval_eigvals, eval_source, eval_warnings = parse_eval(args.eval_path, args.evec)
+        warnings.extend(eval_warnings)
+
+        eigvals, eigenvalue_provenance, resolve_warnings = resolve_eigenvalues(
+            eval_eigvals, eval_source, evec_eigvals, config
+        )
+        warnings.extend(resolve_warnings)
+
+        metadata, pop_order, group_order, meta_warnings = parse_metadata(meta_path, args.meta_format)
+        warnings.extend(meta_warnings)
+        info("Read metadata")
+
+        targets, target_warnings = parse_targets(args.targets)
+        warnings.extend(target_warnings)
+        info("Read target samples")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    info("Read evec file")
-
-    eval_eigvals, eval_source, eval_warnings = parse_eval(args.eval_path, args.evec)
-    warnings.extend(eval_warnings)
-
-    eigvals, eigenvalue_provenance, resolve_warnings = resolve_eigenvalues(
-        eval_eigvals, eval_source, evec_eigvals, config
-    )
-    warnings.extend(resolve_warnings)
-
-    metadata, pop_order, group_order, meta_warnings = parse_metadata(meta_path, args.meta_format)
-    warnings.extend(meta_warnings)
-    info("Read metadata")
-
-    targets, target_warnings = parse_targets(args.targets)
-    warnings.extend(target_warnings)
-    info("Read target samples")
 
     # ── Preflight renderer availability ──────────────────────
     if config.get("pdf_style") == "nature":

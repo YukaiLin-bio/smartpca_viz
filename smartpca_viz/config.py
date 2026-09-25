@@ -75,10 +75,11 @@ def default_config() -> dict[str, Any]:
         "modern_label_mode": "none",
         "publication_target_label": True,
         "publication_output_svg": True,
-        # Nature style geometry
+        # Nature style geometry. pdf_nature_col_width is the *page* width
+        # (89 mm single column); the square plot fills what the legend leaves.
         "pdf_nature_col_width": 3.5,
-        "pdf_nature_legend_width": 2.2,
-        "pdf_nature_tight": True,
+        "pdf_nature_max_width": 7.09,
+        "pdf_nature_legend_max_rows": 8,
         # Density overlay
         "kde_shared_scale": True,
         "kde_grid_size": 400,
@@ -88,6 +89,44 @@ def default_config() -> dict[str, Any]:
 
 
 # ─── Loading ───────────────────────────────────────────────────────
+
+# Applied whenever pdf_style resolves to this style, for every key the user did
+# not set explicitly. Without it, `pdf_style: nature` in a config file kept the
+# sci palette (yellow targets with red outlines) and the 12 pt label size, so
+# the style only looked Nature-like.
+STYLE_PRESETS: dict[str, dict[str, Any]] = {
+    "nature": {
+        "pdf_nature_col_width": 3.5,
+        "point_size": 4.5,
+        "target_color": "#D81B60",
+        "target_outline_color": "#222222",
+        "target_size_multiplier": 1.2,
+        "target_label_fontsize": 8,
+        "label_targets": False,
+        "modern_background_color": "#B0B8C4",
+        "modern_background_alpha": 0.45,
+        "modern_background_size_multiplier": 2.5,
+        "modern_label_mode": "population",
+        "publication_target_label": True,
+    },
+    "sci": {},
+}
+
+
+def apply_style_preset(config: dict[str, Any], explicit_keys: set[str]) -> None:
+    """Fill in the pdf_style preset for keys the user did not set, in place.
+
+    The lookup is exact, like every other ``pdf_style == "nature"`` comparison in
+    the tool, so a misspelled style cannot style the figure while
+    ``validate_config`` still reports it as unknown.
+    """
+    preset = STYLE_PRESETS.get(str(config.get("pdf_style", "sci")))
+    if not preset:
+        return
+    for key, value in preset.items():
+        if key not in explicit_keys:
+            config[key] = value
+
 
 # Keys whose default is a list, so `key:` (null) becomes [] instead of crashing
 # every downstream `for ... in config[key]`.
@@ -114,6 +153,10 @@ def load_config(
     Unknown keys are kept (so a newer file still works with an older build) but
     reported, because a typo'd key otherwise silently changes the figure with no
     trace.
+
+    After the file is overlaid, the `pdf_style` preset fills every preset key the
+    file did not set, so a Nature config is Nature-styled without repeating the
+    palette in the file.
     """
     config = dict(base_config) if base_config is not None else default_config()
     warnings: list[str] = []
@@ -158,6 +201,7 @@ def load_config(
         return config, warnings
 
     known = set(default_config())
+    applied: set[str] = set()
     for key, value in loaded.items():
         if not isinstance(key, str):
             warnings.append(f"[config] {path.name}: ignoring non-string key {key!r}")
@@ -185,7 +229,9 @@ def load_config(
                 f"applied verbatim{suggestion}"
             )
         config[key] = value
+        applied.add(key)
 
+    apply_style_preset(config, applied)
     return config, warnings
 
 
@@ -256,7 +302,8 @@ POSITIVE_NUMBERS = (
     "pdf_combined_width_in",
     "pdf_combined_height_in",
     "pdf_nature_col_width",
-    "pdf_nature_legend_width",
+    "pdf_nature_max_width",
+    "pdf_nature_legend_max_rows",
     "pdf_dpi",
     "html_use_webgl_threshold",
     "kde_grid_size",

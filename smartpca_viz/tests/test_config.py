@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from smartpca_viz.config import (
+    STYLE_PRESETS,
+    apply_style_preset,
     default_config,
     is_hex_color,
     load_config,
@@ -136,6 +138,67 @@ class TestLoadConfig:
         cfg, _ = load_config(path)
         assert cfg["point_size"] == 3.0
         assert cfg["color_by"] == "population"
+
+
+class TestStylePreset:
+    """regression: `pdf_style: nature` in a file styled nothing but the axes."""
+
+    def test_nature_style_brings_the_palette(self, tmp_path):
+        cfg, warns = load_config(_write(tmp_path, "pdf_style: nature\n"))
+        assert warns == []
+        assert cfg["target_color"] == "#D81B60"
+        assert cfg["target_outline_color"] == "#222222"
+        assert cfg["target_label_fontsize"] == 8
+        assert cfg["modern_background_color"] == "#B0B8C4"
+        assert validate_config(cfg) == []
+
+    def test_sci_style_keeps_the_sci_defaults(self, tmp_path):
+        cfg, _ = load_config(_write(tmp_path, "pdf_style: sci\n"))
+        assert cfg["target_color"] == default_config()["target_color"]
+        assert cfg["point_size"] == default_config()["point_size"]
+
+    def test_explicit_key_beats_the_preset(self, tmp_path):
+        cfg, _ = load_config(
+            _write(tmp_path, "pdf_style: nature\ntarget_color: '#0000ff'\npoint_size: 9\n")
+        )
+        assert cfg["target_color"] == "#0000ff"
+        assert cfg["point_size"] == 9
+        # untouched keys still come from the preset
+        assert cfg["target_outline_color"] == "#222222"
+
+    def test_a_key_the_preset_does_not_own_is_untouched(self, tmp_path):
+        cfg, _ = load_config(_write(tmp_path, "pdf_style: nature\ncolor_by: population\n"))
+        assert cfg["color_by"] == "population"
+
+    def test_preset_only_uses_known_options(self):
+        known = set(default_config())
+        for style, preset in STYLE_PRESETS.items():
+            unknown = set(preset) - known
+            assert not unknown, f"{style}: {sorted(unknown)}"
+
+    def test_misspelled_style_gets_no_preset_and_is_reported(self, tmp_path):
+        cfg, _ = load_config(_write(tmp_path, "pdf_style: Nature\n"))
+        assert cfg["target_color"] == default_config()["target_color"]
+        assert any("pdf_style" in i for i in validate_config(cfg))
+
+    def test_preset_survives_the_written_config_round_trip(self, tmp_path):
+        cfg, _ = load_config(_write(tmp_path, "pdf_style: nature\n"))
+        written = tmp_path / "written.yaml"
+        write_yaml(written, cfg)
+        again, warns = load_config(written)
+        assert warns == []
+        assert again == cfg
+
+    def test_apply_style_preset_is_in_place(self):
+        cfg = default_config()
+        cfg["pdf_style"] = "nature"
+        apply_style_preset(cfg, set())
+        assert cfg["target_color"] == "#D81B60"
+        # an explicitly supplied key is left alone
+        cfg2 = default_config()
+        cfg2["pdf_style"] = "nature"
+        apply_style_preset(cfg2, {"target_color"})
+        assert cfg2["target_color"] == default_config()["target_color"]
 
 
 class TestWriteYaml:

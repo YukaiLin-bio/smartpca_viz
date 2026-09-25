@@ -125,7 +125,7 @@ def compute_kde_base64(rows: list[dict[str, Any]], config: dict[str, Any]) -> st
     from smartpca_viz.parser import bounds
 
     min_x, max_x, min_y, max_y = bounds(rows)
-    grid_size = 200
+    grid_size = max(20, int(config.get("kde_grid_size", 400)))
     xi = np.linspace(min_x, max_x, grid_size)
     yi = np.linspace(min_y, max_y, grid_size)
     X, Y = np.meshgrid(xi, yi)
@@ -133,6 +133,12 @@ def compute_kde_base64(rows: list[dict[str, Any]], config: dict[str, Any]) -> st
     # Render per-group KDE on a single figure
     fig, ax = plt.subplots(figsize=(grid_size / 100, grid_size / 100), dpi=100)
 
+    # Two passes so the alpha ramp can be scaled against the busiest population:
+    # normalizing every group by its own peak makes a sparse group look just as
+    # dense as a large one, which misreads as a claim about the samples.
+    shared_scale = bool(config.get("kde_shared_scale", True))
+    estimates: list[tuple[str, Any, Any]] = []
+    peak = 0.0
     for gname, gpoints in groups.items():
         if len(gpoints) < 5:
             continue
@@ -142,14 +148,18 @@ def compute_kde_base64(rows: list[dict[str, Any]], config: dict[str, Any]) -> st
 
         try:
             kde = stats.gaussian_kde([xs, ys], bw_method=0.25)
-            zi = kde([X.ravel(), Y.ravel()]).reshape(grid_size, grid_size)
+            zi = np.log1p(kde([X.ravel(), Y.ravel()]).reshape(grid_size, grid_size))
         except Exception as exc:
             print(f"WARNING: KDE failed for group {gname}: {exc}", file=sys.stderr)
             continue
 
-        # Log-transform
-        zi = np.log1p(zi)
-        zi = (zi - zi.min()) / (zi.max() - zi.min() + 1e-10)
+        estimates.append((gname, zi, gpoints))
+        if zi.size:
+            peak = max(peak, float(zi.max()))
+
+    for gname, zi, gpoints in estimates:
+        span = peak if shared_scale else float(zi.max())
+        zi = zi / (span + 1e-10)
 
         # Get group's muted color
         group_color = gpoints[0].get("group_color", "#6699CC")
@@ -169,6 +179,10 @@ def compute_kde_base64(rows: list[dict[str, Any]], config: dict[str, Any]) -> st
             origin="lower",
             cmap=cmap,
             aspect="auto",
+            # Same reason as in the axes renderer: an unstated range lets imshow
+            # rescale each group to its own peak, cancelling the shared scale.
+            vmin=0.0,
+            vmax=1.0,
         )
 
     ax.set_xlim(min_x, max_x)

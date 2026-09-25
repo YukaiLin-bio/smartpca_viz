@@ -20,7 +20,6 @@ from smartpca_viz.parser import (
 )
 from smartpca_viz.render_matplotlib import (
     generate_publication_pdf_matplotlib,
-    MARKER_MAP,
     HAS_MATPLOTLIB,
 )
 
@@ -191,29 +190,34 @@ def generate_publication_pdf(
     eigvals: list[float],
     config: dict[str, Any],
     project: str,
+    raster_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Generate publication-quality PDF.
 
-    Returns a provenance dict with keys: renderer, fallback_reason.
+    Returns a provenance dict with keys: renderer, fallback_reason, and the
+    layout metrics of the figure that was drawn.
     For Nature style, only Matplotlib is accepted.
     """
     style = str(config.get("pdf_style", "sci")).lower()
+    metrics: dict[str, Any] = {}
 
     # Nature style: Matplotlib only
     if style == "nature":
         if not generate_publication_pdf_matplotlib(
-            path, rows, group_order, pop_order, styles, eigvals, config, project
+            path, rows, group_order, pop_order, styles, eigvals, config, project,
+            raster_paths=raster_paths, metrics=metrics,
         ):
             raise RuntimeError(
                 "Nature publication output requires Matplotlib; no PDF was written"
             )
-        return {"renderer": "matplotlib", "fallback_reason": None}
+        return {"renderer": "matplotlib", "fallback_reason": None, **metrics}
 
     # Non-Nature: try Matplotlib, fall back to SimplePDF draft
     if generate_publication_pdf_matplotlib(
-        path, rows, group_order, pop_order, styles, eigvals, config, project
+        path, rows, group_order, pop_order, styles, eigvals, config, project,
+        raster_paths=raster_paths, metrics=metrics,
     ):
-        return {"renderer": "matplotlib", "fallback_reason": None}
+        return {"renderer": "matplotlib", "fallback_reason": None, **metrics}
 
     # Draft-only fallback: SimplePDF (only when publication_renderer == "simplepdf-draft")
     if config.get("publication_renderer") != "simplepdf-draft":
@@ -405,7 +409,16 @@ try:
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.lib.units import inch
-    from reportlab.platypus import Image, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import (
+        Image,
+        KeepTogether,
+        PageBreak,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
 
     HAS_REPORTLAB = True
 except ImportError:
@@ -449,6 +462,7 @@ def generate_report_pdf_reportlab(
         # reuse the real Styles object and eigenvalues. v2.0.0 passed a plain dict
         # here, which raised AttributeError inside the renderer and was swallowed,
         # so every report degraded to the draft plot with bare "PC1"/"PC2" axes.
+        plot_metrics: dict[str, Any] = {}
         generate_publication_pdf_matplotlib(
             tmp_pdf,
             rows,
@@ -460,6 +474,7 @@ def generate_report_pdf_reportlab(
             project,
             png_path=tmp_png,
             emit_svg=False,
+            metrics=plot_metrics,
         )
 
         doc = SimpleDocTemplate(
@@ -504,9 +519,35 @@ def generate_report_pdf_reportlab(
         story.append(Spacer(1, 0.14 * inch))
 
         if tmp_png and tmp_png.exists() and tmp_png.stat().st_size > 0:
-            story.append(Paragraph("PC1 vs PC2 plot", pdf_styles["Heading2"]))
+            # Fit the figure to the page at its own aspect ratio. The fixed
+            # 6.6x5.2 in box used to shrink a 116x162 mm Nature figure to 63% of
+            # the page, which is where the report lost its readability.
+            avail_w = A4[0] - 72
+            avail_h = A4[1] - 72 - 1.0 * inch
+            w_mm = plot_metrics.get("figure_width_mm")
+            h_mm = plot_metrics.get("figure_height_mm")
+            if w_mm and h_mm:
+                fit = min(avail_w / w_mm, avail_h / h_mm)
+                box_w, box_h = w_mm * fit, h_mm * fit
+            else:
+                box_w, box_h = avail_w, avail_h
+            caption = (
+                f"Publication figure, rendered at {w_mm} x {h_mm} mm "
+                f"({plot_metrics.get('raster_dpi', 300):g} dpi in the bitmaps); "
+                "the PDF copy in this run's output keeps the vector text."
+                if w_mm and h_mm and str(config.get("pdf_style", "sci")).lower() == "nature"
+                else "Publication figure."
+            )
             story.append(
-                Image(str(tmp_png), width=6.6 * inch, height=5.2 * inch, kind="proportional")
+                KeepTogether(
+                    [
+                        Paragraph("PC1 vs PC2 plot", pdf_styles["Heading2"]),
+                        Spacer(1, 0.06 * inch),
+                        Image(str(tmp_png), width=box_w, height=box_h, kind="proportional"),
+                        Spacer(1, 0.06 * inch),
+                        Paragraph(caption, pdf_styles["Normal"]),
+                    ]
+                )
             )
 
         story.append(PageBreak())

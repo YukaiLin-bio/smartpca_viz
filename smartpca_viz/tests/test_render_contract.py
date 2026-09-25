@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import sys
+
+import pytest
+
+# PIL is only needed by the bitmap contracts; those tests skip without it.
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover
+    Image = None
 
 # Ensure smartpca_viz is importable
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
@@ -466,4 +475,251 @@ class TestReportLeavesNoTempFiles(TestRealRendering):
         # path it was handed.
         assert sorted(p.name for p in tmp_path.iterdir()) == ["report.pdf"], (
             f"stray artifacts: {sorted(p.name for p in tmp_path.iterdir())}"
+        )
+
+
+class TestRasterExportMatchesVector(TestRealRendering):
+    """Bitmaps must keep the page the PDF was laid out on, at the stated dpi."""
+
+    def _render(self, tmp_path, formats=("png", "tiff"), **overrides):
+        from smartpca_viz.render_matplotlib import (
+            HAS_MATPLOTLIB,
+            generate_publication_pdf_matplotlib,
+        )
+
+        if not HAS_MATPLOTLIB:
+            import pytest
+
+            pytest.skip("matplotlib is required")
+
+        config = default_config()
+        config["pdf_style"] = "nature"
+        config["modern_background"] = True
+        config["modern_groups"] = ["Grp3"]
+        config["modern_label_mode"] = "none"
+        config["publication_output_svg"] = False
+        config.update(overrides)
+
+        rasters = [tmp_path / f"plot.{fmt}" for fmt in formats]
+        metrics: dict[str, object] = {}
+        ok = generate_publication_pdf_matplotlib(
+            tmp_path / "plot.pdf",
+            self._synthetic_rows(),
+            ["Grp1", "Grp2", "Grp3"],
+            ["PopA", "PopB", "PopC", "PopD"],
+            self._make_styles({"Grp1": "#D81B60", "Grp2": "#4477AA", "Grp3": "#6699CC"}),
+            [1.0, 0.5, 0.2],
+            config,
+            "t",
+            raster_paths=rasters,
+            metrics=metrics,
+        )
+        assert ok is True
+        return metrics, rasters
+
+    def test_every_format_measures_the_same_page(self, tmp_path):
+        import struct
+
+        if Image is None:
+            pytest.skip("Pillow is required to read the bitmaps")
+
+        metrics, rasters = self._render(tmp_path)
+        pdf = (tmp_path / "plot.pdf").read_bytes()
+        box = re.search(rb"/MediaBox \[\s*[\d.]+ [\d.]+ ([\d.]+) ([\d.]+)\s*\]", pdf)
+        assert box, "no MediaBox found"
+        pdf_w_mm = float(box.group(1)) * 25.4 / 72
+        pdf_h_mm = float(box.group(2)) * 25.4 / 72
+
+        assert metrics["figure_width_mm"] == pytest.approx(pdf_w_mm, abs=0.1)
+        assert metrics["figure_height_mm"] == pytest.approx(pdf_h_mm, abs=0.1)
+        assert metrics["raster_dpi"] == 600
+
+        png = (tmp_path / "plot.png").read_bytes()
+        px_w, px_h = struct.unpack(">II", png[16:24])
+        assert px_w / 600 * 25.4 == pytest.approx(pdf_w_mm, abs=0.5)
+        assert px_h / 600 * 25.4 == pytest.approx(pdf_h_mm, abs=0.5)
+
+        tiff = Image.open(tmp_path / "plot.tiff")
+        assert tiff.size == (px_w, px_h)
+        assert tiff.info["dpi"] == (600.0, 600.0)
+        assert [Path(p).name for p in rasters] == ["plot.png", "plot.tiff"]
+
+    def test_tiff_carries_no_alpha_channel(self, tmp_path):
+        if Image is None:
+            pytest.skip("Pillow is required to read the TIFF")
+
+        self._render(tmp_path)
+        # Submission portals reject TIFFs with an alpha layer; the figure is
+        # painted on opaque white, so flattening it loses nothing.
+        assert Image.open(tmp_path / "plot.tiff").mode == "RGB"
+
+    def test_sci_style_falls_back_to_300_dpi(self, tmp_path):
+        metrics, _ = self._render(tmp_path, formats=("png",), pdf_style="sci")
+        assert metrics["raster_dpi"] == 300
+
+    def test_star_marker_is_the_html_outline(self):
+        from matplotlib.path import Path
+
+        from smartpca_viz.render_matplotlib import STAR_PATH, _marker_for
+
+        assert _marker_for("circle") == "o"
+        assert _marker_for("square") == "s"
+        assert _marker_for("unknown-shape") == "o"
+        if STAR_PATH is not None:
+            assert isinstance(_marker_for("star"), Path)
+            assert len(_marker_for("star").vertices) == 10
+
+    def test_kde_grid_size_reaches_the_overlay(self, tmp_path, monkeypatch):
+        from scipy import stats
+
+        from smartpca_viz.render_matplotlib import (
+            HAS_MATPLOTLIB,
+            HAS_SCIPY,
+            generate_publication_pdf_matplotlib,
+        )
+
+        if not (HAS_MATPLOTLIB and HAS_SCIPY):
+            pytest.skip("matplotlib and scipy are required")
+
+        rows = self._synthetic_rows()
+        # _add_kde_to_axes needs at least five background points to draw.
+        for i in range(6):
+            rows.append({
+                "sample_id": f"M{i}", "population": "PopC", "group": "Grp3",
+                "PC1": 0.1 * i, "PC2": -0.1 * i, "is_target": False,
+                "is_modern_background": True,
+                "group_color": "#6699CC", "target_label": "",
+            })
+        styles = self._make_styles(
+            {"Grp1": "#D81B60", "Grp2": "#4477AA", "Grp3": "#6699CC"}
+        )
+
+        real_kde = stats.gaussian_kde
+        evaluated: list[int] = []
+
+        class SpyKde(real_kde):
+            def __call__(self, points, *args, **kwargs):
+                evaluated.append(len(points[0]))
+                return real_kde.__call__(self, points, *args, **kwargs)
+
+        monkeypatch.setattr(stats, "gaussian_kde", SpyKde)
+        for grid in (20, 120):
+            config = default_config()
+            config["pdf_style"] = "nature"
+            config["modern_background"] = True
+            config["modern_groups"] = ["Grp3"]
+            config["kde_grid_size"] = grid
+            config["publication_output_svg"] = False
+            config["modern_label_mode"] = "none"
+            generate_publication_pdf_matplotlib(
+                tmp_path / f"kde{grid}.pdf",
+                rows,
+                ["Grp1", "Grp2", "Grp3"],
+                ["PopA", "PopB", "PopC", "PopD"],
+                styles,
+                [1.0, 0.5, 0.2],
+                config,
+                f"kde{grid}",
+            )
+        # The KDE is evaluated on a flattened grid_size x grid_size mesh; a grid
+        # that never moved would mean the knob was still decorative.
+        assert evaluated, "no KDE was evaluated"
+        assert sorted(set(evaluated)) == [400, 14400], evaluated
+    def test_color_by_population_reaches_the_figure(self, tmp_path):
+        from smartpca_viz.render_matplotlib import (
+            HAS_MATPLOTLIB,
+            generate_publication_pdf_matplotlib,
+        )
+
+        if not HAS_MATPLOTLIB:
+            import pytest
+
+            pytest.skip("matplotlib is required")
+
+        rows = self._synthetic_rows()
+        for row in rows:
+            row["population_color"] = "#123456" if row["population"] == "PopB" else "#ABCDEF"
+        styles = self._make_styles(
+            {"Grp1": "#D81B60", "Grp2": "#4477AA", "Grp3": "#6699CC"}
+        )
+
+        def render(name: str, color_by: str) -> str:
+            config = default_config()
+            config["pdf_style"] = "nature"
+            config["color_by"] = color_by
+            config["publication_output_svg"] = True
+            config["modern_label_mode"] = "none"
+            generate_publication_pdf_matplotlib(
+                tmp_path / f"{name}.pdf",
+                rows,
+                ["Grp1", "Grp2", "Grp3"],
+                ["PopA", "PopB", "PopC", "PopD"],
+                styles,
+                [1.0, 0.5, 0.2],
+                config,
+                name,
+            )
+            return (tmp_path / f"{name}.svg").read_text()
+
+        # PopB is the only non-target, non-background population, so its own
+        # colour can only reach the figure through the color_by switch.
+        assert "#123456" in render("by_pop", "population"), (
+            "color_by: population never reached the figure"
+        )
+        assert "#123456" not in render("by_group", "group"), (
+            "color_by: group should ignore population_color"
+        )
+
+
+class TestKdeSharedScale:
+    """A shared peak has to survive all the way to the rendered alpha."""
+
+    @staticmethod
+    def _rows():
+        import random
+
+        random.seed(7)
+        rows = []
+        # A tight cluster and a broad cloud: same n, very different density.
+        for group, color, spread, cx in (("Dense", "#D81B60", 0.01, 0.0),
+                                         ("Sparse", "#4477AA", 0.25, 0.6)):
+            for i in range(30):
+                rows.append({
+                    "sample_id": f"{group}{i}", "population": group, "group": group,
+                    "PC1": random.gauss(cx, spread), "PC2": random.gauss(cx, spread),
+                    "is_target": False, "is_modern_background": True,
+                    "group_color": color, "target_label": "",
+                })
+        return rows
+
+    def _alpha(self, shared: bool):
+        import base64
+        import io
+
+        import numpy as np
+        from PIL import Image
+
+        from smartpca_viz.kde_heatmap import compute_kde_base64
+
+        config = default_config()
+        config["kde_shared_scale"] = shared
+        config["kde_grid_size"] = 60
+        payload = compute_kde_base64(self._rows(), config)
+        assert payload, "scipy/numpy/matplotlib are required for the KDE"
+        image = Image.open(io.BytesIO(base64.b64decode(payload)))
+        return np.array(image)[:, :, 3]
+
+    def test_shared_peak_keeps_the_clouds_comparable(self):
+        from smartpca_viz.kde_heatmap import HAS_SCIPY
+
+        if not (HAS_SCIPY and Image is not None):
+            pytest.skip("scipy and Pillow are required")
+
+        shared = self._alpha(True)
+        per_group = self._alpha(False)
+        # regression: imshow rescaled every group onto its own peak, so the
+        # shared-scale division was invisible and a sparse cloud still read as
+        # dense as a tight one.
+        assert shared.sum() < per_group.sum(), (
+            "kde_shared_scale changed nothing in the rendered alpha"
         )

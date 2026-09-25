@@ -93,13 +93,23 @@ def _add_kde_to_axes(ax: Any, rows: list[dict[str, Any]], config: dict[str, Any]
         groups.setdefault(g, []).append(row)
 
     from smartpca_viz.parser import bounds
+    from smartpca_viz.kde_heatmap import _muted_color as muted_color_for_kde
+    from matplotlib.colors import LinearSegmentedColormap
+    from scipy import stats
 
     min_x, max_x, min_y, max_y = bounds(rows)
-    grid_size = 200
+    grid_size = max(20, int(config.get("kde_grid_size", 400)))
     xi = np.linspace(min_x, max_x, grid_size)
     yi = np.linspace(min_y, max_y, grid_size)
     X, Y = np.meshgrid(xi, yi)
 
+    # Estimate every group first so the colour ramp can be scaled against the
+    # single busiest population. Normalizing each group by its own peak — what
+    # this function used to do — made a five-sample smear read as dense as a
+    # thousand-sample cluster, which is a claim about the data, not a style.
+    shared_scale = bool(config.get("kde_shared_scale", True))
+    densities: list[tuple[str, np.ndarray, Any]] = []
+    peaks: list[float] = []
     for gname, gpoints in groups.items():
         if len(gpoints) < 5:
             continue
@@ -107,19 +117,23 @@ def _add_kde_to_axes(ax: Any, rows: list[dict[str, Any]], config: dict[str, Any]
         ys = np.array([float(row["PC2"]) for row in gpoints])
         try:
             kde = stats.gaussian_kde([xs, ys], bw_method=0.25)
-            zi = kde([X.ravel(), Y.ravel()]).reshape(grid_size, grid_size)
+            zi = np.log1p(kde([X.ravel(), Y.ravel()]).reshape(grid_size, grid_size))
         except Exception:
             continue
+        densities.append((gname, zi, gpoints))
+        if zi.size:
+            peaks.append(float(zi.max()))
 
-        zi = np.log1p(zi)
-        zi = (zi - zi.min()) / (zi.max() - zi.min() + 1e-10)
+    if not densities:
+        return
+    global_peak = max(peaks) if shared_scale else None
+
+    for gname, zi, gpoints in densities:
+        span = global_peak if shared_scale else float(zi.max())
+        zi = zi / (span + 1e-10)
 
         group_color = gpoints[0].get("group_color", "#6699CC")
-        from smartpca_viz.kde_heatmap import _muted_color as muted_color_for_kde
-
         muted_rgb = muted_color_for_kde(group_color)
-        from matplotlib.colors import LinearSegmentedColormap
-
         colors = [
             (1, 1, 1, 0),
             (muted_rgb[0], muted_rgb[1], muted_rgb[2], 0.10),
@@ -133,6 +147,11 @@ def _add_kde_to_axes(ax: Any, rows: list[dict[str, Any]], config: dict[str, Any]
             cmap=cmap,
             aspect="auto",
             zorder=0,
+            # Without an explicit range imshow rescales the colormap to each
+            # group's own minimum and maximum, which silently undoes the shared
+            # peak above and puts the comparison back to per-group density.
+            vmin=0.0,
+            vmax=1.0,
         )
 
 
@@ -207,7 +226,55 @@ except Exception:
     pass
 
 
+_notified: set[str] = set()
+
+
+def _notify(message: str) -> None:
+    """Print a warning once per process.
+
+    The report re-renders the same figure to embed it, so without this every
+    layout notice was emitted twice per run.
+    """
+    if message in _notified:
+        return
+    _notified.add(message)
+    print(message, file=sys.stderr)
+
+
 # ─── Publication PDF ─────────────────────────────────────────────
+
+
+def _marker_for(shape: str) -> Any:
+    """Resolve a config/palette shape into a matplotlib marker.
+
+    'star' draws the same ten-vertex outline as the HTML/SVG renderer rather
+    than matplotlib's five-armed asterisk glyph, so a target cannot look like a
+    different shape in the static figure than in the interactive one.
+    """
+    if shape == "star":
+        return STAR_PATH if STAR_PATH is not None else "*"
+    return MARKER_MAP.get(shape, "o")
+
+
+def _save_flat_tiff(fig: Any, path: Path, dpi: float, tight: Any) -> None:
+    """Write a LZW-compressed TIFF that carries no alpha channel.
+
+    Agg hands out an RGBA buffer and submission portals reject TIFFs with an
+    alpha layer, so the raster is flattened onto the opaque white background.
+    """
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    fig.savefig(
+        buf, format="png", dpi=dpi, bbox_inches=tight,
+        facecolor="white", edgecolor="none",
+    )
+    buf.seek(0)
+    Image.open(buf).convert("RGB").save(
+        path, format="TIFF", compression="tiff_lzw", dpi=(dpi, dpi)
+    )
 
 
 def build_publication_legend(
@@ -250,6 +317,29 @@ def build_publication_legend(
     return entries
 
 
+def _measure_legend_labels(entries: list[dict[str, Any]], fontsize: float) -> list[float]:
+    """Width of each legend label in typographic points, rendered at ``fontsize``.
+
+    A throwaway figure is needed because text metrics only exist once a renderer
+    with the active font is available.
+    """
+    if not entries:
+        return []
+    fig = plt.figure(figsize=(4.0, 1.0), dpi=300)
+    probe = fig.add_axes([0.0, 0.0, 1.0, 1.0])
+    probe.set_axis_off()
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    widths = []
+    for entry in entries:
+        text = probe.text(0, 0, entry["name"], fontsize=fontsize,
+                          transform=probe.transAxes)
+        widths.append(text.get_window_extent(renderer=renderer).width * 72.0 / 300.0)
+        text.remove()
+    plt.close(fig)
+    return widths
+
+
 def generate_publication_pdf_matplotlib(
     path: Path,
     rows: list[dict[str, Any]],
@@ -261,6 +351,8 @@ def generate_publication_pdf_matplotlib(
     project: str,
     png_path: Path | None = None,
     emit_svg: bool = True,
+    raster_paths: list[Path] | None = None,
+    metrics: dict[str, Any] | None = None,
 ) -> bool:
     """Generate publication-quality PDF using matplotlib. Returns True if successful.
 
@@ -271,6 +363,10 @@ def generate_publication_pdf_matplotlib(
     ``emit_svg=False`` suppresses the ``.svg`` sidecar that is otherwise written
     next to ``path``; the report renders this figure into a throwaway path and
     must not leave a hidden stray behind in the output directory.
+
+    ``raster_paths`` are extra bitmap renders of the same figure at
+    ``pdf_dpi``, and ``metrics`` is filled in with the resulting page geometry
+    so the caller can record it in the run log.
     """
     if not HAS_MATPLOTLIB:
         return False
@@ -289,76 +385,55 @@ def generate_publication_pdf_matplotlib(
         # Target font size for legend
         legend_fontsize = 7.0
 
-        # Absolute layout dimensions (inches) — initial estimate for figure creation
-        top_margin      = 0.25
-        plot_side       = float(config.get("pdf_nature_col_width", 3.5))
+        # Absolute layout dimensions (inches)
+        top_margin       = 0.25
         x_axis_clearance = 0.45
-        legend_gap      = 0.15
-        entry_height    = 0.17
-        legend_pad      = 0.10
-        bottom_margin   = 0.20
-        fig_width       = max(7.0, plot_side + 0.8)
-
-        # Create a temporary figure+axes to measure text widths
-        fig = plt.figure(figsize=(fig_width, 6.0), dpi=300)
-        # Temporary legend_ax for text measurement
-        _tmp_ax = fig.add_axes([0.06, 0.04, 0.88, 0.2])
-        _tmp_ax.set_axis_off()
-        fig.canvas.draw()
-        renderer = fig.canvas.get_renderer()
-
-        # Measure each label width in display units (points)
+        legend_gap       = 0.15
+        entry_height     = 0.17
+        legend_pad       = 0.10
+        bottom_margin    = 0.20
+        side_margin      = 0.10
+        # Room left of the axes for the rotated y label plus its tick labels.
+        y_gutter         = 0.50
         marker_and_gap_pt = 18.0   # marker circle + gap between marker and text
         col_safety_pt     = 14.0   # safety gap between columns
-        dpi = 300
-        label_widths_pt = []
-        for entry in legend_entries:
-            t = _tmp_ax.text(0, 0, entry["name"], fontsize=legend_fontsize,
-                             transform=_tmp_ax.transAxes)
-            bbox = t.get_window_extent(renderer=renderer)
-            # Convert display units to typographic points
-            label_widths_pt.append(bbox.width * 72.0 / dpi)
-            t.remove()
-        plt.close(fig)
 
-        # Available width in legend_ax (points): 0.88 * fig_width * 72
-        available_pt = 0.88 * fig_width * 72.0
+        # Nature accepts two column widths: 89 mm single, 180 mm double.
+        target_width = float(config.get("pdf_nature_col_width", 3.5))
+        max_width = float(config.get("pdf_nature_max_width", 7.09))
+        legend_max_rows = max(1, int(config.get("pdf_nature_legend_max_rows", 8)))
 
-        # Greedy column packing: try n_cols from 5 down to 1
-        best_n_cols = 1
-        for try_cols in range(5, 0, -1):
-            epc = (n_entries + try_cols - 1) // try_cols if n_entries > 0 else 1
-            # Each column needs width for its longest label
-            col_needs = []
-            for ci in range(try_cols):
-                start = ci * epc
-                end = min(start + epc, n_entries)
-                if start < n_entries:
-                    col_needs.append(max(label_widths_pt[start:end]))
-            total_needed = sum(col_needs) + try_cols * (marker_and_gap_pt + col_safety_pt)
-            if total_needed <= available_pt:
-                best_n_cols = try_cols
-                break
+        label_widths_pt = _measure_legend_labels(legend_entries, legend_fontsize)
 
-        n_legend_cols = best_n_cols
-        entries_per_col = (n_entries + n_legend_cols - 1) // n_legend_cols if n_entries > 0 else 1
+        def packing(cols: int) -> tuple[float, int, list[float]]:
+            """Legend width, entries per column, and per-column label widths."""
+            per_col = -(-n_entries // cols) if n_entries else 1
+            needs = [
+                max(label_widths_pt[i * per_col:(i + 1) * per_col], default=0.0)
+                for i in range(cols)
+            ]
+            return sum(needs) + cols * (marker_and_gap_pt + col_safety_pt), per_col, needs
 
-        # Compute per-column fractional widths proportional to longest label
-        col_fracs = []
-        for ci in range(n_legend_cols):
-            start = ci * entries_per_col
-            end = min(start + entries_per_col, n_entries)
-            if start < n_entries:
-                needed = max(label_widths_pt[start:end]) + marker_and_gap_pt + col_safety_pt
-            else:
-                needed = 0
-            col_fracs.append(needed / available_pt)
+        # Prefer the most columns (widest, shortest legend) that still fits the
+        # page, so a long group list cannot make the figure unreasonably tall.
+        n_legend_cols = 1
+        if n_entries:
+            n_legend_cols = max(1, min(5, -(-n_entries // legend_max_rows)))
+        legend_width_pt, entries_per_col, col_needs_pt = packing(n_legend_cols)
+        while n_legend_cols > 1 and legend_width_pt > (max_width - 2 * side_margin) * 72.0:
+            n_legend_cols -= 1
+            legend_width_pt, entries_per_col, col_needs_pt = packing(n_legend_cols)
 
-        # Normalize to fit within 0.94 (legend_w) with 0.02 margin each side
-        total_frac = sum(col_fracs)
-        if total_frac > 0:
-            scale = 0.90 / total_frac  # leave 0.04 for left+right margins inside legend_ax
-            col_fracs = [f * scale for f in col_fracs]
+        # v2.0.0 sized the page as max(7.0, col_width + 0.8) and then centred a
+        # col_width square inside it, so most of every Nature figure was empty
+        # whitespace. The page now takes the wider of the requested column and
+        # what the measured legend needs, and the square plot fills the rest.
+        fig_width = max(
+            target_width,
+            legend_width_pt / 72.0 + 2 * side_margin,
+            2 * side_margin + y_gutter + 1.0,
+        )
+        plot_side = fig_width - 2 * side_margin - y_gutter
 
         legend_height_abs = max(0.6, entries_per_col * entry_height + legend_pad)
         fig_height = top_margin + plot_side + x_axis_clearance + legend_gap + legend_height_abs + bottom_margin
@@ -367,19 +442,49 @@ def generate_publication_pdf_matplotlib(
         fig = plt.figure(figsize=(fig_width, fig_height), dpi=300)
 
         # Plot axes (absolute → fractional)
-        plot_left   = 0.5 * (1.0 - plot_side / fig_width)
+        plot_left   = (side_margin + y_gutter) / fig_width
         plot_bottom = (bottom_margin + legend_height_abs + legend_gap + x_axis_clearance) / fig_height
         plot_w      = plot_side / fig_width
         plot_h      = plot_side / fig_height
         ax = fig.add_axes([plot_left, plot_bottom, plot_w, plot_h])
 
         # Legend axes
-        legend_left   = 0.06
+        legend_left   = side_margin / fig_width
         legend_bottom = bottom_margin / fig_height
-        legend_w      = 0.88
+        legend_w      = (fig_width - 2 * side_margin) / fig_width
         legend_h      = legend_height_abs / fig_height
         legend_ax = fig.add_axes([legend_left, legend_bottom, legend_w, legend_h])
         legend_ax.set_axis_off()
+
+        available_pt = (fig_width - 2 * side_margin) * 72.0
+        col_fracs = [
+            (need + marker_and_gap_pt + col_safety_pt) / available_pt
+            for need in col_needs_pt
+        ]
+        total_frac = sum(col_fracs)
+        if total_frac > 0.96:
+            # Only ever shrink: the 0.02 start offset and the inter-column
+            # safety gap absorb the difference.
+            col_fracs = [f * 0.96 / total_frac for f in col_fracs]
+
+        if metrics is not None:
+            metrics.update({
+                "legend_columns": n_legend_cols,
+                "legend_entries": n_entries,
+            })
+        if fig_width > max_width + 0.01:
+            _notify(
+                f"WARNING: {n_entries} legend entries need {fig_width * 25.4:.0f} mm of "
+                f"width, more than the {max_width * 25.4:.0f} mm limit; shorten the group "
+                "names, raise pdf_nature_max_width, or set publication_legend: none and "
+                "put the key in the caption."
+            )
+        elif fig_width > target_width + 0.01:
+            _notify(
+                f"[layout] Legend needs {fig_width * 25.4:.0f} mm; the figure was widened "
+                f"from the requested {target_width * 25.4:.0f} mm column "
+                f"(Nature single column = 89 mm, double = 180 mm)."
+            )
     else:
         combine_legend = bool(config.get("pdf_combine_plot_and_legend", True))
         if combine_legend:
@@ -481,10 +586,9 @@ def generate_publication_pdf_matplotlib(
         label_mode = config.get("modern_label_mode", "none")
         if is_nature and label_mode == "population" and modern_rows:
             if not HAS_ADJUSTTEXT:
-                print(
+                _notify(
                     "WARNING: modern_label_mode=population requires adjustText; "
-                    "labels may overlap. Install: pip install adjustText",
-                    file=sys.stderr,
+                    "labels may overlap. Install: pip install adjustText"
                 )
             # Compute centroids per modern population
             from collections import defaultdict as _dd
@@ -523,8 +627,13 @@ def generate_publication_pdf_matplotlib(
         subset = [row for row in other_rows if row["population"] == pop]
         if not subset:
             continue
-        marker = MARKER_MAP.get(styles.population_symbols.get(pop, "circle"), "o")
-        colors = [row["group_color"] for row in subset]
+        marker = _marker_for(styles.population_symbols.get(pop, "circle"))
+        colors = [
+            row.get("population_color") or row["group_color"]
+            if config.get("color_by") == "population"
+            else row["group_color"]
+            for row in subset
+        ]
         point_size_base = float(config.get("point_size", 5.0)) * 4.0
         # Nature: slightly smaller points, circles only (no population shapes)
         if is_nature:
@@ -537,7 +646,7 @@ def generate_publication_pdf_matplotlib(
             c=colors,
             alpha=0.85 if not is_nature else 0.78,
             marker=marker,
-            linewidths=0.25 if is_nature else 0.25,
+            linewidths=0.25,
             edgecolors="white" if not is_nature else "none",
             zorder=2,
         )
@@ -551,9 +660,8 @@ def generate_publication_pdf_matplotlib(
         target_s = float(config.get("point_size", 5.0)) * 20.0 * float(config.get("target_size_multiplier", 1.8))
         if is_nature:
             target_s *= 1.2  # More prominent in Nature style
-            target_outline = "#222222"
         # Use configured target_shape, not hardcoded star
-        target_marker = MARKER_MAP.get(config.get("target_shape", "star"), "*")
+        target_marker = _marker_for(config.get("target_shape", "star"))
         ax.scatter(
             [row["PC1"] for row in target_rows],
             [row["PC2"] for row in target_rows],
@@ -561,14 +669,28 @@ def generate_publication_pdf_matplotlib(
             c=target_color,
             alpha=1.0,
             marker=target_marker,
-            linewidths=0.9 if is_nature else 0.9,
-            edgecolors=target_outline if is_nature else "black",
+            linewidths=0.9,
+            edgecolors=target_outline,
             zorder=4,
         )
         # Use publication_target_label in Nature mode, label_targets otherwise
         show_label = config.get("publication_target_label", True) if is_nature else config.get("label_targets", True)
         if show_label:
-            label_fontsize = int(config.get("target_label_fontsize", 12))
+            # The 12 pt default is a sci-style size; Nature typesets figure text
+            # at 5-9 pt, and at 12 pt every label in a 90 mm column collided.
+            label_fontsize = float(config.get("target_label_fontsize", 12))
+            if is_nature and label_fontsize > 8:
+                _notify(
+                    f"[layout] target_label_fontsize {label_fontsize:g} pt exceeds "
+                    "Nature's 8 pt figure text limit; drawing at 8 pt"
+                )
+                label_fontsize = 8.0
+            if len(target_rows) > 12:
+                _notify(
+                    f"WARNING: {len(target_rows)} targets cannot be labelled legibly "
+                    "in one PCA panel; turn off publication_target_label "
+                    "(sci style: label_targets) and list the samples in the caption."
+                )
             for row in target_rows:
                 label_text = row.get("target_label") or row["sample_id"]
                 target_label_texts.append(
@@ -621,11 +743,12 @@ def generate_publication_pdf_matplotlib(
 
             target_marker = config.get("target_shape", "star")
             target_color = config.get("target_color", "#D81B60")
-            target_outline = config.get("target_outline_color", "#222222")
-            target_matplotlib_marker = {
-                "star": "*", "circle": "o", "square": "s",
-                "triangle": "^", "diamond": "D",
-            }.get(target_marker, "*")
+            # Same fallbacks as the plot above, so a partial config can never make
+            # the swatch and the points disagree.
+            target_outline = config.get("target_outline_color", "black")
+            # Same resolver as the plot: the incomplete dict used to redraw a
+            # cross/x/pentagon/hexagon target as a star in the legend only.
+            target_matplotlib_marker = _marker_for(target_marker)
 
             for idx, entry in enumerate(legend_entries):
                 col_idx = idx // entries_per_col
@@ -669,9 +792,11 @@ def generate_publication_pdf_matplotlib(
                                               markerfacecolor=gc, markersize=5, linewidth=0))
                     labels_list.append(g)
         if target_rows:
-            handles.append(plt.Line2D([0], [0], marker="*", color="w",
+            handles.append(plt.Line2D([0], [0],
+                                      marker=_marker_for(config.get("target_shape", "star")),
+                                      color="w",
                                       markerfacecolor=target_color,
-                                      markeredgecolor="black",
+                                      markeredgecolor=target_outline,
                                       markersize=7, linewidth=0))
             labels_list.append("Target")
         if handles:
@@ -679,17 +804,45 @@ def generate_publication_pdf_matplotlib(
         fig.tight_layout()
 
     # ── Save ────────────────────────────────────────────────────
+    # Nature delivers figures at a stated millimetre size, so the raster and
+    # vector copies must keep the page we laid out: cropping with
+    # bbox_inches="tight" made the SVG/PNG measure differently from the PDF.
+    save_dpi = float(config.get("pdf_dpi", 600)) if is_nature else 300.0
+    tight = None if is_nature else "tight"
+    if metrics is not None:
+        w_in, h_in = fig.get_size_inches()
+        metrics["figure_width_mm"] = float(round(w_in * 25.4, 1))
+        metrics["figure_height_mm"] = float(round(h_in * 25.4, 1))
+        metrics["raster_dpi"] = save_dpi
     if png_path is not None:
-        fig.savefig(png_path, dpi=600 if is_nature else 300, bbox_inches="tight",
+        fig.savefig(png_path, dpi=save_dpi, bbox_inches=tight,
                     facecolor="white", edgecolor="none")
     with PdfPages(path) as pdf_pages:
-        pdf_pages.savefig(fig, dpi=600 if is_nature else 300)
+        pdf_pages.savefig(fig, dpi=save_dpi)
     # SVG export for editable vector graphics
     if emit_svg and is_nature and config.get("publication_output_svg", True):
         svg_path = path.with_suffix(".svg")
-        fig.savefig(svg_path, dpi=300, bbox_inches="tight",
+        fig.savefig(svg_path, dpi=save_dpi, bbox_inches=tight,
                     facecolor="white", edgecolor="none",
                     format="svg")
+    for raster in raster_paths or ():
+        fmt = raster.suffix.lstrip(".").lower()
+        try:
+            if fmt == "tiff":
+                _save_flat_tiff(fig, raster, save_dpi, tight)
+            else:
+                fig.savefig(raster, dpi=save_dpi, bbox_inches=tight,
+                            facecolor="white", edgecolor="none", format=fmt)
+            if metrics is not None:
+                metrics.setdefault("raster_outputs", []).append(
+                    f"{raster.name} @ {save_dpi:.0f} dpi"
+                )
+        except Exception as exc:  # e.g. Pillow missing for TIFF
+            print(
+                f"WARNING: could not write {raster.name}: {exc}; "
+                "install Pillow for TIFF output",
+                file=sys.stderr,
+            )
     plt.close(fig)
     return True
 
@@ -725,9 +878,11 @@ def draw_population_legend_axes(
 
     target_rows = [row for row in rows if row.get("is_target")]
     if target_rows:
-        entries.append(("__GROUP__", "Target", config.get("target_color", "#FFD400"), ""))
+        target_color = config.get("target_color", "#D81B60")
+        target_shape = config.get("target_shape", "star")
+        entries.append(("__GROUP__", "Target", target_color, ""))
         for row in target_rows:
-            entries.append(("TARGET", row["population"], config.get("target_color", "#FFD400"), "star"))
+            entries.append(("TARGET", row["population"], target_color, target_shape))
 
     columns = 4
     rows_per_col = math.ceil(len(entries) / columns)
@@ -757,11 +912,11 @@ def draw_population_legend_axes(
                 [x + 0.006],
                 [y],
                 s=30,
-                c=[config.get("target_color", "#FFD400")],
-                marker="o",
+                c=[color],
+                marker=_marker_for(symbol),
                 transform=ax.transAxes,
                 clip_on=False,
-                edgecolors=config.get("target_outline_color", "#FF0000"),
+                edgecolors=config.get("target_outline_color", "black"),
                 linewidths=0.8,
             )
             ax.text(x + 0.022, y, label[:32], transform=ax.transAxes, fontsize=6.1, va="center")
@@ -771,7 +926,7 @@ def draw_population_legend_axes(
                 [y],
                 s=24,
                 c="none",
-                marker=MARKER_MAP.get(symbol, "o"),
+                marker=_marker_for(symbol),
                 transform=ax.transAxes,
                 clip_on=False,
                 edgecolors=color,

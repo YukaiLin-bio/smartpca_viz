@@ -6,7 +6,13 @@ import argparse
 import sys
 from pathlib import Path
 
-from smartpca_viz.config import default_config, load_config, write_yaml, validate_config
+from smartpca_viz.config import (
+    apply_style_preset,
+    default_config,
+    load_config,
+    validate_config,
+    write_yaml,
+)
 from smartpca_viz.parser import (
     parse_evec,
     parse_eval,
@@ -123,18 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     # Auto-set nature defaults if no config file provided
     if args.config is None:
         config["pdf_style"] = "nature"
-        config["pdf_nature_col_width"] = 3.5
-        config["pdf_nature_legend_width"] = 2.2
-        config["point_size"] = 4.5
-        config["target_color"] = "#D81B60"
-        config["target_outline_color"] = "#222222"
-        config["target_size_multiplier"] = 1.2
-        config["label_targets"] = False
-        config["modern_background_color"] = "#B0B8C4"
-        config["modern_background_alpha"] = 0.45
-        config["modern_background_size_multiplier"] = 2.5
-        config["modern_label_mode"] = "population"
-        config["publication_target_label"] = True
+        apply_style_preset(config, set())
         info("No config file given; using publication-ready Nature defaults")
 
     # CLI overrides
@@ -274,10 +269,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     info("Generated interactive HTML")
 
+    # output_formats is validated against {pdf, svg, png, tiff}. The PDF is
+    # always written and the SVG is the Nature sidecar, so only the bitmaps
+    # need acting on here; anything else is reported rather than silently
+    # dropped, which is what made the knob lie.
+    formats = [str(f).lower() for f in (config.get("output_formats") or ["pdf"])]
+    raster_paths: list[Path] = []
+    unhandled = []
+    for fmt in formats:
+        if fmt in ("png", "tiff"):
+            raster_paths.append(out_dir / f"{project}_pca_plot.{fmt}")
+        elif fmt not in ("pdf", "svg"):
+            unhandled.append(fmt)
+    if unhandled:
+        warnings.add(
+            f"[cli] output_formats {sorted(set(unhandled))} cannot be written; "
+            "this tool produces pdf, svg (nature style), png and tiff"
+        )
+    if "svg" in formats and config.get("pdf_style") != "nature":
+        warnings.add(
+            "[cli] output_formats requests svg, but the vector sidecar is only "
+            "written for pdf_style: nature"
+        )
+
     render_result = generate_publication_pdf(
         output_files[1], merged, group_order, pop_order, styles, eigvals, config, project,
+        raster_paths=raster_paths,
     )
     info(f"Generated publication PDF (renderer: {render_result.get('renderer', 'unknown')})")
+    for raster in raster_paths:
+        if raster.exists():
+            output_files.append(raster)
+            info(f"Wrote {raster.name}")
+    if render_result.get("figure_width_mm"):
+        info(
+            f"Figure measures {render_result['figure_width_mm']} x "
+            f"{render_result['figure_height_mm']} mm"
+        )
 
     # Build provenance dict
     from smartpca_viz.render_pdf import HAS_MATPLOTLIB
@@ -303,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
         "modern_population_label_count": len(set(
             row["population"] for row in merged if row.get("is_modern_background")
         )),
+        "figure_width_mm": render_result.get("figure_width_mm"),
+        "figure_height_mm": render_result.get("figure_height_mm"),
+        "publication_legend_columns": render_result.get("legend_columns"),
+        "raster_dpi": render_result.get("raster_dpi"),
         **eigenvalue_provenance,
     }
 

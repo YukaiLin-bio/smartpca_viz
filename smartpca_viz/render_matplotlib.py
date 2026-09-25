@@ -1,0 +1,794 @@
+"""Matplotlib-based PDF rendering for PCA plots (fallback and high-quality).
+
+Supports two styles:
+- 'sci': standard scientific publication quality (existing)
+- 'nature': Nature-grade output with professional typography, layout, and colour
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import math
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+# ─── Graceful degradation ────────────────────────────────────────
+
+HAS_MATPLOTLIB = False
+try:
+    os.environ.setdefault(
+        "MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "smartpca_viz_matplotlib")
+    )
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    HAS_MATPLOTLIB = True
+except ImportError:
+    pass
+
+HAS_ADJUSTTEXT = False
+try:
+    from adjustText import adjust_text
+
+    HAS_ADJUSTTEXT = True
+except ImportError:
+    pass
+
+# ─── KDE dependencies ────────────────────────────────────────────
+HAS_SCIPY = False
+HAS_NUMPY = False
+try:
+    import numpy as np
+
+    HAS_NUMPY = True
+except ImportError:
+    pass
+
+try:
+    from scipy import stats
+
+    HAS_SCIPY = True
+except ImportError:
+    pass
+
+MARKER_MAP = {
+    "circle": "o",
+    "square": "s",
+    "triangle": "^",
+    "diamond": "D",
+    "cross": "P",
+    "x": "X",
+    "pentagon": "p",
+    "hexagon": "h",
+}
+
+
+# ─── KDE on matplotlib axes ──────────────────────────────────────
+
+
+def _add_kde_to_axes(ax: Any, rows: list[dict[str, Any]], config: dict[str, Any]) -> None:
+    """Render per-group KDE density heatmap on a matplotlib axes (under plot points).
+
+    Gracefully skips if scipy/numpy are unavailable.
+    """
+    if not HAS_SCIPY or not HAS_NUMPY:
+        return
+    import numpy as np
+
+    modern = [row for row in rows if row.get("is_modern_background") and not row.get("is_target")]
+    if len(modern) < 5:
+        return
+
+    from collections import OrderedDict
+
+    groups: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for row in modern:
+        g = row.get("group", "Unknown")
+        groups.setdefault(g, []).append(row)
+
+    from smartpca_viz.parser import bounds
+
+    min_x, max_x, min_y, max_y = bounds(rows)
+    grid_size = 200
+    xi = np.linspace(min_x, max_x, grid_size)
+    yi = np.linspace(min_y, max_y, grid_size)
+    X, Y = np.meshgrid(xi, yi)
+
+    for gname, gpoints in groups.items():
+        if len(gpoints) < 5:
+            continue
+        xs = np.array([float(row["PC1"]) for row in gpoints])
+        ys = np.array([float(row["PC2"]) for row in gpoints])
+        try:
+            kde = stats.gaussian_kde([xs, ys], bw_method=0.25)
+            zi = kde([X.ravel(), Y.ravel()]).reshape(grid_size, grid_size)
+        except Exception:
+            continue
+
+        zi = np.log1p(zi)
+        zi = (zi - zi.min()) / (zi.max() - zi.min() + 1e-10)
+
+        group_color = gpoints[0].get("group_color", "#6699CC")
+        from smartpca_viz.kde_heatmap import _muted_color as muted_color_for_kde
+
+        muted_rgb = muted_color_for_kde(group_color)
+        from matplotlib.colors import LinearSegmentedColormap
+
+        colors = [
+            (1, 1, 1, 0),
+            (muted_rgb[0], muted_rgb[1], muted_rgb[2], 0.10),
+            (muted_rgb[0], muted_rgb[1], muted_rgb[2], 0.35),
+        ]
+        cmap = LinearSegmentedColormap.from_list(f"kde_{gname}", colors)
+        ax.imshow(
+            zi,
+            extent=[min_x, max_x, min_y, max_y],
+            origin="lower",
+            cmap=cmap,
+            aspect="auto",
+            zorder=0,
+        )
+
+
+# ─── Nature-style color handling ─────────────────────────────────
+
+from smartpca_viz.palette import muted_color as palette_muted_color
+
+
+def _nature_modern_color(group_color: str) -> str:
+    """Very muted modern background color for Nature style."""
+    return palette_muted_color(group_color, strength=0.25)
+
+
+# ─── Style presets ───────────────────────────────────────────────
+
+_NATURE_RCPARAMS = {
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+    "pdf.fonttype": 42,  # Type 42 (TrueType) — ensures text is searchable
+    "ps.fonttype": 42,
+    "svg.fonttype": "none",  # Keep text as editable text elements
+    "axes.linewidth": 0.5,        # Nature uses thin axes
+    "axes.labelsize": 9,
+    "axes.titlesize": 10,
+    "xtick.major.width": 0.4,
+    "ytick.major.width": 0.4,
+    "xtick.major.size": 3.0,
+    "ytick.major.size": 3.0,
+    "xtick.labelsize": 7.5,
+    "ytick.labelsize": 7.5,
+    "xtick.direction": "in",      # Nature uses inward ticks
+    "ytick.direction": "in",
+    "legend.fontsize": 6.5,
+    "legend.title_fontsize": 7.5,
+    "figure.dpi": 300,
+    "savefig.dpi": 600,
+}
+
+_SCI_RCPARAMS = {
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "Helvetica"],
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "axes.linewidth": 0.8,
+    "axes.labelsize": 10,
+    "xtick.direction": "out",
+    "ytick.direction": "out",
+    "xtick.labelsize": 8,
+    "ytick.labelsize": 8,
+    "legend.fontsize": 7,
+}
+
+
+# ─── Star marker matching HTML ────────────────────────────────────
+import math
+
+STAR_PATH = None
+try:
+    from matplotlib.path import Path
+    # Build star vertices matching HTML starPoints() exactly
+    # HTML 16x16 viewBox: outer r≈6.25, inner r≈2.85 → ratio 0.456
+    verts = []
+    codes = [Path.MOVETO]
+    for i in range(10):
+        a = -math.pi / 2 + i * math.pi / 5
+        r = 1.0 if i % 2 == 0 else 0.456
+        verts.append([math.cos(a) * r, math.sin(a) * r])
+        codes.append(Path.LINETO)
+    codes[-1] = Path.CLOSEPOLY
+    STAR_PATH = Path(verts, codes)
+except Exception:
+    pass
+
+
+# ─── Publication PDF ─────────────────────────────────────────────
+
+
+def build_publication_legend(
+    rows: list[dict[str, Any]],
+    group_order: list[str],
+    styles: Any,
+    config: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build a group-level-only legend for the publication figure.
+
+    Returns one entry per observed, non-empty non-target group
+    plus a single Target entry if targets exist.
+    """
+    entries: list[dict[str, Any]] = []
+    observed_groups: set[str] = set()
+    for row in rows:
+        if not row.get("is_target"):
+            g = row.get("group", "Unknown")
+            if g and g != "Unknown":
+                observed_groups.add(g)
+
+    # Follow metadata order for groups
+    for gname in group_order:
+        if gname in observed_groups:
+            entries.append({
+                "kind": "group",
+                "name": gname,
+                "color": styles.group_colors.get(gname, "#999999"),
+            })
+
+    # Target entry
+    target_rows = [row for row in rows if row.get("is_target")]
+    if target_rows:
+        entries.append({
+            "kind": "target",
+            "name": "Target",
+            "color": config.get("target_color", "#D81B60"),
+        })
+
+    return entries
+
+
+def generate_publication_pdf_matplotlib(
+    path: Path,
+    rows: list[dict[str, Any]],
+    group_order: list[str],
+    pop_order: list[str],
+    styles: Any,
+    eigvals: list[float],
+    config: dict[str, Any],
+    project: str,
+    png_path: Path | None = None,
+) -> bool:
+    """Generate publication-quality PDF using matplotlib. Returns True if successful.
+
+    Supports two styles via config['pdf_style']:
+    - 'sci' : standard scientific (default)
+    - 'nature' : Nature-grade output
+    """
+    if not HAS_MATPLOTLIB:
+        return False
+
+    style = str(config.get("pdf_style", "sci")).lower()
+    is_nature = style == "nature"
+
+    # Apply style-specific rcParams
+    plt.rcParams.update(_NATURE_RCPARAMS if is_nature else _SCI_RCPARAMS)
+
+    if is_nature:
+        # ── Nature layout: build legend first, measure text, auto-column ──
+        legend_entries = build_publication_legend(rows, group_order, styles, config)
+        n_entries = len(legend_entries)
+
+        # Target font size for legend
+        legend_fontsize = 7.0
+
+        # Absolute layout dimensions (inches) — initial estimate for figure creation
+        top_margin      = 0.25
+        plot_side       = float(config.get("pdf_nature_col_width", 3.5))
+        x_axis_clearance = 0.45
+        legend_gap      = 0.15
+        entry_height    = 0.17
+        legend_pad      = 0.10
+        bottom_margin   = 0.20
+        fig_width       = max(7.0, plot_side + 0.8)
+
+        # Create a temporary figure+axes to measure text widths
+        fig = plt.figure(figsize=(fig_width, 6.0), dpi=300)
+        # Temporary legend_ax for text measurement
+        _tmp_ax = fig.add_axes([0.06, 0.04, 0.88, 0.2])
+        _tmp_ax.set_axis_off()
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+
+        # Measure each label width in display units (points)
+        marker_and_gap_pt = 18.0   # marker circle + gap between marker and text
+        col_safety_pt     = 14.0   # safety gap between columns
+        dpi = 300
+        label_widths_pt = []
+        for entry in legend_entries:
+            t = _tmp_ax.text(0, 0, entry["name"], fontsize=legend_fontsize,
+                             transform=_tmp_ax.transAxes)
+            bbox = t.get_window_extent(renderer=renderer)
+            # Convert display units to typographic points
+            label_widths_pt.append(bbox.width * 72.0 / dpi)
+            t.remove()
+        plt.close(fig)
+
+        # Available width in legend_ax (points): 0.88 * fig_width * 72
+        available_pt = 0.88 * fig_width * 72.0
+
+        # Greedy column packing: try n_cols from 5 down to 1
+        best_n_cols = 1
+        for try_cols in range(5, 0, -1):
+            epc = (n_entries + try_cols - 1) // try_cols if n_entries > 0 else 1
+            # Each column needs width for its longest label
+            col_needs = []
+            for ci in range(try_cols):
+                start = ci * epc
+                end = min(start + epc, n_entries)
+                if start < n_entries:
+                    col_needs.append(max(label_widths_pt[start:end]))
+            total_needed = sum(col_needs) + try_cols * (marker_and_gap_pt + col_safety_pt)
+            if total_needed <= available_pt:
+                best_n_cols = try_cols
+                break
+
+        n_legend_cols = best_n_cols
+        entries_per_col = (n_entries + n_legend_cols - 1) // n_legend_cols if n_entries > 0 else 1
+
+        # Compute per-column fractional widths proportional to longest label
+        col_fracs = []
+        for ci in range(n_legend_cols):
+            start = ci * entries_per_col
+            end = min(start + entries_per_col, n_entries)
+            if start < n_entries:
+                needed = max(label_widths_pt[start:end]) + marker_and_gap_pt + col_safety_pt
+            else:
+                needed = 0
+            col_fracs.append(needed / available_pt)
+
+        # Normalize to fit within 0.94 (legend_w) with 0.02 margin each side
+        total_frac = sum(col_fracs)
+        if total_frac > 0:
+            scale = 0.90 / total_frac  # leave 0.04 for left+right margins inside legend_ax
+            col_fracs = [f * scale for f in col_fracs]
+
+        legend_height_abs = max(0.6, entries_per_col * entry_height + legend_pad)
+        fig_height = top_margin + plot_side + x_axis_clearance + legend_gap + legend_height_abs + bottom_margin
+
+        # Create real figure
+        fig = plt.figure(figsize=(fig_width, fig_height), dpi=300)
+
+        # Plot axes (absolute → fractional)
+        plot_left   = 0.5 * (1.0 - plot_side / fig_width)
+        plot_bottom = (bottom_margin + legend_height_abs + legend_gap + x_axis_clearance) / fig_height
+        plot_w      = plot_side / fig_width
+        plot_h      = plot_side / fig_height
+        ax = fig.add_axes([plot_left, plot_bottom, plot_w, plot_h])
+
+        # Legend axes
+        legend_left   = 0.06
+        legend_bottom = bottom_margin / fig_height
+        legend_w      = 0.88
+        legend_h      = legend_height_abs / fig_height
+        legend_ax = fig.add_axes([legend_left, legend_bottom, legend_w, legend_h])
+        legend_ax.set_axis_off()
+    else:
+        combine_legend = bool(config.get("pdf_combine_plot_and_legend", True))
+        if combine_legend:
+            fig = plt.figure(
+                figsize=(
+                    float(config.get("pdf_combined_width_in", 12.0)),
+                    float(config.get("pdf_combined_height_in", 14.2)),
+                ),
+                dpi=300,
+            )
+            grid = fig.add_gridspec(2, 1, height_ratios=[1.0, 1.28], hspace=0.16)
+            ax = fig.add_subplot(grid[0, 0])
+            legend_ax = fig.add_subplot(grid[1, 0])
+        else:
+            fig, ax = plt.subplots(
+                figsize=(
+                    float(config.get("pdf_width_in", 8.0)),
+                    float(config.get("pdf_height_in", 6.5)),
+                ),
+                dpi=300,
+            )
+            legend_ax = None
+
+    fig.patch.set_facecolor("white")
+    ax.set_facecolor("white")
+    ax.grid(False)
+
+    # Axis styling — Nature: only bottom and left spines
+    if is_nature:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["bottom"].set_linewidth(0.5)
+        ax.spines["left"].set_linewidth(0.5)
+        ax.tick_params(pad=2.5)
+    else:
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Density heatmap layer (under points)
+    if config.get("modern_background", False):
+        _add_kde_to_axes(ax, rows, config)
+
+    modern_rows = [row for row in rows if row["is_modern_background"] and not row["is_target"]]
+    other_rows = [row for row in rows if not row["is_modern_background"] and not row["is_target"]]
+    target_rows = [row for row in rows if row["is_target"]]
+
+    # ── Modern background ──────────────────────────────────────
+    if modern_rows:
+        modern_groups_in_data = sorted(set(row["group"] for row in modern_rows))
+        modern_alpha = float(config.get("modern_background_alpha", 0.55))
+        # For Nature style, background is even more subtle
+        if is_nature:
+            modern_alpha *= 0.45
+        for mg in modern_groups_in_data:
+            mg_rows = [row for row in modern_rows if row["group"] == mg]
+            mg_color = mg_rows[0].get("group_color", config.get("modern_background_color", "#B0B8C4"))
+            # In Nature style, compute extra-muted per-group colour
+            if is_nature:
+                mg_color = _nature_modern_color(mg_color)
+            ax.scatter(
+                [row["PC1"] for row in mg_rows],
+                [row["PC2"] for row in mg_rows],
+                s=(
+                    float(config.get("point_size", 5.0))
+                    * 4.0
+                    * float(config.get("modern_background_size_multiplier", 0.75))
+                ),
+                c=mg_color,
+                alpha=modern_alpha,
+                marker="o",
+                linewidths=0,
+                rasterized=len(mg_rows) > 500,
+                zorder=1,
+            )
+
+        # Modern group text labels (if enabled)
+        if is_nature and config.get("modern_background_labels", False) and modern_rows:
+            # Same muted base as background but slightly stronger for text readability
+            muted_colors = {}
+            for mg in modern_groups_in_data:
+                mg_rows_g = [row for row in modern_rows if row["group"] == mg]
+                if mg_rows_g:
+                    gc = mg_rows_g[0].get("group_color", config.get("modern_background_color", "#B0B8C4"))
+                    muted_colors[mg] = palette_muted_color(gc, strength=0.6)
+            for mg in modern_groups_in_data:
+                mg_rows = [row for row in modern_rows if row["group"] == mg]
+                if not mg_rows:
+                    continue
+                mean_pc1 = sum(float(r["PC1"]) for r in mg_rows) / len(mg_rows)
+                mean_pc2 = sum(float(r["PC2"]) for r in mg_rows) / len(mg_rows)
+                ax.text(
+                    mean_pc1, mean_pc2, mg,
+                    fontsize=5.5, color=muted_colors.get(mg, "#999999"), alpha=0.75,
+                    weight="normal", ha="center", va="center",
+                    zorder=6,
+                )
+
+        # Modern population centroid labels (if enabled)
+        label_mode = config.get("modern_label_mode", "none")
+        if is_nature and label_mode == "population" and modern_rows:
+            if not HAS_ADJUSTTEXT:
+                print(
+                    "WARNING: modern_label_mode=population requires adjustText; "
+                    "labels may overlap. Install: pip install adjustText",
+                    file=sys.stderr,
+                )
+            # Compute centroids per modern population
+            from collections import defaultdict as _dd
+            pop_centroids: dict[str, dict[str, float]] = {}
+            for row in modern_rows:
+                pop = row.get("population", "Unknown")
+                if pop not in pop_centroids:
+                    pop_centroids[pop] = {"sum_pc1": 0.0, "sum_pc2": 0.0, "n": 0, "color": row.get("group_color", "#999999")}
+                pop_centroids[pop]["sum_pc1"] += float(row["PC1"])
+                pop_centroids[pop]["sum_pc2"] += float(row["PC2"])
+                pop_centroids[pop]["n"] += 1
+
+            pop_label_objs = []
+            for pop_name, data in sorted(pop_centroids.items()):
+                cx = data["sum_pc1"] / data["n"]
+                cy = data["sum_pc2"] / data["n"]
+                muted = palette_muted_color(data["color"], strength=0.55)
+                pop_label_objs.append(
+                    ax.text(
+                        cx, cy, pop_name,
+                        fontsize=5.0, color=muted, alpha=0.78,
+                        weight="normal", ha="center", va="center",
+                        zorder=6,
+                    )
+                )
+            if HAS_ADJUSTTEXT and pop_label_objs:
+                try:
+                    adjust_text(
+                        pop_label_objs, ax=ax,
+                        arrowprops=dict(arrowstyle="-", color="#888888", lw=0.25),
+                        force_text=0.8, force_points=0.3,
+                    )
+                except Exception:
+                    pass
+    for pop in pop_order:
+        subset = [row for row in other_rows if row["population"] == pop]
+        if not subset:
+            continue
+        marker = MARKER_MAP.get(styles.population_symbols.get(pop, "circle"), "o")
+        colors = [row["group_color"] for row in subset]
+        point_size_base = float(config.get("point_size", 5.0)) * 4.0
+        # Nature: slightly smaller points, circles only (no population shapes)
+        if is_nature:
+            point_size_base *= 0.75
+            marker = "o"
+        ax.scatter(
+            [row["PC1"] for row in subset],
+            [row["PC2"] for row in subset],
+            s=point_size_base,
+            c=colors,
+            alpha=0.85 if not is_nature else 0.78,
+            marker=marker,
+            linewidths=0.25 if is_nature else 0.25,
+            edgecolors="white" if not is_nature else "none",
+            zorder=2,
+        )
+
+    # ── Target samples ──────────────────────────────────────────
+    texts = []
+    target_label_texts = []
+    if target_rows:
+        target_color = config.get("target_color", "#D81B60")
+        target_outline = config.get("target_outline_color", "black")
+        target_s = float(config.get("point_size", 5.0)) * 20.0 * float(config.get("target_size_multiplier", 1.8))
+        if is_nature:
+            target_s *= 1.2  # More prominent in Nature style
+            target_outline = "#222222"
+        # Use configured target_shape, not hardcoded star
+        target_marker = MARKER_MAP.get(config.get("target_shape", "star"), "*")
+        ax.scatter(
+            [row["PC1"] for row in target_rows],
+            [row["PC2"] for row in target_rows],
+            s=target_s,
+            c=target_color,
+            alpha=1.0,
+            marker=target_marker,
+            linewidths=0.9 if is_nature else 0.9,
+            edgecolors=target_outline if is_nature else "black",
+            zorder=4,
+        )
+        # Use publication_target_label in Nature mode, label_targets otherwise
+        show_label = config.get("publication_target_label", True) if is_nature else config.get("label_targets", True)
+        if show_label:
+            label_fontsize = int(config.get("target_label_fontsize", 12))
+            for row in target_rows:
+                label_text = row.get("target_label") or row["sample_id"]
+                target_label_texts.append(
+                    ax.text(
+                        row["PC1"],
+                        row["PC2"],
+                        label_text,
+                        fontsize=label_fontsize if is_nature else 8,
+                        weight="bold",
+                        color="black" if not is_nature else "#1a1a1a",
+                        zorder=5,
+                    )
+                )
+            if HAS_ADJUSTTEXT:
+                arrow_lw = 0.3 if is_nature else 0.4
+                try:
+                    adjust_text(
+                        target_label_texts, ax=ax,
+                        arrowprops=dict(arrowstyle="-", color="#555555" if is_nature else "black", lw=arrow_lw),
+                    )
+                except Exception:
+                    pass  # adjust_text may fail on some inputs
+
+    # ── Axis labels ─────────────────────────────────────────────
+    from smartpca_viz.parser import explained_variance_labels
+
+    x_label, y_label = explained_variance_labels(eigvals)
+    if is_nature:
+        ax.set_xlabel(x_label, fontsize=9, labelpad=3)
+        ax.set_ylabel(y_label, fontsize=9, labelpad=3)
+        # Nature papers do not put titles on figures (they are in captions)
+    else:
+        ax.set_xlabel(x_label, fontsize=10)
+        ax.set_ylabel(y_label, fontsize=10)
+        ax.tick_params(labelsize=8)
+        ax.set_title(f"{project}: PC1 vs PC2", fontsize=11, weight="bold")
+
+    # ── Legend ──────────────────────────────────────────────────
+    if is_nature:
+        # Group-level-only legend below plot, multi-column with measured widths
+        legend_ax.set_axis_off()
+
+        if n_entries > 0:
+            # Compute cumulative column positions from col_fracs
+            col_x_positions = [0.02]  # start at 2% margin
+            for cf in col_fracs[:-1]:
+                col_x_positions.append(col_x_positions[-1] + cf)
+
+            ry_step = 0.88 / (entries_per_col + 0.5)
+
+            target_marker = config.get("target_shape", "star")
+            target_color = config.get("target_color", "#D81B60")
+            target_outline = config.get("target_outline_color", "#222222")
+            target_matplotlib_marker = {
+                "star": "*", "circle": "o", "square": "s",
+                "triangle": "^", "diamond": "D",
+            }.get(target_marker, "*")
+
+            for idx, entry in enumerate(legend_entries):
+                col_idx = idx // entries_per_col
+                row_idx = idx % entries_per_col
+                cx = col_x_positions[col_idx]
+                ry = 0.94 - row_idx * ry_step
+
+                if entry["kind"] == "target":
+                    legend_ax.scatter(
+                        [cx + 0.015], [ry],
+                        s=24, c=entry["color"], marker=target_matplotlib_marker,
+                        transform=legend_ax.transAxes,
+                        edgecolors=target_outline,
+                        linewidths=0.3, zorder=3,
+                    )
+                else:
+                    legend_ax.scatter(
+                        [cx + 0.015], [ry],
+                        s=14, c=entry["color"], marker="o",
+                        transform=legend_ax.transAxes,
+                        linewidths=0, zorder=3,
+                    )
+                legend_ax.text(
+                    cx + 0.040, ry, entry["name"],
+                    transform=legend_ax.transAxes,
+                    fontsize=legend_fontsize, va="center", ha="left",
+                )
+    elif legend_ax is not None:
+        draw_population_legend_axes(legend_ax, rows, group_order, pop_order, styles, config)
+        fig.subplots_adjust(left=0.08, right=0.98, top=0.96, bottom=0.035, hspace=0.16)
+    else:
+        # sci style without combined legend — place legend inside plot
+        used_groups = list(dict.fromkeys(r["group"] for r in other_rows))
+        handles, labels_list = [], []
+        for g in group_order:
+            if g in used_groups:
+                g_rows = [r for r in other_rows if r["group"] == g]
+                if g_rows:
+                    gc = g_rows[0]["group_color"]
+                    handles.append(plt.Line2D([0], [0], marker="o", color="w",
+                                              markerfacecolor=gc, markersize=5, linewidth=0))
+                    labels_list.append(g)
+        if target_rows:
+            handles.append(plt.Line2D([0], [0], marker="*", color="w",
+                                      markerfacecolor=target_color,
+                                      markeredgecolor="black",
+                                      markersize=7, linewidth=0))
+            labels_list.append("Target")
+        if handles:
+            ax.legend(handles, labels_list, loc="best", frameon=False, fontsize=6.5)
+        fig.tight_layout()
+
+    # ── Save ────────────────────────────────────────────────────
+    if png_path is not None:
+        fig.savefig(png_path, dpi=600 if is_nature else 300, bbox_inches="tight",
+                    facecolor="white", edgecolor="none")
+    with PdfPages(path) as pdf_pages:
+        pdf_pages.savefig(fig, dpi=600 if is_nature else 300)
+    # SVG export for editable vector graphics
+    if is_nature and config.get("publication_output_svg", True):
+        svg_path = path.with_suffix(".svg")
+        fig.savefig(svg_path, dpi=300, bbox_inches="tight",
+                    facecolor="white", edgecolor="none",
+                    format="svg")
+    plt.close(fig)
+    return True
+
+
+def draw_population_legend_axes(
+    ax: Any,
+    rows: list[dict[str, Any]],
+    group_order: list[str],
+    pop_order: list[str],
+    styles: Any,
+    config: dict[str, Any],
+) -> None:
+    """Draw grouped population legend on a matplotlib axes."""
+    from smartpca_viz.parser import build_grouped_population_legend
+    import matplotlib.pyplot as plt
+
+    grouped = build_grouped_population_legend(rows, group_order, pop_order, styles.population_symbols)
+
+    entries: list[tuple[str, str, str, str]] = []
+    for block in grouped:
+        entries.append(
+            ("__GROUP__", block["group"], styles.group_colors.get(block["group"], "#999999"), "")
+        )
+        for pop in block["populations"]:
+            entries.append(
+                (
+                    "POP",
+                    pop["population"],
+                    styles.group_colors.get(block["group"], "#999999"),
+                    pop["symbol"],
+                )
+            )
+
+    target_rows = [row for row in rows if row.get("is_target")]
+    if target_rows:
+        entries.append(("__GROUP__", "Target", config.get("target_color", "#FFD400"), ""))
+        for row in target_rows:
+            entries.append(("TARGET", row["population"], config.get("target_color", "#FFD400"), "star"))
+
+    columns = 4
+    rows_per_col = math.ceil(len(entries) / columns)
+    ax.set_axis_off()
+    ax.add_patch(
+        plt.Rectangle(
+            (0.035, 0.035),
+            0.93,
+            0.90,
+            transform=ax.transAxes,
+            fill=False,
+            edgecolor="black",
+            linewidth=0.8,
+        )
+    )
+
+    for idx, (kind, label, color, symbol) in enumerate(entries):
+        col = idx // rows_per_col
+        row = idx % rows_per_col
+        x = 0.06 + col * 0.235
+        y = 0.91 - row * (0.86 / max(rows_per_col - 1, 1))
+
+        if kind == "__GROUP__":
+            ax.text(x + 0.020, y, label, transform=ax.transAxes, fontsize=7.3, va="center", color="black")
+        elif kind == "TARGET":
+            ax.scatter(
+                [x + 0.006],
+                [y],
+                s=30,
+                c=[config.get("target_color", "#FFD400")],
+                marker="o",
+                transform=ax.transAxes,
+                clip_on=False,
+                edgecolors=config.get("target_outline_color", "#FF0000"),
+                linewidths=0.8,
+            )
+            ax.text(x + 0.022, y, label[:32], transform=ax.transAxes, fontsize=6.1, va="center")
+        else:
+            ax.scatter(
+                [x + 0.006],
+                [y],
+                s=24,
+                c="none",
+                marker=MARKER_MAP.get(symbol, "o"),
+                transform=ax.transAxes,
+                clip_on=False,
+                edgecolors=color,
+                linewidths=0.85,
+            )
+            ax.text(x + 0.022, y, label[:32], transform=ax.transAxes, fontsize=6.1, va="center")
+
+
+def add_population_legend_pages(
+    pdf_pages: Any,
+    rows: list[dict[str, Any]],
+    group_order: list[str],
+    pop_order: list[str],
+    styles: Any,
+    config: dict[str, Any],
+    project: str,
+) -> None:
+    """Add population legend pages to a PDF file."""
+    if not HAS_MATPLOTLIB:
+        return
+    fig, ax = plt.subplots(figsize=(12, 8), dpi=300)
+    fig.patch.set_facecolor("white")
+    draw_population_legend_axes(ax, rows, group_order, pop_order, styles, config)
+    pdf_pages.savefig(fig)
+    plt.close(fig)

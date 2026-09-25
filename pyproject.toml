@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartpca_viz"
+version = "2.0.0"
+description = "Interactive PCA visualization for smartpca results — Nature-grade PDF & HTML"
+requires-python = ">=3.10"
+keywords = ["pca", "visualization", "population-genetics", "eigenstrat", "smartpca"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
+
+[tool.setuptools.packages.find]
+include = ["smartpca_viz", "smartpca_viz.*"]
+
+[tool.setuptools.package-data]
+smartpca_viz = ["templates/*"]

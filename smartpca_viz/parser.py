@@ -5,13 +5,25 @@ from __future__ import annotations
 import csv
 import math
 import re
-import sys
 from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any
 
 from smartpca_viz.model import Sample, Styles
 from smartpca_viz.palette import GROUP_PALETTE, POP_PALETTE, SYMBOLS, sanitize_prefix
+
+
+# ─── Input reading ───────────────────────────────────────────────
+
+
+def open_text(path: Path, newline: str | None = None):
+    """Open a text input as UTF-8, dropping a byte-order mark if present.
+
+    EIGENSOFT output and Excel-exported metadata both routinely arrive with a
+    leading BOM; without ``utf-8-sig`` it becomes part of the first token, which
+    silently hides the ``#eigvals`` header or corrupts the first CSV column name.
+    """
+    return path.open(newline=newline, encoding="utf-8-sig")
 
 
 # ─── Evec parsing ────────────────────────────────────────────────
@@ -35,11 +47,11 @@ def find_similar_path(path: Path) -> str | None:
         # Count matching prefix characters
         match_count = sum(1 for a, b in zip(name, cn) if a == b)
         scored.append((match_count, cn))
-    scored.sort(reverse=True)
-    best = scored[0][1]
-    if best != name:
-        return str(candidates[0].absolute())
-    return None
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    best_score, best = scored[0]
+    if best == name or best_score == 0:
+        return None
+    return str((parent / best).resolve())
 
 
 def check_file_exists(path: Path, label: str) -> list[str]:
@@ -68,6 +80,7 @@ def parse_evec(
     eigvals: list[float] = []
     seen_evec: Counter[str] = Counter()
     num_pc = num_pc or None
+    explicit_num_pc = num_pc is not None
 
     if not path.exists():
         return rows, eigvals, warnings
@@ -81,7 +94,7 @@ def parse_evec(
     except OSError:
         pass
 
-    with path.open() as handle:
+    with open_text(path) as handle:
         for line_no, raw in enumerate(handle, 1):
             line = raw.strip()
             if not line:
@@ -101,11 +114,32 @@ def parse_evec(
                 )
                 continue
 
-            # Determine PC column count
-            n = num_pc if num_pc is not None else len(parts) - 2
-            if n is None or n < 2:
+            # Determine PC column count once, from the header or the first data
+            # row, then hold every later row to it. Inferring it per row let a
+            # truncated row silently produce a sample with a different PC count.
+            if num_pc is None:
+                num_pc = len(parts) - 2
+            n = num_pc
+            if n < 2:
                 warnings.append(
                     f"[parser] evec line {line_no}: fewer than 2 PC columns detected ({n}), skipping"
+                )
+                continue
+
+            if len(parts) != n + 2:
+                if explicit_num_pc:
+                    # --num-pc disagrees with the file. Plotting anyway would
+                    # silently fold PC values into sample_id, so stop here.
+                    warnings.append(
+                        f"[parser] evec line {line_no}: {len(parts)} fields but --num-pc "
+                        f"{num_pc} implies {n + 2}. Either --num-pc is wrong or sample_ids "
+                        "contain spaces. Aborting this file rather than mis-splitting it."
+                    )
+                    rows = []
+                    break
+                warnings.append(
+                    f"[parser] evec line {line_no}: expected {n + 2} fields "
+                    f"({n} PCs + id + population) but got {len(parts)}, skipping: {line[:60]!r}"
                 )
                 continue
 
@@ -113,9 +147,9 @@ def parse_evec(
             pc_tokens = parts[-(n + 1) : -1]
             sample_id = " ".join(parts[: -(n + 1)])
 
-            if len(pc_tokens) < 2:
+            if not sample_id:
                 warnings.append(
-                    f"[parser] evec line {line_no}: expected >= 2 PC columns but got {len(pc_tokens)}, skipping"
+                    f"[parser] evec line {line_no}: empty sample_id, skipping"
                 )
                 continue
 
@@ -176,74 +210,104 @@ def parse_eigvals_line(line: str) -> list[float]:
 # ─── Eval parsing ────────────────────────────────────────────────
 
 
+def read_eigenvalues(path: Path, warnings: list[str]) -> list[float]:
+    """Read one eigenvalue per line from a .eval file, skipping comments."""
+    eigvals: list[float] = []
+    with open_text(path) as handle:
+        for raw in handle:
+            token = raw.strip().split()
+            if not token or token[0].startswith("#"):
+                continue
+            try:
+                eigvals.append(float(token[0]))
+            except ValueError:
+                warnings.append(
+                    f"[parser] Ignoring non-numeric eval value in {path.name}: {raw.strip()}"
+                )
+    return eigvals
+
+
 def parse_eval(
     path: Path | None, evec_path: Path
-) -> tuple[list[float], list[str]]:
-    """Parse .eval file for eigenvalues. Tries multiple candidates."""
+) -> tuple[list[float], Path | None, list[str]]:
+    """Parse .eval file for eigenvalues.
+
+    Returns (eigenvalues, source_path, warnings).
+
+    Only the explicitly requested file, or the .eval that shares the evec's own
+    stem when no file was requested, is considered. v2.0.0 additionally fell back
+    to *any* ``*.eval`` in the directory, so a leftover eigenvalue file from
+    another run could quietly relabel the axes of a publication figure.
+    """
     warnings: list[str] = []
-    candidates: list[Path] = []
 
     if path is not None:
         if not path.exists():
-            warnings.append(f"[parser] Explicit eval path not found: {path}")
-        else:
-            candidates.append(path)
-
-    # Try common naming patterns
-    candidates.append(evec_path.with_suffix(".eval"))
-    if evec_path.name.endswith(".evec"):
-        candidates.append(evec_path.with_name(evec_path.name[:-5] + ".eval"))
-
-    # Try any .eval file in the same directory
-    for sibling in evec_path.parent.glob("*.eval"):
-        if sibling not in candidates:
-            candidates.append(sibling)
-
-    seen_files: set[Path] = set()
-    for candidate in candidates:
-        if candidate in seen_files:
-            continue
-        seen_files.add(candidate)
-        if not candidate.exists():
-            continue
-        eigvals = []
-        with candidate.open() as handle:
-            for raw in handle:
-                token = raw.strip().split()
-                if not token:
-                    continue
-                try:
-                    eigvals.append(float(token[0]))
-                except ValueError:
-                    warnings.append(
-                        f"[parser] Ignoring non-numeric eval value in {candidate.name}: {raw.strip()}"
-                    )
+            return [], None, [f"[parser] Requested .eval file not found: {path}"]
+        eigvals = read_eigenvalues(path, warnings)
         if eigvals:
-            return eigvals, warnings
+            return eigvals, path, warnings
+        warnings.append(f"[parser] No numeric eigenvalues found in {path}")
+        return [], None, warnings
 
-    if path is not None:
-        warnings.append(f"[parser] No valid eval data found from any candidate file")
-    return [], warnings
+    sibling = evec_path.with_suffix(".eval")
+    if sibling.exists():
+        eigvals = read_eigenvalues(sibling, warnings)
+        if eigvals:
+            return eigvals, sibling, warnings
+        warnings.append(f"[parser] No numeric eigenvalues found in {sibling}")
+
+    return [], None, warnings
 
 
 # ─── Metadata parsing ────────────────────────────────────────────
+
+
+# A ====Group==== header, optionally with a population glued in front of it
+# (``Pop1====Han====Pop2``) when a file lacking a trailing newline was
+# concatenated with another, and optionally with junk after it.
+POP_LIST_HEADER = re.compile(
+    r"^(?P<lead>.*?)={4,}(?P<name>[^=]+?)={4,}(?P<trail>.*)$"
+)
 
 
 def detect_meta_format(path: Path) -> str:
     """Detect metadata format (poplist vs csv)."""
     if not path.exists():
         return "poplist"
-    with path.open() as handle:
+    if path.suffix.lower() in {".csv", ".tsv"}:
+        return "csv"
+    with open_text(path) as handle:
         for raw in handle:
             stripped = raw.strip()
-            if not stripped:
+            if not stripped or stripped.startswith("#"):
                 continue
-            if stripped.startswith("====") and stripped.endswith("===="):
+            if stripped.startswith("====") or POP_LIST_HEADER.match(stripped):
                 return "poplist"
-            if "," in stripped:
+            if "," in stripped or "\t" in stripped:
                 return "csv"
             break
     return "poplist"
+
+
+def _record_population(
+    population: str,
+    line_no: int,
+    current_group: str,
+    mapping: dict[str, str],
+    pop_order: list[str],
+    warnings: list[str],
+) -> None:
+    """Assign one population to the current group, warning on conflicts."""
+    if population in mapping:
+        if mapping[population] != current_group:
+            warnings.append(
+                f"[parser] Population {population!r} (line {line_no}) appears in "
+                f"{mapping[population]!r} and {current_group!r}; keeping first"
+            )
+        return
+    mapping[population] = current_group
+    pop_order.append(population)
 
 
 def parse_metadata(
@@ -275,13 +339,16 @@ def parse_metadata_csv(
     group_order: list[str] = []
     warnings: list[str] = []
 
-    with path.open(newline="") as handle:
+    with open_text(path, newline="") as handle:
         reader = csv.DictReader(handle)
         required = {"population", "group"}
-        if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
+        fieldnames = [(name or "").strip() for name in (reader.fieldnames or [])]
+        if not fieldnames or not required.issubset(set(fieldnames)):
             raise ValueError(
-                f"Metadata CSV must contain 'population' and 'group' columns. Found: {reader.fieldnames}"
+                f"Metadata CSV {path} must contain 'population' and 'group' columns. "
+                f"Found: {fieldnames or reader.fieldnames}"
             )
+        reader.fieldnames = fieldnames
         for row_no, row in enumerate(reader, 2):  # 2 = header is line 1
             population = (row.get("population") or "").strip()
             group = (row.get("group") or "").strip()
@@ -310,67 +377,66 @@ def parse_metadata_csv(
 def parse_metadata_poplist(
     path: Path,
 ) -> tuple[dict[str, str], list[str], list[str], list[str]]:
-    """Parse metadata from ====Group==== format."""
+    """Parse metadata from ====Group==== format.
+
+    Blank lines and ``#`` comments are ignored. A line that holds a header plus
+    trailing content is reported rather than having the trailing content turned
+    into a second, phantom group.
+    """
     mapping: dict[str, str] = {}
     pop_order: list[str] = []
     group_order: list[str] = []
     warnings: list[str] = []
     current_group = "Unknown"
     header_count = 0
+    glued = 0
 
-    with path.open() as handle:
+    def enter_group(name: str, line_no: int) -> None:
+        nonlocal current_group, header_count
+        header_count += 1
+        current_group = name or "Unknown"
+        if current_group not in group_order:
+            group_order.append(current_group)
+
+    with open_text(path) as handle:
         for line_no, raw in enumerate(handle, 1):
             line = raw.strip()
-            if not line:
+            if not line or line.startswith("#"):
                 continue
 
-            # Handle concatenated lines: "PopName====Group==== ..."
-            # This happens when a poplist file without trailing newline
-            # is concatenated with another file via `cat`.
-            if "====" in line:
-                parts = line.split("====")
-                # First part before ==== is a population name (if any)
-                first = parts[0].strip()
-                if first:
-                    population = first.split()[0]
-                    if population:
-                        if population in mapping and mapping[population] != current_group:
-                            warnings.append(
-                                f"[parser] Population {population!r} (line {line_no}) appears in "
-                                f"{mapping[population]!r} and {current_group!r}; keeping first"
-                            )
-                        elif population not in mapping:
-                            mapping[population] = current_group
-                            pop_order.append(population)
-                # Remaining parts contain ====headers====
-                for p in parts[1:]:
-                    p = p.strip()
-                    if p:
-                        header_count += 1
-                        current_group = p or "Unknown"
-                        if current_group not in group_order:
-                            group_order.append(current_group)
-                continue
-
-            # Group header
-            if line.startswith("====") and line.endswith("===="):
-                header_count += 1
-                current_group = re.sub(r"^=+|=+$", "", line).strip() or "Unknown"
-                if current_group not in group_order:
-                    group_order.append(current_group)
-                continue
-
-            population = line.split()[0]
-            if not population:
-                continue
-
-            if population in mapping:
-                if mapping[population] != current_group:
-                    warnings.append(
-                        f"[parser] Population {population!r} (line {line_no}) appears in "
-                        f"{mapping[population]!r} and {current_group!r}; keeping first"
+            header = POP_LIST_HEADER.match(line)
+            if header:
+                lead = header.group("lead").strip()
+                if lead:
+                    # "Pop1====Han====" — the population belongs to the group
+                    # that was current before this header.
+                    glued += 1
+                    _record_population(
+                        lead.split()[0], line_no, current_group,
+                        mapping, pop_order, warnings,
                     )
+                trail = header.group("trail").strip()
+                if trail:
+                    warnings.append(
+                        f"[parser] poplist line {line_no}: ignoring content after "
+                        f"===={header.group('name').strip()}==== header: {trail[:40]!r}"
+                    )
+                enter_group(header.group("name").strip(), line_no)
                 continue
+
+            tokens = line.split()
+            population = tokens[0]
+            if set(population) == {"="}:
+                warnings.append(
+                    f"[parser] poplist line {line_no}: group header has an empty "
+                    f"name ({line!r}); ignoring it"
+                )
+                continue
+            if len(tokens) > 1:
+                warnings.append(
+                    f"[parser] poplist line {line_no}: extra columns after "
+                    f"{population!r} ignored: {' '.join(tokens[1:])[:40]!r}"
+                )
 
             if current_group == "Unknown" and header_count == 0:
                 warnings.append(
@@ -379,11 +445,20 @@ def parse_metadata_poplist(
                 if current_group not in group_order:
                     group_order.append(current_group)
 
-            mapping[population] = current_group
-            pop_order.append(population)
+            _record_population(population, line_no, current_group, mapping, pop_order, warnings)
+
+    if glued:
+        warnings.append(
+            f"[parser] {glued} {'line was' if glued == 1 else 'lines were'} glued "
+            "population-name + ====Group==== header, which usually means a poplist "
+            "without a trailing newline was concatenated with another"
+        )
 
     if header_count == 0:
-        warnings.append(f"[parser] No '====Group====' headers found in poplist file; all samples assigned to 'Unknown'")
+        warnings.append(
+            f"[parser] No '====Group====' headers found in {path.name}; every sample "
+            "was assigned group 'Unknown'. If this file is a CSV, pass --meta-format csv."
+        )
 
     if not mapping:
         warnings.append(f"[parser] No valid metadata entries found in: {path}")
@@ -404,27 +479,27 @@ def parse_poplist_groups(path: Path) -> tuple[list[str], list[str]]:
         return [], warnings
 
     groups: list[str] = []
-    with path.open() as handle:
+    with open_text(path) as handle:
         for line_no, raw in enumerate(handle, 1):
             line = raw.strip()
-            if not line:
+            if not line or line.startswith("#"):
                 continue
-            if line.startswith("====") and line.endswith("===="):
-                group = re.sub(r"^=+|=+$", "", line).strip()
-                if group:
-                    groups.append(group)
+            header = POP_LIST_HEADER.match(line)
+            if not header:
+                continue
+            group = header.group("name").strip()
+            if not group:
+                warnings.append(
+                    f"[parser] {path.name} line {line_no}: group header has an empty name"
+                )
+                continue
+            if group not in groups:
+                groups.append(group)
 
     if not groups:
         warnings.append(f"[parser] No ====Group==== headers found in poplist: {path}")
-    else:
-        info(f"Parsed {len(groups)} groups from {path.name}")
 
     return groups, warnings
-
-
-def info(message: str) -> None:
-    """Print informational message (local helper, mirrors cli.info)."""
-    print(f"✓ {message}")
 
 
 # ─── Targets parsing ─────────────────────────────────────────────
@@ -443,7 +518,7 @@ def parse_targets(
         return [], warnings
 
     targets: list[dict[str, str]] = []
-    with path.open(newline="") as handle:
+    with open_text(path, newline="") as handle:
         reader = csv.DictReader(handle)
         if not reader.fieldnames or "sample_id" not in reader.fieldnames:
             raise ValueError(
@@ -469,15 +544,16 @@ def parse_targets(
 
 def merge_data(
     pca_rows: list[dict[str, Any]],
-    metadata: dict[str, str],
-    targets: list[dict[str, str]],
+    metadata: dict[str, str] | None,
+    targets: list[dict[str, str]] | None,
     config: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Merge PCA data with metadata and targets. Returns (merged_rows, warnings)."""
     warnings: list[str] = []
-
+    # The public PCAVisualizer API allows omitting either input file.
+    metadata = metadata or {}
     target_map: dict[str, str] = {}
-    for target in targets:
+    for target in targets or ():
         if target["sample_id"] in target_map:
             warnings.append(
                 f"[parser] Duplicate target sample_id: {target['sample_id']!r}; keeping first label"
@@ -565,16 +641,25 @@ def assign_styles(
     group_order: list[str],
     pop_order: list[str],
     config: dict[str, Any],
-) -> Styles:
-    """Assign colors and symbols to each row based on group/population order."""
+) -> tuple[Styles, list[str]]:
+    """Assign colors and symbols to each row based on group/population order.
+
+    Returns ``(styles, warnings)``. Palette-exhaustion warnings are only emitted
+    for the palette the chosen ``color_by`` actually draws with, and the symbol
+    collision warning covers the case where a group-coloured plot has more
+    populations than symbols (so two populations become indistinguishable).
+    """
+    warnings: list[str] = []
+    color_by = config.get("color_by", "group")
+
     group_colors = {
         group: GROUP_PALETTE[idx % len(GROUP_PALETTE)]
         for idx, group in enumerate(group_order)
     }
-    if len(group_order) > len(GROUP_PALETTE):
-        print(
-            f"WARNING: {len(group_order)} groups but only {len(GROUP_PALETTE)} palette colors; colors will repeat",
-            file=sys.stderr,
+    if color_by == "group" and len(group_order) > len(GROUP_PALETTE):
+        warnings.append(
+            f"[style] {len(group_order)} groups but only {len(GROUP_PALETTE)} "
+            "group-palette colors; groups will repeat colors"
         )
 
     for group in config.get("target_groups", ["Target"]):
@@ -584,16 +669,27 @@ def assign_styles(
         pop: POP_PALETTE[idx % len(POP_PALETTE)]
         for idx, pop in enumerate(pop_order)
     }
-    if len(pop_order) > len(POP_PALETTE):
-        print(
-            f"WARNING: {len(pop_order)} populations but only {len(POP_PALETTE)} palette colors; colors will repeat",
-            file=sys.stderr,
+    if color_by == "population" and len(pop_order) > len(POP_PALETTE):
+        warnings.append(
+            f"[style] {len(pop_order)} populations but only {len(POP_PALETTE)} "
+            "population-palette colors; populations will repeat colors"
         )
 
     pop_symbols = {
         pop: SYMBOLS[idx % len(SYMBOLS)]
         for idx, pop in enumerate(pop_order)
     }
+    if color_by == "group" and len(pop_order) > len(SYMBOLS):
+        by_symbol: dict[str, list[str]] = {}
+        for pop, symbol in pop_symbols.items():
+            by_symbol.setdefault(symbol, []).append(pop)
+        colliding = sum(len(pops) for pops in by_symbol.values() if len(pops) > 1)
+        warnings.append(
+            f"[style] color_by=group uses population symbols to tell populations "
+            f"apart, but {len(pop_order)} populations share only {len(SYMBOLS)} "
+            f"symbols: {colliding} populations collide with another on both color "
+            "and symbol"
+        )
 
     if "Unknown" not in group_colors:
         group_colors["Unknown"] = "#999999"
@@ -603,10 +699,13 @@ def assign_styles(
         row["population_color"] = pop_colors.get(row["population"], "#999999")
         row["symbol"] = pop_symbols.get(row["population"], "circle")
 
-    return Styles(
-        group_colors=group_colors,
-        population_colors=pop_colors,
-        population_symbols=pop_symbols,
+    return (
+        Styles(
+            group_colors=group_colors,
+            population_colors=pop_colors,
+            population_symbols=pop_symbols,
+        ),
+        warnings,
     )
 
 
@@ -677,6 +776,93 @@ def explained_variance_labels(eigvals: list[float]) -> tuple[str, str]:
             f"PC2 ({eigvals[1] / total * 100:.2f}%)",
         )
     return "PC1", "PC2"
+
+
+def resolve_eigenvalues(
+    eval_eigvals: list[float],
+    eval_source: Path | None,
+    evec_eigvals: list[float],
+    config: dict[str, Any],
+) -> tuple[list[float], dict[str, Any], list[str]]:
+    """Pick which eigenvalue set the axis labels are computed from.
+
+    Returns (eigvals, provenance, warnings).
+
+    The .eval file lists every eigenvalue smartpca computed while the evec's
+    ``#eigvals`` line lists only the retained columns, so the two give very
+    different explained-variance percentages for the same PC1. v2.0.0 chose
+    silently, which made the figure's axis label depend on whether an .eval
+    happened to sit next to the evec.
+    """
+    warnings: list[str] = []
+    preference = str(config.get("eigenvalue_source", "auto")).lower()
+    if preference not in {"auto", "eval", "evec"}:
+        warnings.append(
+            f"[config] eigenvalue_source={preference!r} is not one of "
+            "['auto', 'evec', 'eval']; using 'auto'"
+        )
+        preference = "auto"
+
+    eval_label = f"eval:{eval_source.name}" if eval_source else "eval"
+
+    chosen: list[float] = []
+    used: str | None = None
+    if preference == "eval":
+        if eval_eigvals:
+            chosen, used = eval_eigvals, eval_label
+        elif evec_eigvals:
+            warnings.append(
+                "[parser] eigenvalue_source='eval' but no .eval eigenvalues were read; "
+                "falling back to the evec #eigvals line"
+            )
+            chosen, used = evec_eigvals, "evec:#eigvals"
+    elif preference == "evec":
+        if evec_eigvals:
+            chosen, used = evec_eigvals, "evec:#eigvals"
+        elif eval_eigvals:
+            warnings.append(
+                "[parser] eigenvalue_source='evec' but the evec has no #eigvals line; "
+                "falling back to the .eval file"
+            )
+            chosen, used = eval_eigvals, eval_label
+    elif eval_eigvals:
+        chosen, used = eval_eigvals, eval_label
+    elif evec_eigvals:
+        chosen, used = evec_eigvals, "evec:#eigvals"
+        warnings.append(
+            "[parser] No .eval eigenvalues available, so axis percentages are "
+            f"computed from the evec #eigvals line: the denominator is the "
+            f"{len(evec_eigvals)} retained PC"
+            f"{'s' if len(evec_eigvals) != 1 else ''} only, which overstates "
+            "explained variance relative to the full smartpca run"
+        )
+
+    if not chosen:
+        warnings.append(
+            "[parser] No eigenvalues available from either source; axis labels will "
+            "omit explained-variance percentages"
+        )
+
+    if eval_eigvals and evec_eigvals and len(eval_eigvals) != len(evec_eigvals):
+        def pc1_percent(vals: list[float]) -> float:
+            total = sum(vals)
+            return vals[0] / total * 100 if vals and total > 0 else float("nan")
+
+        warnings.append(
+            f"[parser] Eigenvalue count differs between sources: .eval has "
+            f"{len(eval_eigvals)} values, the evec #eigvals line has "
+            f"{len(evec_eigvals)}. Explained variance for PC1 is "
+            f"{pc1_percent(eval_eigvals):.2f}% over the .eval set but "
+            f"{pc1_percent(evec_eigvals):.2f}% over the retained columns; this run labels "
+            f"the axes with '{used}'. Set eigenvalue_source to choose deliberately."
+        )
+
+    provenance = {
+        "eigenvalue_source": used,
+        "eigenvalue_count": len(chosen),
+        "eigenvalue_total": sum(chosen) if chosen else None,
+    }
+    return chosen, provenance, warnings
 
 
 def resolve_project_prefix(project: str | None, targets: list[dict[str, str]]) -> str:

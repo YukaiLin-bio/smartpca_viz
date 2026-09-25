@@ -311,6 +311,8 @@ def generate_report_pdf(
     rows: list[dict[str, Any]],
     group_order: list[str],
     pop_order: list[str],
+    styles: Any,
+    eigvals: list[float],
     input_paths: dict[str, Any],
     output_files: list[Path],
     config: dict[str, Any],
@@ -319,7 +321,8 @@ def generate_report_pdf(
 ) -> None:
     """Generate report PDF. Tries reportlab first, falls back to SimplePDF."""
     if generate_report_pdf_reportlab(
-        path, rows, group_order, pop_order, input_paths, output_files, config, project,
+        path, rows, group_order, pop_order, styles, eigvals,
+        input_paths, output_files, config, project,
         provenance=provenance,
     ):
         return
@@ -414,6 +417,8 @@ def generate_report_pdf_reportlab(
     rows: list[dict[str, Any]],
     group_order: list[str],
     pop_order: list[str],
+    styles: Any,
+    eigvals: list[float],
     input_paths: dict[str, Any],
     output_files: list[Path],
     config: dict[str, Any],
@@ -435,22 +440,22 @@ def generate_report_pdf_reportlab(
         return False
 
     tmp_png = None
+    tmp_pdf = path.with_name(f".{path.stem}_report_plot.tmp.pdf")
     try:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
             tmp_png = Path(handle.name)
 
-        styles_for_plot = {
-            "group_colors": {row["group"]: row.get("group_color", "#999999") for row in rows},
-            "population_symbols": {row["population"]: row.get("symbol", "circle") for row in rows},
-        }
-
+        # The report embeds the same figure as the publication PDF, so it must
+        # reuse the real Styles object and eigenvalues. v2.0.0 passed a plain dict
+        # here, which raised AttributeError inside the renderer and was swallowed,
+        # so every report degraded to the draft plot with bare "PC1"/"PC2" axes.
         generate_publication_pdf_matplotlib(
-            path.with_suffix(".report_plot_tmp.pdf"),
+            tmp_pdf,
             rows,
             group_order,
             pop_order,
-            styles_for_plot,  # type: ignore[arg-type]
-            [],
+            styles,
+            eigvals,
             config,
             project,
             png_path=tmp_png,
@@ -459,14 +464,14 @@ def generate_report_pdf_reportlab(
         doc = SimpleDocTemplate(
             str(path), pagesize=A4, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36
         )
-        styles = getSampleStyleSheet()
+        pdf_styles = getSampleStyleSheet()
         story = []
         story.append(
-            Paragraph(f"{html.escape(project)} smartpca visualization report", styles["Title"])
+            Paragraph(f"{html.escape(project)} smartpca visualization report", pdf_styles["Title"])
         )
         story.append(
             Paragraph(
-                f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles["Normal"]
+                f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", pdf_styles["Normal"]
             )
         )
         story.append(Spacer(1, 0.18 * inch))
@@ -483,7 +488,7 @@ def generate_report_pdf_reportlab(
                 str(sum(1 for row in rows if row["is_modern_background"])),
             ],
         ]
-        story.append(Paragraph("Summary", styles["Heading2"]))
+        story.append(Paragraph("Summary", pdf_styles["Heading2"]))
         story.append(_reportlab_table(summary, direct_imports))
         story.append(Spacer(1, 0.14 * inch))
 
@@ -491,20 +496,20 @@ def generate_report_pdf_reportlab(
         for key, value in input_paths.items():
             if value:
                 input_table.append([key, str(value)])
-        story.append(Paragraph("Input files", styles["Heading2"]))
+        story.append(Paragraph("Input files", pdf_styles["Heading2"]))
         story.append(
             _reportlab_table(input_table, direct_imports, col_widths=[1.2 * inch, 5.2 * inch])
         )
         story.append(Spacer(1, 0.14 * inch))
 
         if tmp_png and tmp_png.exists() and tmp_png.stat().st_size > 0:
-            story.append(Paragraph("PC1 vs PC2 plot", styles["Heading2"]))
+            story.append(Paragraph("PC1 vs PC2 plot", pdf_styles["Heading2"]))
             story.append(
                 Image(str(tmp_png), width=6.6 * inch, height=5.2 * inch, kind="proportional")
             )
 
         story.append(PageBreak())
-        story.append(Paragraph("Group sample counts", styles["Heading2"]))
+        story.append(Paragraph("Group sample counts", pdf_styles["Heading2"]))
         group_counts = Counter(row["group"] for row in rows)
         group_table = [["Group", "N"]] + [
             [group, str(group_counts[group])] for group in group_order if group in group_counts
@@ -514,7 +519,7 @@ def generate_report_pdf_reportlab(
         )
         story.append(Spacer(1, 0.18 * inch))
 
-        story.append(Paragraph("Population sample counts", styles["Heading2"]))
+        story.append(Paragraph("Population sample counts", pdf_styles["Heading2"]))
         pop_counts = Counter(row["population"] for row in rows)
         pop_table = [["Population", "N"]] + [
             [pop, str(pop_counts[pop])] for pop in pop_order if pop in pop_counts
@@ -524,42 +529,53 @@ def generate_report_pdf_reportlab(
         )
 
         story.append(PageBreak())
-        story.append(Paragraph("Parameters", styles["Heading2"]))
+        story.append(Paragraph("Parameters", pdf_styles["Heading2"]))
         config_table = [["Parameter", "Value"]] + [[key, str(value)] for key, value in config.items()]
         story.append(
             _reportlab_table(config_table, direct_imports, col_widths=[2.5 * inch, 3.8 * inch])
         )
         story.append(Spacer(1, 0.18 * inch))
-        story.append(Paragraph("Rendering", styles["Heading2"]))
+        story.append(Paragraph("Rendering", pdf_styles["Heading2"]))
         if provenance:
             prov_table = [["Key", "Value"]]
-            for k in ["renderer", "fallback_reason", "matplotlib_version",
-                       "scipy_available", "adjusttext_available", "python_version",
-                       "publication_svg_path", "modern_label_mode",
-                       "modern_population_label_count"]:
-                v = provenance.get(k)
-                if v is not None:
-                    prov_table.append([k, str(v)])
+            prov_table += [
+                [key, str(value)]
+                for key, value in provenance.items()
+                if value is not None
+            ]
             story.append(
                 _reportlab_table(prov_table, direct_imports, col_widths=[2.5 * inch, 3.8 * inch])
             )
         else:
-            story.append(Paragraph("(no provenance recorded)", styles["BodyText"]))
+            story.append(Paragraph("(no provenance recorded)", pdf_styles["BodyText"]))
         story.append(Spacer(1, 0.18 * inch))
-        story.append(Paragraph("Output files", styles["Heading2"]))
+        story.append(Paragraph("Output files", pdf_styles["Heading2"]))
         output_table = [["File"]] + [[str(out)] for out in output_files]
         story.append(
             _reportlab_table(output_table, direct_imports, col_widths=[6.4 * inch])
         )
         story.append(Spacer(1, 0.18 * inch))
-        story.append(Paragraph("Legend notes", styles["Heading2"]))
+        story.append(Paragraph("Legend notes", pdf_styles["Heading2"]))
+        color_note = (
+            "Colors encode populations."
+            if str(config.get("color_by", "group")).lower() == "population"
+            else "Colors encode groups; marker shapes distinguish populations within a group."
+        )
+        modern_note = (
+            " Modern groups rendered as a background layer: "
+            + ", ".join(str(g) for g in config.get("modern_groups", []))
+            if config.get("modern_background")
+            else ""
+        )
         story.append(
             Paragraph(
-                "Colors encode groups. Marker shapes encode populations. "
-                "Target samples are drawn as large star markers with black outlines and labels. "
-                "When modern_background is enabled, configured modern groups are rendered as "
-                "a low-visibility gray background layer.",
-                styles["BodyText"],
+                f"{color_note} Target samples are drawn as large "
+                f"{config.get('target_shape', 'star')} markers in "
+                f"{config.get('target_color', '#D81B60')} with "
+                f"{config.get('target_outline_color', '#222222')} outlines"
+                f"{'. ' if config.get('label_targets') else '; labels are off. '}"
+                f"{modern_note}".strip(),
+                pdf_styles["BodyText"],
             )
         )
 
@@ -577,7 +593,6 @@ def generate_report_pdf_reportlab(
                 tmp_png.unlink()
             except OSError:
                 pass
-        tmp_pdf = path.with_suffix(".report_plot_tmp.pdf")
         if tmp_pdf.exists():
             try:
                 tmp_pdf.unlink()

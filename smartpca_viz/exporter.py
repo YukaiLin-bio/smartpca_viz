@@ -133,11 +133,9 @@ def write_log(
     # Rendering provenance
     if provenance:
         lines.append("Rendering:")
-        for key in ["renderer", "fallback_reason", "matplotlib_version",
-                     "scipy_available", "adjusttext_available", "python_version",
-                     "publication_svg_path", "modern_label_mode",
-                     "modern_population_label_count"]:
-            val = provenance.get(key)
+        # Dump every key: a fixed allow-list silently dropped new provenance
+        # fields (e.g. which eigenvalue set labelled the axes).
+        for key, val in provenance.items():
             if val is not None:
                 lines.append(f"  {key}: {val}")
         # Note about adjustText

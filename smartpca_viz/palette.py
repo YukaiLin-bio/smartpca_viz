@@ -9,7 +9,7 @@ Uses colorblind-safe palettes inspired by:
 
 from __future__ import annotations
 
-from typing import Any
+import re
 
 # ─── Nature-grade group palette ────────────────────────────────────
 # Colorblind-safe, publication-quality colors.
@@ -89,9 +89,7 @@ def muted_color(hex_color: str, strength: float = 1.0) -> str:
 
     Returns muted hex color string.
     """
-    r = int(hex_color[1:3], 16) / 255
-    g = int(hex_color[3:5], 16) / 255
-    b = int(hex_color[5:7], 16) / 255
+    r, g, b = hex_to_rgb(hex_color)
 
     mx = max(r, g, b)
     mn = min(r, g, b)
@@ -152,16 +150,33 @@ def nature_modern_color(group_color: str) -> str:
 
 
 def hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
-    """Convert hex color (#RRGGBB) to (R, G, B) in 0-1 range."""
+    """Convert hex color (#RRGGBB or #RGB) to (R, G, B) in 0-1 range.
+
+    Unparseable input degrades to mid-grey rather than raising: this is called
+    on config-supplied colors during rendering, where a bad color should not
+    abort an hour-long run.
+    """
     value = hex_color.strip().lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
     if len(value) != 6:
         return 0.5, 0.5, 0.5
-    return int(value[0:2], 16) / 255, int(value[2:4], 16) / 255, int(value[4:6], 16) / 255
+    try:
+        return (
+            int(value[0:2], 16) / 255,
+            int(value[2:4], 16) / 255,
+            int(value[4:6], 16) / 255,
+        )
+    except ValueError:
+        return 0.5, 0.5, 0.5
 
 
 def sanitize_prefix(value: str) -> str:
-    """Sanitize a string for use as a filename prefix."""
-    import re
+    """Sanitize a string for use as a filename prefix.
 
-    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", value.strip())
+    ``\\w`` is Unicode-aware, so CJK labels survive; a Python-identifier-style
+    blacklist (``[^A-Za-z0-9_.-]``) turned every Chinese project name into ``_``.
+    """
+    cleaned = re.sub(r"[^\w.-]+", "_", value.strip(), flags=re.UNICODE)
+    cleaned = cleaned.strip("._-")
     return cleaned or "smartpca_viz"

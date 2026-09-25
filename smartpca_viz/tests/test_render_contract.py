@@ -27,15 +27,18 @@ class TestNatureRequiresMatplotlib:
 
     def test_target_shape_valid_values(self):
         config = default_config()
-        # Valid shapes should not warn
-        for shape in ["star", "circle", "square", "triangle", "diamond"]:
+        # Every shape the renderers know how to draw must be accepted.
+        for shape in [
+            "star", "circle", "square", "triangle", "diamond",
+            "cross", "x", "pentagon", "hexagon",
+        ]:
             config["target_shape"] = shape
             issues = validate_config(config)
             assert not any("target_shape" in i for i in issues)
 
     def test_target_shape_invalid_rejected(self):
         config = default_config()
-        config["target_shape"] = "hexagon"
+        config["target_shape"] = "heptagon"
         issues = validate_config(config)
         assert any("target_shape" in i for i in issues)
 

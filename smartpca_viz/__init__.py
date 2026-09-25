@@ -22,6 +22,7 @@ from smartpca_viz.parser import (
     merge_data,
     build_orders,
     assign_styles,
+    resolve_eigenvalues,
     resolve_project_prefix,
 )
 from smartpca_viz.exporter import write_merged_data, write_readme, write_log
@@ -74,6 +75,60 @@ class PCAVisualizer:
     def config(self, value: dict[str, Any]) -> None:
         self._config.update(value)
 
+    def _parse_and_merge(self) -> tuple[dict[str, Any], list[str]]:
+        """Run the parse/merge stage once, returning intermediates and warnings.
+
+        v2.0.0 discarded every parser warning here, so the programmatic API could
+        report success while quietly having dropped rows or mis-detected formats.
+        """
+        warnings: list[str] = []
+
+        config_issues = validate_config(self._config)
+        warnings.extend(config_issues)
+
+        pca_rows, evec_eigvals, evec_warnings = parse_evec(
+            self.evec_path, num_pc=self.num_pc
+        )
+        warnings.extend(evec_warnings)
+        if not pca_rows:
+            raise ValueError(f"No valid samples parsed from evec file: {self.evec_path}")
+
+        eval_eigvals, eval_source, eval_warnings = parse_eval(self.eval_path, self.evec_path)
+        warnings.extend(eval_warnings)
+        eigvals, _provenance, resolve_warnings = resolve_eigenvalues(
+            eval_eigvals, eval_source, evec_eigvals, self._config
+        )
+        warnings.extend(resolve_warnings)
+
+        metadata, pop_order, group_order, meta_warnings = parse_metadata(
+            self.meta_path, self.meta_format
+        )
+        warnings.extend(meta_warnings)
+
+        targets, target_warnings = parse_targets(self.targets_path)
+        warnings.extend(target_warnings)
+
+        merged, merge_warnings = merge_data(pca_rows, metadata, targets, self._config)
+        warnings.extend(merge_warnings)
+        group_order, pop_order = build_orders(merged, pop_order, group_order)
+        styles, style_warnings = assign_styles(
+            merged, group_order, pop_order, self._config
+        )
+        warnings.extend(style_warnings)
+
+        return (
+            {
+                "merged": merged,
+                "group_order": group_order,
+                "pop_order": pop_order,
+                "styles": styles,
+                "eigvals": eigvals,
+                "targets": targets,
+                "eval_source": eval_source,
+            },
+            warnings,
+        )
+
     def run(
         self,
         output_dir: str | Path = Path("output"),
@@ -83,19 +138,13 @@ class PCAVisualizer:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Parse
-        pca_rows, evec_eigvals, _ = parse_evec(self.evec_path, num_pc=self.num_pc)
-        eval_eigvals, _ = parse_eval(self.eval_path, self.evec_path)
-        eigvals = eval_eigvals or evec_eigvals
-
-        metadata, pop_order, group_order, _ = parse_metadata(self.meta_path, self.meta_format)
-        targets, _ = parse_targets(self.targets_path)
-        project_prefix = resolve_project_prefix(project, targets)
-
-        # Merge
-        merged, _ = merge_data(pca_rows, metadata, targets, self._config)
-        group_order, pop_order = build_orders(merged, pop_order, group_order)
-        styles = assign_styles(merged, group_order, pop_order, self._config)
+        data, warnings = self._parse_and_merge()
+        merged = data["merged"]
+        group_order = data["group_order"]
+        pop_order = data["pop_order"]
+        styles = data["styles"]
+        eigvals = data["eigvals"]
+        project_prefix = resolve_project_prefix(project, data["targets"])
 
         # Output paths
         output_files = [
@@ -123,16 +172,16 @@ class PCAVisualizer:
             "evec": self.evec_path,
             "meta": self.meta_path,
             "targets": self.targets_path,
-            "eval": self.eval_path,
+            "eval": data["eval_source"],
         }
         generate_report_pdf(
             output_files[2], output_files[1], merged, group_order, pop_order,
-            input_paths, output_files, self._config, project_prefix,
+            styles, eigvals, input_paths, output_files, self._config, project_prefix,
         )
         write_yaml(output_files[4], self._config)
         command = f"python -m smartpca_viz --evec {self.evec_path} --meta {self.meta_path}"
         write_readme(output_files[5], project_prefix, command, self._config, output_files)
-        write_log(output_files[6], input_paths, out_dir, merged, [], output_files)
+        write_log(output_files[6], input_paths, out_dir, merged, warnings, output_files)
 
         return ParsedData(
             samples=merged,
@@ -142,27 +191,19 @@ class PCAVisualizer:
             eigvals=eigvals,
             config=self._config,
             project=project_prefix,
-            warnings=[],
+            warnings=warnings,
         )
 
     def parse_only(self) -> ParsedData:
         """Parse and merge data without generating outputs."""
-        pca_rows, evec_eigvals, _ = parse_evec(self.evec_path, num_pc=self.num_pc)
-        eval_eigvals, _ = parse_eval(self.eval_path, self.evec_path)
-        eigvals = eval_eigvals or evec_eigvals
-        metadata, pop_order, group_order, _ = parse_metadata(self.meta_path, self.meta_format)
-        targets, _ = parse_targets(self.targets_path)
-        project_prefix = resolve_project_prefix(None, targets)
-        merged, _ = merge_data(pca_rows, metadata, targets, self._config)
-        group_order, pop_order = build_orders(merged, pop_order, group_order)
-        styles = assign_styles(merged, group_order, pop_order, self._config)
+        data, warnings = self._parse_and_merge()
         return ParsedData(
-            samples=merged,
-            group_order=group_order,
-            pop_order=pop_order,
-            styles=styles,
-            eigvals=eigvals,
+            samples=data["merged"],
+            group_order=data["group_order"],
+            pop_order=data["pop_order"],
+            styles=data["styles"],
+            eigvals=data["eigvals"],
             config=self._config,
-            project=project_prefix,
-            warnings=[],
+            project=resolve_project_prefix(None, data["targets"]),
+            warnings=warnings,
         )

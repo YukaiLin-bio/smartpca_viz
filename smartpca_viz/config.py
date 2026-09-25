@@ -1,9 +1,24 @@
-"""Configuration loading, validation, and defaults."""
+"""Configuration loading, validation, and defaults.
+
+Config files are YAML, parsed with PyYAML so that comments, quoting, nesting and
+boolean spellings behave the way a user expects of a `.yaml` file. The emitted
+`*_config.yaml` provenance artifact is written by this module (not
+`yaml.safe_dump`) so that it stays human-readable and always round-trips.
+"""
 
 from __future__ import annotations
 
+import difflib
+import re
 from pathlib import Path
 from typing import Any
+
+try:
+    import yaml
+
+    HAS_YAML = True
+except ImportError:  # pragma: no cover - exercised only without PyYAML
+    HAS_YAML = False
 
 
 def default_config() -> dict[str, Any]:
@@ -36,10 +51,12 @@ def default_config() -> dict[str, Any]:
             "Tai-Kadai",
             "Tibetan-Burman",
         ],
+        "ancient_groups": [],
         "modern_background_color": "#6699CC",
         "modern_background_alpha": 0.55,
         "modern_background_size_multiplier": 3.0,
         "modern_background_show_legend": False,
+        "modern_background_labels": False,
         "html_use_webgl_threshold": 2000,
         "point_size": 5.0,
         "target_label_fontsize": 12,
@@ -48,6 +65,8 @@ def default_config() -> dict[str, Any]:
         "pdf_combine_plot_and_legend": True,
         "pdf_combined_width_in": 12.0,
         "pdf_combined_height_in": 14.2,
+        "pdf_dpi": 600,
+        "output_formats": ["pdf"],
         # Publication renderer contract
         "publication_renderer": "matplotlib",
         "publication_legend": "groups",
@@ -56,32 +75,45 @@ def default_config() -> dict[str, Any]:
         "modern_label_mode": "none",
         "publication_target_label": True,
         "publication_output_svg": True,
+        # Nature style geometry
+        "pdf_nature_col_width": 3.5,
+        "pdf_nature_legend_width": 2.2,
+        "pdf_nature_tight": True,
+        # Density overlay
+        "kde_shared_scale": True,
+        "kde_grid_size": 400,
+        # Which eigenvalue set the axis "explained variance" percentages use
+        "eigenvalue_source": "auto",
     }
 
 
-def parse_bool(value: str) -> bool:
-    return value.strip().lower() in {"true", "yes", "y", "1", "on"}
+# ─── Loading ───────────────────────────────────────────────────────
+
+# Keys whose default is a list, so `key:` (null) becomes [] instead of crashing
+# every downstream `for ... in config[key]`.
+_LIST_KEYS = frozenset(
+    key for key, value in default_config().items() if isinstance(value, list)
+)
 
 
-def parse_scalar(value: str) -> Any:
-    value = value.strip()
-    if value.lower() in {"true", "false"}:
-        return parse_bool(value)
-    try:
-        if "." in value:
-            return float(value)
-        return int(value)
-    except ValueError:
-        return value.strip('"').strip("'")
+def _yaml_error_message(exc: Exception) -> str:
+    """Turn a PyYAML exception into a single line with a position."""
+    problem = getattr(exc, "problem", None) or str(exc)
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    if mark is not None:
+        return f"line {mark.line + 1}, column {mark.column + 1}: {problem}"
+    return str(problem)
 
 
 def load_config(
     path: Path | None,
     base_config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Load config from YAML-like file. Returns (config, warnings).
+    """Load config from a YAML file. Returns (config, warnings).
 
-    Improved error messages include line numbers and file context.
+    Unknown keys are kept (so a newer file still works with an older build) but
+    reported, because a typo'd key otherwise silently changes the figure with no
+    trace.
     """
     config = dict(base_config) if base_config is not None else default_config()
     warnings: list[str] = []
@@ -89,104 +121,220 @@ def load_config(
     if path is None:
         return config, warnings
     if not path.exists():
-        warnings.append(f"Config file not found: {path}")
+        warnings.append(f"[config] Config file not found: {path}")
+        return config, warnings
+    if not HAS_YAML:
+        warnings.append(
+            f"[config] PyYAML is not installed, so {path.name} was NOT read and "
+            "built-in defaults are in use. Install with: pip install PyYAML"
+        )
         return config, warnings
 
-    current_list_key: str | None = None
-    with path.open() as handle:
-        lines = list(handle)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.append(f"[config] Could not read {path}: {exc}")
+        return config, warnings
 
-    for line_no, raw in enumerate(lines, 1):
-        line = raw.rstrip("\n")
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        warnings.append(
+            f"[config] {path.name}: invalid YAML ({_yaml_error_message(exc)}); "
+            "built-in defaults are in use"
+        )
+        return config, warnings
+
+    if loaded is None:
+        warnings.append(
+            f"[config] {path.name} is empty; built-in defaults are in use"
+        )
+        return config, warnings
+    if not isinstance(loaded, dict):
+        warnings.append(
+            f"[config] {path.name} must hold a key/value mapping, found "
+            f"{type(loaded).__name__}; built-in defaults are in use"
+        )
+        return config, warnings
+
+    known = set(default_config())
+    for key, value in loaded.items():
+        if not isinstance(key, str):
+            warnings.append(f"[config] {path.name}: ignoring non-string key {key!r}")
             continue
-
-        # List item continuation
-        if stripped.startswith("- ") and current_list_key is not None:
-            config.setdefault(current_list_key, []).append(parse_scalar(stripped[2:]))
-            continue
-
-        current_list_key = None
-
-        if ":" not in stripped:
+        if isinstance(value, dict):
             warnings.append(
-                f"[config] Line {line_no}: no colon found — ignoring: {line!r}"
+                f"[config] {key}: nested mappings are not supported "
+                f"(found {value!r}); ignoring this key"
             )
             continue
-
-        key, value = stripped.split(":", 1)
-        key = key.strip()
-        value = value.strip()
-
-        if not key:
-            warnings.append(f"[config] Line {line_no}: empty key — ignoring: {line!r}")
-            continue
-
-        if value == "":
-            config[key] = []
-            current_list_key = key
-        elif value.startswith("[") and value.endswith("]"):
-            inner = value[1:-1].strip()
-            config[key] = [parse_scalar(item) for item in inner.split(",") if item.strip()]
-        else:
-            config[key] = parse_scalar(value)
+        if value is None:
+            if key in _LIST_KEYS:
+                value = []
+            else:
+                warnings.append(
+                    f"[config] {key}: value is empty; keeping the default "
+                    f"{config.get(key)!r}"
+                )
+                continue
+        if key not in known:
+            hint = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.6)
+            suggestion = f" — did you mean {hint[0]!r}?" if hint else ""
+            warnings.append(
+                f"[config] {key}: not a known option (value {value!r}); it is "
+                f"applied verbatim{suggestion}"
+            )
+        config[key] = value
 
     return config, warnings
 
 
+# ─── Writing ───────────────────────────────────────────────────────
+
+# A scalar that a YAML parser would misread if written bare: '#...' is a comment,
+# 'no'/'on'/'~' are booleans/null, '1.2' becomes a number.
+_YAML_AMBIGUOUS = re.compile(
+    r"""^[\s]|[\s]$|^[-?:,\[\]{}#&*!|>'"%@`]|[:\s]#|^[\s]*$"""
+    r"""|^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|yes|Yes|YES|no|No|NO|on|On|ON|off|Off|OFF)$"""
+    r"""|^[-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?$""",
+    re.VERBOSE,
+)
+
+
+def _yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, (int, float)):
+        return str(value)
+    text = str(value)
+    if _YAML_AMBIGUOUS.search(text):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return text
+
+
 def write_yaml(path: Path, config: dict[str, Any]) -> None:
-    """Write configuration dict to a YAML-style file."""
+    """Write configuration to a YAML file that `load_config` reads back unchanged."""
     with path.open("w", encoding="utf-8") as handle:
-        handle.write("---\n")
         for key, value in config.items():
             if isinstance(value, list):
+                if not value:
+                    handle.write(f"{key}: []\n")
+                    continue
                 handle.write(f"{key}:\n")
                 for item in value:
-                    handle.write(f"  - {item}\n")
-            elif isinstance(value, bool):
-                handle.write(f"{key}: {'true' if value else 'false'}\n")
-            elif isinstance(value, str):
-                # Quote strings that might be ambiguous
-                if any(c in value for c in ": #"):
-                    handle.write(f'{key}: "{value}"\n')
-                else:
-                    handle.write(f"{key}: {value}\n")
+                    handle.write(f"  - {_yaml_scalar(item)}\n")
             else:
-                handle.write(f"{key}: {value}\n")
+                handle.write(f"{key}: {_yaml_scalar(value)}\n")
+
+
+# ─── Validation ────────────────────────────────────────────────────
+
+ENUMS: dict[str, set[Any]] = {
+    "color_by": {"group", "population"},
+    "pdf_style": {"sci", "nature"},
+    "publication_renderer": {"matplotlib", "simplepdf-draft"},
+    "target_shape": {"star", "circle", "square", "triangle", "diamond", "cross", "x",
+                     "pentagon", "hexagon"},
+    "modern_label_mode": {"none", "population"},
+    "modern_render_mode": {"points", "density"},
+    "legend_order": {"metadata", "alphabetical", "abundance"},
+    "pdf_language": {"english", "chinese"},
+    "html_default_view": {"global", "targets"},
+    "eigenvalue_source": {"auto", "eval", "evec"},
+    "publication_legend": {"groups", "populations", "none"},
+}
+
+POSITIVE_NUMBERS = (
+    "point_size",
+    "target_size_multiplier",
+    "modern_background_size_multiplier",
+    "target_label_fontsize",
+    "pdf_width_in",
+    "pdf_height_in",
+    "pdf_combined_width_in",
+    "pdf_combined_height_in",
+    "pdf_nature_col_width",
+    "pdf_nature_legend_width",
+    "pdf_dpi",
+    "html_use_webgl_threshold",
+    "kde_grid_size",
+)
+
+ALPHA_0_1 = ("modern_background_alpha",)
+
+COLOR_KEYS = (
+    "target_color",
+    "target_outline_color",
+    "modern_background_color",
+)
+
+OUTPUT_FORMATS = {"pdf", "svg", "png", "tiff"}
+
+
+def is_hex_color(value: Any) -> bool:
+    """Accept #RGB and #RRGGBB, with or without the leading '#'."""
+    if not isinstance(value, str):
+        return False
+    body = value.strip().lstrip("#")
+    return len(body) in (3, 6) and all(c in "0123456789abcdefABCDEF" for c in body)
 
 
 def validate_config(config: dict[str, Any]) -> list[str]:
-    """Validate config values and return list of warnings/errors."""
+    """Validate config values and return a list of warnings."""
     warnings: list[str] = []
-    if not isinstance(config.get("target_groups"), list):
-        warnings.append("[config] target_groups should be a list")
-    if not isinstance(config.get("modern_groups"), list):
-        warnings.append("[config] modern_groups should be a list")
-    if not isinstance(config.get("point_size"), (int, float)) or config["point_size"] <= 0:
-        warnings.append("[config] point_size must be a positive number")
-    if not isinstance(config.get("target_size_multiplier"), (int, float)) or config["target_size_multiplier"] <= 0:
-        warnings.append("[config] target_size_multiplier must be a positive number")
-    if not isinstance(config.get("modern_background_alpha"), (int, float)) or not (0 <= config["modern_background_alpha"] <= 1):
-        warnings.append("[config] modern_background_alpha must be between 0 and 1")
-    # Renderer contract
-    if config.get("pdf_style") == "nature":
-        if config.get("publication_renderer") != "matplotlib":
+
+    for key, allowed in ENUMS.items():
+        value = config.get(key)
+        if value is not None and value not in allowed:
             warnings.append(
-                "[config] pdf_style 'nature' requires publication_renderer 'matplotlib'"
+                f"[config] {key}={value!r} is not one of {sorted(allowed)}"
             )
-    # Target shape validation
-    valid_target_shapes = {"star", "circle", "square", "triangle", "diamond"}
-    ts = config.get("target_shape")
-    if ts and ts not in valid_target_shapes:
+
+    for key in POSITIVE_NUMBERS:
+        value = config.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            warnings.append(f"[config] {key} must be a number, got {value!r}")
+        elif value <= 0:
+            warnings.append(f"[config] {key} must be a positive number, got {value!r}")
+
+    for key in ALPHA_0_1:
+        value = config.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            warnings.append(f"[config] {key} must be a number, got {value!r}")
+        elif not 0 <= value <= 1:
+            warnings.append(f"[config] {key} must be between 0 and 1, got {value!r}")
+
+    for key in COLOR_KEYS:
+        value = config.get(key)
+        if value is not None and not is_hex_color(value):
+            warnings.append(
+                f"[config] {key}={value!r} is not a hex color such as \"#D81B60\""
+            )
+
+    for key in ("target_groups", "modern_groups", "ancient_groups"):
+        value = config.get(key)
+        if value is not None and not isinstance(value, list):
+            warnings.append(f"[config] {key} should be a list, got {type(value).__name__}")
+
+    formats = config.get("output_formats")
+    if isinstance(formats, list):
+        unknown = [f for f in formats if str(f).lower() not in OUTPUT_FORMATS]
+        if unknown:
+            warnings.append(
+                f"[config] output_formats {unknown} not in {sorted(OUTPUT_FORMATS)}"
+            )
+    elif formats is not None:
+        warnings.append("[config] output_formats should be a list")
+
+    if config.get("pdf_style") == "nature" and config.get("publication_renderer") != "matplotlib":
         warnings.append(
-            f"[config] target_shape must be one of {sorted(valid_target_shapes)}, got {ts!r}"
+            "[config] pdf_style 'nature' requires publication_renderer 'matplotlib'"
         )
-    # Modern label mode validation
-    valid_label_modes = {"none", "population"}
-    lm = config.get("modern_label_mode", "none")
-    if lm not in valid_label_modes:
-        warnings.append(
-            f"[config] modern_label_mode must be one of {sorted(valid_label_modes)}, got {lm!r}"
-        )
+
     return warnings

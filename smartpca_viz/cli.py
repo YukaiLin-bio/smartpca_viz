@@ -16,6 +16,7 @@ from smartpca_viz.parser import (
     merge_data,
     build_orders,
     assign_styles,
+    resolve_eigenvalues,
     resolve_project_prefix,
 )
 from smartpca_viz.exporter import write_merged_data, write_readme, write_log
@@ -60,9 +61,11 @@ OUTPUT
   *_pca_report.pdf        Report with sample/population statistics
 
 AUTO-DETECTION
-  --evec / --eval   Default to smartpca.evec / smartpca.eval in cwd
-  --meta            Auto-merged from modern+ancient poplists if omitted
-  --config          Publication-ready Nature defaults if omitted
+  --evec    Defaults to smartpca.evec in the current directory
+  --eval    Defaults to the .eval sharing the --evec name, when it exists;
+            axis percentages otherwise come from the evec's own #eigvals line
+  --meta    Auto-merged from modern+ancient poplists if omitted
+  --config  Publication-ready Nature defaults if omitted
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -73,7 +76,7 @@ AUTO-DETECTION
     parser.add_argument("--project", help="Project name for output filenames")
     parser.add_argument("--out", type=Path, default=Path("output"), help="Output directory")
     parser.add_argument("--config", type=Path, help="Path to YAML config file")
-    parser.add_argument("--eval", type=Path, dest="eval_path", default=Path("smartpca.eval"), help="Path to .eval file (eigenvalues); default: smartpca.eval in current dir")
+    parser.add_argument("--eval", type=Path, dest="eval_path", help="Path to .eval file (eigenvalues). If omitted, the .eval next to the .evec with the same name is used when it exists")
     parser.add_argument(
         "--meta-format",
         choices=["auto", "csv", "poplist"],
@@ -159,8 +162,11 @@ def main(argv: list[str] | None = None) -> int:
                 cli_groups = [g.strip() for g in args.modern_groups.split(",") if g.strip()]
                 missing = set(cli_groups) - set(modern_groups)
                 if missing:
-                    warnings.append(
-                        f"[cli] --modern-groups lists groups not found in --modern-poplist: {missing}"
+                    warnings.add(
+                        f"[cli] --modern-groups {sorted(missing)} not found among the "
+                        f"groups declared by --modern-poplist {args.modern_poplist.name} "
+                        f"({', '.join(modern_groups)}); those names will never match a "
+                        "sample and stay in the foreground"
                     )
     if args.ancient_poplist:
         ancient_groups, poplist_warnings = parse_poplist_groups(args.ancient_poplist)
@@ -198,9 +204,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     info("Read evec file")
 
-    eval_eigvals, eval_warnings = parse_eval(args.eval_path, args.evec)
+    eval_eigvals, eval_source, eval_warnings = parse_eval(args.eval_path, args.evec)
     warnings.extend(eval_warnings)
-    eigvals = eval_eigvals or evec_eigvals
+
+    eigvals, eigenvalue_provenance, resolve_warnings = resolve_eigenvalues(
+        eval_eigvals, eval_source, evec_eigvals, config
+    )
+    warnings.extend(resolve_warnings)
 
     metadata, pop_order, group_order, meta_warnings = parse_metadata(meta_path, args.meta_format)
     warnings.extend(meta_warnings)
@@ -237,7 +247,8 @@ def main(argv: list[str] | None = None) -> int:
     info("Merged PCA data")
 
     group_order, pop_order = build_orders(merged, pop_order, group_order)
-    styles = assign_styles(merged, group_order, pop_order, config)
+    styles, style_warnings = assign_styles(merged, group_order, pop_order, config)
+    warnings.extend(style_warnings)
 
     # ── Generate outputs ──────────────────────────────────────
     output_files = [
@@ -292,19 +303,20 @@ def main(argv: list[str] | None = None) -> int:
         "modern_population_label_count": len(set(
             row["population"] for row in merged if row.get("is_modern_background")
         )),
+        **eigenvalue_provenance,
     }
 
     input_paths = {
         "evec": args.evec,
         "meta": meta_path,
         "targets": args.targets,
-        "eval": args.eval_path,
+        "eval": eval_source,
         "config": args.config,
     }
 
     generate_report_pdf(
         output_files[2], output_files[1], merged, group_order, pop_order,
-        input_paths, output_files, config, project,
+        styles, eigvals, input_paths, output_files, config, project,
         provenance=provenance,
     )
     info("Generated report PDF")

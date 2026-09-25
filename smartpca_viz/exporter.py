@@ -22,6 +22,31 @@ CSV_COLUMNS = [
     "is_modern_background",
 ]
 
+RASTER_FORMATS = ("png", "tiff")
+
+
+def raster_plot_paths(
+    out_dir: Path, project: str, config: dict[str, Any]
+) -> tuple[list[Path], list[str]]:
+    """Resolve ``output_formats`` into the bitmaps to write plus warnings.
+
+    The PDF is always written and the SVG is a nature-only sidecar, so the
+    formats left to act on are the rasters. Formats outside the documented
+    set are already reported by ``validate_config``, which both entry points
+    run first; the svg/style mismatch is not, so it comes back here. Both the
+    CLI and :class:`PCAVisualizer` call this so a config cannot mean one thing
+    on the command line and another through the API.
+    """
+    formats = [str(f).lower() for f in (config.get("output_formats") or ["pdf"])]
+    paths = [out_dir / f"{project}_pca_plot.{fmt}" for fmt in formats if fmt in RASTER_FORMATS]
+    notes: list[str] = []
+    if "svg" in formats and config.get("pdf_style") != "nature":
+        notes.append(
+            "[formats] output_formats requests svg, but the vector sidecar is only "
+            "written for pdf_style: nature"
+        )
+    return paths, notes
+
 
 def write_merged_data(path: Path, rows: list[dict[str, Any]]) -> None:
     """Write merged PCA data as CSV."""
@@ -89,12 +114,16 @@ def write_readme(
             "- Conflicting metadata: first population/group mapping is retained.",
             "",
             "Dependencies:",
-            "Recommended installation:",
-            "python3 -m venv .venv",
-            ".venv/bin/python -m pip install -r requirements-smartpca-viz.txt",
-            "",
-            "Required packages for high-quality outputs: pandas, numpy, plotly, matplotlib, adjustText, PyYAML, kaleido, reportlab.",
-            "The script keeps a minimal fallback path, but publication-quality output should use the recommended dependencies.",
+            "Required: PyYAML (reads *.yaml configs) and matplotlib + numpy (the",
+            "publication PDF, SVG, PNG and TIFF).",
+            "Optional: scipy draws the KDE density overlay, adjustText declutters",
+            "overlapping labels, reportlab builds the multi-page report PDF, and",
+            "Pillow writes TIFF.",
+            "Install them with:",
+            "  pip install PyYAML matplotlib numpy scipy adjustText reportlab Pillow",
+            "Everything still runs without the optional packages: the interactive",
+            "HTML, the merged CSV and a draft PDF are always written, and a missing",
+            "package is reported on stderr at the moment it would have been used.",
         ]
     )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

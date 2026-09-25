@@ -1,7 +1,7 @@
 """smartpca_viz — Interactive PCA visualization for smartpca results.
 
 Provides:
-- Command-line tool: python -m smartpca_viz --evec ... --meta ...
+- Command-line tool: smartpca-viz --evec ... --meta ... (or python -m smartpca_viz)
 - Python API: PCAVisualizer for programmatic use
 """
 
@@ -13,7 +13,13 @@ __all__ = ["PCAVisualizer"]
 from pathlib import Path
 from typing import Any
 
-from smartpca_viz.config import default_config, load_config, write_yaml, validate_config
+from smartpca_viz.config import (
+    apply_style_preset,
+    default_config,
+    load_config,
+    write_yaml,
+    validate_config,
+)
 from smartpca_viz.parser import (
     parse_evec,
     parse_eval,
@@ -25,7 +31,12 @@ from smartpca_viz.parser import (
     resolve_eigenvalues,
     resolve_project_prefix,
 )
-from smartpca_viz.exporter import write_merged_data, write_readme, write_log
+from smartpca_viz.exporter import (
+    raster_plot_paths,
+    write_merged_data,
+    write_readme,
+    write_log,
+)
 from smartpca_viz.render_html import generate_interactive_html
 from smartpca_viz.render_pdf import generate_publication_pdf, generate_report_pdf
 from smartpca_viz.kde_heatmap import compute_kde_base64
@@ -60,6 +71,9 @@ class PCAVisualizer:
         if isinstance(config, dict):
             self._config = dict(default_config())
             self._config.update(config)
+            # A dict config bypasses load_config, so without this a Nature
+            # figure requested through the API stayed un-styled.
+            apply_style_preset(self._config, set(config))
         elif config is not None:
             base = default_config()
             loaded, _warnings = load_config(Path(config), base)
@@ -164,10 +178,15 @@ class PCAVisualizer:
             output_files[0], merged, group_order, pop_order, styles, eigvals,
             self._config, project_prefix, kde_image=kde_image,
         )
+        raster_paths, format_notes = raster_plot_paths(out_dir, project_prefix, self._config)
+        warnings.extend(format_notes)
         generate_publication_pdf(
             output_files[1], merged, group_order, pop_order, styles, eigvals,
-            self._config, project_prefix,
+            self._config, project_prefix, raster_paths=raster_paths,
         )
+        for raster in raster_paths:
+            if raster.exists():
+                output_files.append(raster)
         input_paths = {
             "evec": self.evec_path,
             "meta": self.meta_path,

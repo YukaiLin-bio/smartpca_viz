@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from smartpca_viz import __version__
 from smartpca_viz.config import (
     apply_style_preset,
     default_config,
@@ -25,7 +26,12 @@ from smartpca_viz.parser import (
     resolve_eigenvalues,
     resolve_project_prefix,
 )
-from smartpca_viz.exporter import write_merged_data, write_readme, write_log
+from smartpca_viz.exporter import (
+    raster_plot_paths,
+    write_merged_data,
+    write_readme,
+    write_log,
+)
 from smartpca_viz.render_html import generate_interactive_html
 from smartpca_viz.render_pdf import generate_publication_pdf, generate_report_pdf
 from smartpca_viz.kde_heatmap import compute_kde_base64
@@ -76,6 +82,7 @@ AUTO-DETECTION
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--version", action="version", version=f"smartpca_viz {__version__}")
     parser.add_argument("--evec", type=Path, default=Path("smartpca.evec"), help="Path to smartpca .evec file (default: smartpca.evec in current dir)")
     parser.add_argument("--meta", type=Path, help="Path to metadata file (CSV or poplist). If omitted and both --modern-poplist and --ancient-poplist are given, they are merged automatically.")
     parser.add_argument("--targets", type=Path, help="Path to targets CSV (sample_id,label)")
@@ -269,28 +276,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     info("Generated interactive HTML")
 
-    # output_formats is validated against {pdf, svg, png, tiff}. The PDF is
-    # always written and the SVG is the Nature sidecar, so only the bitmaps
-    # need acting on here; anything else is reported rather than silently
-    # dropped, which is what made the knob lie.
-    formats = [str(f).lower() for f in (config.get("output_formats") or ["pdf"])]
-    raster_paths: list[Path] = []
-    unhandled = []
-    for fmt in formats:
-        if fmt in ("png", "tiff"):
-            raster_paths.append(out_dir / f"{project}_pca_plot.{fmt}")
-        elif fmt not in ("pdf", "svg"):
-            unhandled.append(fmt)
-    if unhandled:
-        warnings.add(
-            f"[cli] output_formats {sorted(set(unhandled))} cannot be written; "
-            "this tool produces pdf, svg (nature style), png and tiff"
-        )
-    if "svg" in formats and config.get("pdf_style") != "nature":
-        warnings.add(
-            "[cli] output_formats requests svg, but the vector sidecar is only "
-            "written for pdf_style: nature"
-        )
+    # The PDF is always written and the SVG is the Nature sidecar, so only the
+    # bitmaps requested through output_formats need acting on here.
+    raster_paths, format_notes = raster_plot_paths(out_dir, project, config)
+    warnings.extend(format_notes)
 
     render_result = generate_publication_pdf(
         output_files[1], merged, group_order, pop_order, styles, eigvals, config, project,
@@ -356,7 +345,9 @@ def main(argv: list[str] | None = None) -> int:
     write_yaml(output_files[4], config)
     info("Wrote config")
 
-    command = "python -m smartpca_viz " + " ".join(sys.argv[1:] if argv is None else argv[1:])
+    # parse_args() receives the arguments without a program name, so slicing
+    # argv[1:] here dropped the first flag from the command recorded in README.
+    command = "python -m smartpca_viz " + " ".join(sys.argv[1:] if argv is None else argv)
     write_readme(output_files[5], project, command, config, output_files)
     info("Wrote README")
 

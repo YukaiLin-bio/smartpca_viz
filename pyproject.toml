@@ -14,9 +14,44 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Visualization",
 ]
+# Every third-party import in the package is behind a try/except, so the
+# interactive HTML, the merged CSV and the run log always work. These are the
+# extras that turn that floor into publication output.
+dependencies = [
+    "PyYAML",
+]
+
+[project.optional-dependencies]
+# matplotlib + numpy draw the figure; reportlab paginates the report; Pillow
+# flattens the 600 dpi TIFF. Without matplotlib a Nature run stops with an
+# explicit error rather than a silently blank PDF.
+publication = [
+    "matplotlib",
+    "numpy",
+    "reportlab",
+    "Pillow",
+]
+# Density heatmaps behind the points, in both the static figure and the HTML.
+kde = [
+    "scipy",
+    "numpy",
+]
+# Declutters overlapping population labels.
+labels = [
+    "adjustText",
+]
+all = [
+    "smartpca_viz[publication,kde,labels]",
+]
+
+[project.scripts]
+smartpca-viz = "smartpca_viz.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["smartpca_viz", "smartpca_viz.*"]
+# The test suite reads its fixtures from the source tree two levels up, so an
+# installed copy could never run it; keep it out of the wheel.
+exclude = ["smartpca_viz.tests", "smartpca_viz.tests.*"]
 
 [tool.setuptools.package-data]
 smartpca_viz = ["templates/*"]

@@ -891,6 +891,22 @@
     });
   };
 
+  // The legend layout belongs to the user: dragging panels and the
+  // modern-background toggles both end up in _drawLegend, and re-running the
+  // automatic lane layout there moved panels the user had placed by hand.
+  // Rebuilds therefore carry the on-screen coordinates over, and only the
+  // explicit "Reset legend layout" button re-flows.
+  var legendUserPos = {};
+
+  function rebuildLegendLayer() {
+    var layer = document.getElementById('legend');
+    Array.from(layer.querySelectorAll('.legendPanel')).forEach(function (p) {
+      legendUserPos[p.dataset.group] = { left: p.style.left, top: p.style.top };
+    });
+    layer.innerHTML = '';
+    layer.dataset.ready = '';
+  }
+
   PCAPlot.prototype._drawLegend = function () {
     var layer = document.getElementById('legend');
     if (layer.dataset.ready === '1') return;
@@ -986,10 +1002,16 @@
       layer.appendChild(panel);
       applyLegendScale(panel);
 
-      var lane = chooseLegendLane(lanes, panel);
-      panel.style.left = lane.x + 'px';
-      panel.style.top = lane.y + 'px';
-      advanceLegendLane(lane, panel, rowGap);
+      var saved = legendUserPos[g.group];
+      if (saved) {
+        panel.style.left = saved.left;
+        panel.style.top = saved.top;
+      } else {
+        var lane = chooseLegendLane(lanes, panel);
+        panel.style.left = lane.x + 'px';
+        panel.style.top = lane.y + 'px';
+        advanceLegendLane(lane, panel, rowGap);
+      }
       makeDraggable(panel);
     });
 
@@ -1026,6 +1048,7 @@
   }
   function resetLegendLayout() {
     var layer = document.getElementById('legend');
+    legendUserPos = {};
     layer.innerHTML = '';
     layer.dataset.ready = '';
     window.plot && window.plot._drawLegend();
@@ -1164,9 +1187,7 @@
       var row = document.getElementById('modernAlphaRow');
       row.style.display = self.state.modernBackground ? 'grid' : 'none';
       // Rebuild legend to reflect modern bg state
-      var legendLayer = document.getElementById('legend');
-      legendLayer.innerHTML = '';
-      legendLayer.dataset.ready = '';
+      rebuildLegendLayer();
       self.draw();
     });
 
@@ -1180,9 +1201,7 @@
         self.state.modernBackground = true;
         document.getElementById('toggleModern').style.opacity = '1';
       }
-      var legendLayer = document.getElementById('legend');
-      legendLayer.innerHTML = '';
-      legendLayer.dataset.ready = '';
+      rebuildLegendLayer();
       self.draw();
     });
 

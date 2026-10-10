@@ -270,6 +270,45 @@ class TestLegendCanvasUsesInstanceConfig:
         assert "this.p.config" in self._body()
 
 
+class TestLegendPositionsSurviveRebuild:
+    """A dragged legend panel keeps its place when a button restyles the legend."""
+
+    def test_rebuild_snapshots_the_on_screen_positions(self):
+        rebuild = _function_body(_js(), "function rebuildLegendLayer()")
+        assert "legendUserPos[p.dataset.group]" in rebuild, (
+            "a legend rebuild must record where each panel currently sits"
+        )
+
+    def test_rebuild_restores_positions_before_falling_back_to_lanes(self):
+        legend = _function_body(_js(), "PCAPlot.prototype._drawLegend")
+        assert "legendUserPos[g.group]" in legend
+        assert "chooseLegendLane" in legend, "groups new to the legend still need auto layout"
+        assert legend.index("legendUserPos[g.group]") < legend.index("chooseLegendLane")
+
+    def test_only_the_explicit_reset_forgets_positions(self):
+        js = _js()
+        assert "legendUserPos = {}" in _function_body(js, "function resetLegendLayout()")
+        for decl, label in [
+            ("document.getElementById('toggleModern').onclick", "toggleModern"),
+            ("document.getElementById('toggleModernPopLabels').onclick", "toggleModernPopLabels"),
+        ]:
+            body = _function_body(js, decl)
+            assert "rebuildLegendLayer()" in body, f"{label} must rebuild through the helper"
+            assert "legendUserPos" not in body, f"{label} must not discard the layout"
+
+    def test_no_button_wipes_the_legend_layer_itself(self):
+        """A handler that clears `ready` re-runs the automatic layout and moves panels."""
+        js = _js()
+        offenders = []
+        for match in re.finditer(
+            r"getElementById\('([\w]+)'\)\.onclick = self\._safe\(function", js
+        ):
+            body = _block(js, js.index("{", match.end()))
+            if "dataset.ready" in body or "legend" in body and "innerHTML" in body:
+                offenders.append(match.group(1))
+        assert not offenders, f"{offenders} must call rebuildLegendLayer() instead"
+
+
 class TestHtmlIsBuiltFromTemplates:
     """The dead embedded fallback rendered a blank page and must stay gone."""
 

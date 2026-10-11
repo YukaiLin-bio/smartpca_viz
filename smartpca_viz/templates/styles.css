@@ -94,10 +94,54 @@ button:active {
   background: #e2e6ec;
 }
 
-.zoomActive {
-  background: #145aa0 !important;
-  color: #fff !important;
-  border-color: #145aa0 !important;
+/* Toggle buttons carry their own on/off state — see setToggleState() in
+   app.js. The old `style.opacity = .4` read as "disabled", and the previous
+   .zoomActive-only highlight left every other switch looking untouched. */
+button.toggle {
+  background: #f6f8fa;
+  border-color: #c9d1d9;
+  color: #576675;
+  position: relative;
+}
+
+button.toggle::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c3ccd5;
+  margin-right: 6px;
+  vertical-align: middle;
+  transition: background .12s;
+}
+
+button.toggle.on {
+  background: #e7f0fa;
+  border-color: #7ba3ce;
+  color: #14406e;
+  font-weight: 600;
+}
+
+button.toggle.on::before {
+  background: #2f6fad;
+}
+
+/* Two-per-row grid for the layer switches: seven buttons in one wrapping row
+   gave nothing a home and made the sliders look like part of the same group. */
+.toggles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin: 8px 14px;
+}
+
+.toggles button {
+  margin: 0;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .row {
@@ -224,6 +268,50 @@ section {
   box-shadow: 0 4px 12px rgba(0,0,0,.25);
 }
 
+/* Tooltip internals: the sample id is the headline, everything else is a
+   label/value pair the eye can scan in a column. */
+.tipHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+}
+
+.tipChip {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.6);
+  flex: 0 0 10px;
+}
+
+.tipTag {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: #ffd7e6;
+  background: rgba(216, 27, 96, .35);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.tipRow {
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: #b9c4ce;
+}
+
+.tipRow em {
+  font-style: normal;
+  font-family: "SF Mono", "Cascadia Code", "Consolas", monospace;
+  color: #f0f2f5;
+}
+
 /* ── Selected samples ── */
 
 #selected {
@@ -262,16 +350,23 @@ section {
 
 .legendPanel {
   position: absolute;
-  background: transparent;
-  border: 0;
-  border-radius: 0;
+  /* A transparent panel over the plot is unreadable the moment a cloud drifts
+     under it — which is exactly what zooming does. A translucent card keeps the
+     data visible behind the swatches while giving the text a stable ground. */
+  background: rgba(255, 255, 255, .88);
+  border: 1px solid #dde4ea;
+  border-radius: 8px;
   padding: 6px 10px;
   min-width: 150px;
   max-width: 250px;
   cursor: move;
   font-size: 11px;
-  box-shadow: none;
+  box-shadow: 0 1px 4px rgba(16, 32, 48, .10);
   pointer-events: auto;
+}
+
+.legendPanel:hover {
+  border-color: #b7c6d4;
 }
 
 .legendPanel .item {

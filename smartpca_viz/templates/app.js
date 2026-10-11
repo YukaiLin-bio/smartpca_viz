@@ -8,7 +8,15 @@
      Standalone helpers
      ================================================================ */
 
-  function mutedColor(hex) {
+  /* Background tint. This mirrors palette.muted_color() in Python exactly —
+     the same strength (0.42, the value render_matplotlib._nature_modern_color
+     uses) and the same proportional desaturation. The old clamp (s <= 0.38,
+     l >= 0.75) collapsed every hue onto one grey, so the browser showed a
+     featureless cloud where the PDF showed distinguishable populations. */
+  var MUTED_STRENGTH = 0.42;
+
+  function mutedColor(hex, strength) {
+    var k = (strength === undefined) ? MUTED_STRENGTH : strength;
     var r = parseInt(hex.slice(1, 3), 16) / 255;
     var g = parseInt(hex.slice(3, 5), 16) / 255;
     var b = parseInt(hex.slice(5, 7), 16) / 255;
@@ -21,8 +29,8 @@
       else if (mx === g) h = ((b - r) / d + 2) / 6;
       else h = ((r - g) / d + 4) / 6;
     }
-    s = Math.min(s, 0.38);
-    l = Math.max(l, 0.75);
+    s = Math.min(s * (0.45 + 0.30 * k), 0.30 + 0.30 * k);
+    l = Math.max(l, 0.80 - 0.06 * k);
     function hue2(p, q, t) {
       if (t < 0) t += 1;
       if (t > 1) t -= 1;
@@ -56,6 +64,18 @@
     return String(s).replace(/[&<>"]/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
     });
+  }
+
+  /* Toggle buttons announce their own state.
+     Off used to be drawn with `style.opacity = 0.4`, which is how a *disabled*
+     control looks, and on looked exactly like an untouched button. A class plus
+     aria-pressed gives the two states distinct styling and tells a screen
+     reader (and the browser's focus ring) what the button currently does. */
+  function setToggleState(id, on) {
+    var el = document.getElementById(id);
+    if (!el) return;
+    if (on) el.classList.add('on'); else el.classList.remove('on');
+    el.setAttribute('aria-pressed', on ? 'true' : 'false');
   }
 
   function legendMarkerHtml(symbol, color, target) {
@@ -153,7 +173,7 @@
     return '<circle cx="' + cx + '" cy="' + cy + '" r="5.5" ' + common + '/>';
   }
 
-  function drawCanvasMarker(ctx, symbol, x, y, r, fill, stroke, alpha, filled) {
+  function drawCanvasMarker(ctx, symbol, x, y, r, fill, stroke, alpha, filled, lineWidth) {
     alpha = alpha || 1;
     filled = filled || false;
     ctx.save();
@@ -161,6 +181,10 @@
     ctx.fillStyle = fill;
     ctx.strokeStyle = stroke;
     ctx.lineWidth = filled ? 1.4 : 1.7;
+    // Plot points are stroked with a hairline (they are drawn at ~4 px, where a
+    // legend-weight 1.4 stroke would eat the marker); legend swatches keep the
+    // default so they stay visible at their larger size.
+    if (lineWidth) ctx.lineWidth = lineWidth;
     ctx.beginPath();
     if (symbol === 'square') {
       ctx.rect(x - r, y - r, 2 * r, 2 * r);
@@ -305,6 +329,15 @@
     // Init UI
     document.getElementById('title').textContent = this.p.project + ' PC1 vs PC2';
     document.getElementById('colorBy').value = this.state.colorBy;
+
+    // Reflect the config-derived layer state in the buttons, otherwise the page
+    // opens with "Modern as background" looking untouched while the plot is
+    // already drawing the background cloud.
+    setToggleState('toggleModern', this.state.modernBackground);
+    setToggleState('toggleModernPopLabels', this.state.showPopLabels);
+    setToggleState('toggleDensity', this.state.showDensity);
+    setToggleState('toggleTargetLabels', this.state.showTargetLabels);
+    setToggleState('toggleZoom', this.state.zoomMode);
 
     // Show alpha slider if modern background is on by default
     if (this.state.modernBackground) {
@@ -495,10 +528,15 @@
     var shape = this._shapeForPoint(p);
     var attrs = {
       fill: c,
+      // Filled shapes get a white hairline rather than an outline in their own
+      // colour: with hundreds of overlapping samples a same-colour stroke just
+      // thickens the blob, while a light edge keeps neighbouring points readable
+      // as separate samples. It also matches the PDF renderer.
       stroke: p.is_target
         ? (this.p.config.target_outline_color || '#FF0000')
-        : c,
-      'stroke-width': p.is_target ? 1.4 : 0.5,
+        : '#ffffff',
+      'stroke-width': p.is_target ? 1.4
+        : (p.is_modern_background ? 0.4 : 0.6),
       opacity: a
     };
     if (shape === 'square') {
@@ -585,11 +623,18 @@
   PCAPlot.prototype._bindTooltip = function (node, p) {
     var self = this;
     node.addEventListener('mousemove', function (ev) {
-      self.tip.innerHTML = '<b>' + esc(p.sample_id) + '</b><br>'
-        + 'population: ' + esc(p.population) + '<br>'
-        + 'group: ' + esc(p.group) + '<br>'
-        + 'PC1: ' + (+p.PC1).toFixed(5) + '<br>'
-        + 'PC2: ' + (+p.PC2).toFixed(5);
+      // The chip shows the colour the point is actually drawn in (so a muted
+      // background point is not labelled with its saturated legend colour), and
+      // the label/value rows let the eye scan down instead of parsing prose.
+      self.tip.innerHTML = '<div class="tipHead">'
+        + '<span class="tipChip" style="background:' + esc(self._color(p)) + '"></span>'
+        + '<b>' + esc(p.sample_id) + '</b>'
+        + (p.is_target ? '<span class="tipTag">target</span>' : '')
+        + '</div>'
+        + '<div class="tipRow"><span>group</span><em>' + esc(p.group) + '</em></div>'
+        + '<div class="tipRow"><span>population</span><em>' + esc(p.population) + '</em></div>'
+        + '<div class="tipRow"><span>PC1</span><em>' + (+p.PC1).toFixed(5) + '</em></div>'
+        + '<div class="tipRow"><span>PC2</span><em>' + (+p.PC2).toFixed(5) + '</em></div>';
       self.tip.style.display = 'block';
       // #tooltip is position:absolute inside the <section>, so its origin is the
       // section's box, not the viewport: clientX/clientY have to be offset by the
@@ -739,7 +784,12 @@
         var t = self._el('text', {
           x: x + 9, y: y - 9,
           'font-family': 'Arial,Helvetica,sans-serif',
-          'font-size': 12, 'font-weight': '700', fill: '#111'
+          'font-size': 12, 'font-weight': '700', fill: '#111',
+          // paint-order puts the thick white stroke *under* the glyphs, so a
+          // label stays readable where it crosses the cloud while remaining
+          // real, selectable text (a background rect would hide the points).
+          stroke: '#ffffff', 'stroke-width': 3,
+          'paint-order': 'stroke', 'stroke-linejoin': 'round'
         });
         t.textContent = p.target_label || p.sample_id;
         layer.appendChild(t);
@@ -753,9 +803,15 @@
       selArr.forEach(function (idx) {
         var p = self.p.points[idx];
         if (!self._visible(p)) return;
+        // Sized off the point itself. The old fixed r=10 sat *inside* a modern
+        // background point (r = 11.25 with the demo's 2.5x size multiplier) and
+        // floated well off a 4.5 px foreground point, so neither read as
+        // "this sample is selected".
+        var rr = (p.is_target ? self._targetRadius() : self._pointRadius(p)) + 4.5;
         layer.appendChild(self._el('circle', {
           cx: self._sx(+p.PC1), cy: self._sy(+p.PC2),
-          r: 10, fill: 'none', stroke: '#111', 'stroke-width': 1.5
+          r: rr, fill: 'none', stroke: '#0f1d2b', 'stroke-width': 1.6,
+          'stroke-dasharray': '3 2'
         }));
       });
     }
@@ -879,12 +935,18 @@
         stroke: mutedColor(c.color), 'stroke-width': 0.4, opacity: 0.6
       });
       host.appendChild(line);
+      // The label uses the group's full colour, not the muted tint: the old
+      // clamp (s<=0.38, l>=0.75) produced L* 0.74-0.82 and only 1.6-2.0:1
+      // against the page, i.e. a 10 px string unreadable over the cloud it is
+      // meant to name.  Palette colours are >= 2.8:1 by construction.
       var t = self._el('text', {
         x: lx + 3, y: ly + 3,
         'font-family': 'Arial,Helvetica,sans-serif',
         'font-size': 10,
-        fill: mutedColor(c.color),
-        opacity: 0.82
+        fill: c.color,
+        stroke: '#ffffff', 'stroke-width': 2.4,
+        'paint-order': 'stroke', 'stroke-linejoin': 'round',
+        opacity: 0.92
       });
       t.textContent = pop;
       host.appendChild(t);
@@ -968,6 +1030,11 @@
       panel.dataset.modernBg = g.modernBg ? '1' : '0';
 
       var bgAlpha = self.p.config.modern_background_alpha || 0.35;
+      // The swatch tracks the point opacity so the legend previews how faint the
+      // cloud is. The *text* keeps a floor: at 0.45 a group name on a white card
+      // is a grey smudge, and an unreadable legend entry is worse than one that
+      // understates how faint its points are.
+      var textAlpha = Math.max(0.72, bgAlpha);
       var title = g.group + (g.modernBg ? ' (bg)' : '');
       var mutedCol = g.modernBg ? mutedColor(g.color) : g.color;
       var markerStyle = g.modernBg
@@ -976,7 +1043,7 @@
       var titleMarker = g.target
         ? legendMarkerHtml(self.p.config.target_shape || 'star', self.p.config.target_color || '#FFD400', true)
         : markerStyle;
-      var titleOpacity = g.modernBg ? bgAlpha : 1;
+      var titleOpacity = g.modernBg ? textAlpha : 1;
       var popItems = g.modernBg
         ? ''
         : g.populations.map(function (p) {
@@ -1165,7 +1232,7 @@
       self.state.highlightPop = null;
       self.state.selected.clear();
       self.state.zoomMode = false;
-      document.getElementById('toggleZoom').classList.remove('zoomActive');
+      setToggleState('toggleZoom', false);
       self.svg.style.cursor = '';
       document.getElementById('searchBox').value = '';
       document.getElementById('searchMsg').textContent = '';
@@ -1174,9 +1241,7 @@
 
     document.getElementById('toggleZoom').onclick = self._safe(function () {
       self.state.zoomMode = !self.state.zoomMode;
-      document.getElementById('toggleZoom').classList.toggle(
-        'zoomActive', self.state.zoomMode
-      );
+      setToggleState('toggleZoom', self.state.zoomMode);
       self.svg.style.cursor = self.state.zoomMode ? 'crosshair' : '';
       self.draw();
     });
@@ -1184,6 +1249,7 @@
     // ── Toggle: Modern as background ──
     document.getElementById('toggleModern').onclick = self._safe(function () {
       self.state.modernBackground = !self.state.modernBackground;
+      setToggleState('toggleModern', self.state.modernBackground);
       var row = document.getElementById('modernAlphaRow');
       row.style.display = self.state.modernBackground ? 'grid' : 'none';
       // Rebuild legend to reflect modern bg state
@@ -1194,12 +1260,12 @@
     // ── Toggle: Modern population labels ──
     document.getElementById('toggleModernPopLabels').onclick = self._safe(function () {
       self.state.showPopLabels = !self.state.showPopLabels;
-      document.getElementById('toggleModernPopLabels').style.opacity =
-        self.state.showPopLabels ? '1' : '0.4';
+      setToggleState('toggleModernPopLabels', self.state.showPopLabels);
       // If modern background is off, turn it on so labels are visible
       if (!self.state.modernBackground) {
         self.state.modernBackground = true;
-        document.getElementById('toggleModern').style.opacity = '1';
+        setToggleState('toggleModern', true);
+        document.getElementById('modernAlphaRow').style.display = 'grid';
       }
       rebuildLegendLayer();
       self.draw();
@@ -1211,14 +1277,17 @@
       var v = parseInt(slider.value, 10) / 100;
       self.p.config.modern_background_alpha = v;
       document.getElementById('modernAlphaValue').textContent = v.toFixed(2);
-      // Update legend panel alphas in-place (preserve drag positions)
+      // Update legend panel alphas in-place (preserve drag positions). Same
+      // split as _drawLegend: the swatch follows the points, the text keeps a
+      // readable floor.
+      var textAlpha = Math.max(0.72, v);
       document.querySelectorAll('#legend .legendPanel[data-modern-bg="1"]').forEach(function (p) {
         var swatch = p.querySelector('.swatch');
         if (swatch) swatch.style.opacity = v;
         var title = p.querySelector('.legendTitle');
-        if (title) title.style.opacity = v;
+        if (title) title.style.opacity = textAlpha;
         var items = p.querySelectorAll('.item');
-        items.forEach(function (item) { item.style.opacity = v; });
+        items.forEach(function (item) { item.style.opacity = textAlpha; });
       });
       self.draw();
     });
@@ -1226,14 +1295,14 @@
     // ── Toggle: Density heatmap ──
     document.getElementById('toggleDensity').onclick = self._safe(function () {
       self.state.showDensity = !self.state.showDensity;
+      setToggleState('toggleDensity', self.state.showDensity);
       self.draw();
     });
 
     // ── Target label toggle ──
     document.getElementById('toggleTargetLabels').onclick = self._safe(function () {
       self.state.showTargetLabels = !self.state.showTargetLabels;
-      document.getElementById('toggleTargetLabels').style.opacity =
-        self.state.showTargetLabels ? '1' : '0.4';
+      setToggleState('toggleTargetLabels', self.state.showTargetLabels);
       self.draw();
     });
 
@@ -1542,7 +1611,8 @@
       var bgA = PAYLOAD.config.modern_background_alpha || 0.35;
       rows.push('<circle cx="14" cy="14" r="6" fill="' + mc + '" opacity="' + bgA + '"/>');
       rows.push('<text x="28" y="18" font-family="Arial,Helvetica,sans-serif"'
-        + ' font-size="12" font-weight="700" fill="' + mc + '" opacity="' + bgA + '">'
+        + ' font-size="12" font-weight="700" fill="' + mc + '" opacity="'
+        + Math.max(0.72, bgA) + '">'
         + esc(group + ' (bg)') + '</text>');
     } else {
       rows.push(exportLegendMarker(
@@ -1684,8 +1754,8 @@
         var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._pointRadius(p);
         var shape = self._shapeForPoint(p);
         drawCanvasMarker(ctx, shape, x, y, r,
-          self._color(p), self._color(p),
-          self._dim(p) ? 0.12 : self._alpha(p), true);
+          self._color(p), '#ffffff',
+          self._dim(p) ? 0.12 : self._alpha(p), true, 0.5);
       });
     }
 
@@ -1696,8 +1766,8 @@
       if (!self._visible(p)) return;
       var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._pointRadius(p);
       drawCanvasMarker(ctx, p.symbol, x, y, r,
-        self._color(p), self._color(p),
-        self._dim(p) ? 0.12 : self._alpha(p), true);
+        self._color(p), '#ffffff',
+        self._dim(p) ? 0.12 : self._alpha(p), true, 0.7);
       self._drawPointLabelCanvas(ctx, p, x, y, r);
     });
 
@@ -1710,9 +1780,15 @@
         self.p.config.target_color || '#FFD400',
         self.p.config.target_outline_color || '#FF0000', 1, true);
       if (self.p.config.label_targets) {
-        ctx.fillStyle = '#111';
+        // Same white under-stroke the on-screen label uses, so the exported PNG
+        // matches what the user is looking at.
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.lineJoin = 'round';
         ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
         ctx.textAlign = 'left';
+        ctx.strokeText(p.target_label || p.sample_id, x + 9, y - 9);
+        ctx.fillStyle = '#111';
         ctx.fillText(p.target_label || p.sample_id, x + 9, y - 9);
       }
       self._drawPointLabelCanvas(ctx, p, x, y, r);
@@ -1769,7 +1845,8 @@
       ctx.beginPath();
       ctx.arc(14, 14, 6, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = bgA;
+      // Text keeps the same readability floor the on-screen legend uses.
+      ctx.globalAlpha = Math.max(0.72, bgA);
       ctx.fillStyle = mc;
       ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
       ctx.textAlign = 'left';

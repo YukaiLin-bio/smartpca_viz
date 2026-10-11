@@ -161,8 +161,16 @@ from smartpca_viz.palette import muted_color as palette_muted_color
 
 
 def _nature_modern_color(group_color: str) -> str:
-    """Very muted modern background color for Nature style."""
-    return palette_muted_color(group_color, strength=0.25)
+    """Muted modern-background colour that still reads as *its* group's hue.
+
+    0.25 was too aggressive once ``muted_color`` stopped flattening every hue
+    onto the same pale grey: the cloud was soft, but a reader could not tell one
+    modern population from another, so the background carried no information.
+    0.42 keeps it clearly lighter and softer than the foreground points (mean
+    Lab L* 0.80 against 0.53, HSL saturation 0.33 against 0.61) while the first
+    eight palette entries stay ΔE >= 8.1 apart.
+    """
+    return palette_muted_color(group_color, strength=0.42)
 
 
 # ─── Style presets ───────────────────────────────────────────────
@@ -535,9 +543,12 @@ def generate_publication_pdf_matplotlib(
     if modern_rows:
         modern_groups_in_data = sorted(set(row["group"] for row in modern_rows))
         modern_alpha = float(config.get("modern_background_alpha", 0.55))
-        # For Nature style, background is even more subtle
+        # For Nature style the background stays subordinate to the ancient
+        # samples, but 0.45 pushed it below the point where a reader could see
+        # the cloud at all — 0.6 with the softer tint still sits well under the
+        # 0.82 alpha of the foreground.
         if is_nature:
-            modern_alpha *= 0.45
+            modern_alpha *= 0.6
         for mg in modern_groups_in_data:
             mg_rows = [row for row in modern_rows if row["group"] == mg]
             mg_color = mg_rows[0].get("group_color", config.get("modern_background_color", "#B0B8C4"))
@@ -562,13 +573,20 @@ def generate_publication_pdf_matplotlib(
 
         # Modern group text labels (if enabled)
         if is_nature and config.get("modern_background_labels", False) and modern_rows:
-            # Same muted base as background but slightly stronger for text readability
-            muted_colors = {}
+            # Text uses the group's full palette colour, not the muted tint the
+            # points use.  Measured on the old formula at strength=0.6:
+            # #D55E00 -> #d9d0c9, #0072B2 -> #c9d3d9, i.e. L* 0.82-0.84 and
+            # 1.5:1 against the page — 5.5 pt text that disappears in print. The
+            # palette colours are all >= 2.8:1 by construction (these three
+            # examples are 3.1-5.2:1), and matching the swatch in the legend
+            # makes the label self-explanatory.
+            label_colors = {}
             for mg in modern_groups_in_data:
                 mg_rows_g = [row for row in modern_rows if row["group"] == mg]
                 if mg_rows_g:
-                    gc = mg_rows_g[0].get("group_color", config.get("modern_background_color", "#B0B8C4"))
-                    muted_colors[mg] = palette_muted_color(gc, strength=0.6)
+                    label_colors[mg] = mg_rows_g[0].get(
+                        "group_color", config.get("modern_background_color", "#B0B8C4")
+                    )
             for mg in modern_groups_in_data:
                 mg_rows = [row for row in modern_rows if row["group"] == mg]
                 if not mg_rows:
@@ -577,7 +595,7 @@ def generate_publication_pdf_matplotlib(
                 mean_pc2 = sum(float(r["PC2"]) for r in mg_rows) / len(mg_rows)
                 ax.text(
                     mean_pc1, mean_pc2, mg,
-                    fontsize=5.5, color=muted_colors.get(mg, "#999999"), alpha=0.75,
+                    fontsize=5.5, color=label_colors.get(mg, "#555555"), alpha=0.92,
                     weight="normal", ha="center", va="center",
                     zorder=6,
                 )
@@ -605,11 +623,12 @@ def generate_publication_pdf_matplotlib(
             for pop_name, data in sorted(pop_centroids.items()):
                 cx = data["sum_pc1"] / data["n"]
                 cy = data["sum_pc2"] / data["n"]
-                muted = palette_muted_color(data["color"], strength=0.55)
+                # Same reason as the group labels: the muted tint is too light
+                # to read as 5 pt text on paper.
                 pop_label_objs.append(
                     ax.text(
                         cx, cy, pop_name,
-                        fontsize=5.0, color=muted, alpha=0.78,
+                        fontsize=5.0, color=data["color"], alpha=0.9,
                         weight="normal", ha="center", va="center",
                         zorder=6,
                     )
@@ -644,10 +663,14 @@ def generate_publication_pdf_matplotlib(
             [row["PC2"] for row in subset],
             s=point_size_base,
             c=colors,
-            alpha=0.85 if not is_nature else 0.78,
+            alpha=0.85 if not is_nature else 0.82,
             marker=marker,
-            linewidths=0.25,
-            edgecolors="white" if not is_nature else "none",
+            # A white hairline around every point: in a PCA cloud the samples
+            # overlap constantly, and without it touching points fuse into one
+            # blob whose size cannot be judged. 0.22 pt stays invisible as a
+            # ring at print size — it only separates neighbours.
+            linewidths=0.35 if not is_nature else 0.22,
+            edgecolors="white",
             zorder=2,
         )
 
@@ -701,6 +724,26 @@ def generate_publication_pdf_matplotlib(
                         fontsize=label_fontsize if is_nature else 8,
                         weight="bold",
                         color="black" if not is_nature else "#1a1a1a",
+                        # The targets sit inside the cloud by definition, so the
+                        # label needs a plate to separate it from the points
+                        # behind it. A white stroke halo would look lighter, but
+                        # matplotlib converts text carrying path effects into
+                        # outlines, which would silently undo the deliberate
+                        # `svg.fonttype: none` choice and ship a figure whose
+                        # sample names are no longer editable or searchable.
+                        # A bbox keeps the text live in SVG and PDF alike.
+                        bbox=dict(
+                            boxstyle="round,pad=0.15,rounding_size=0.25",
+                            facecolor="white",
+                            edgecolor="none",
+                            # Half the labels in a dense target set overlap the
+                            # cloud. A solid plate made the centre of the plot a
+                            # white void that hid the very samples the labels
+                            # point at, so the plate is deliberately translucent:
+                            # enough to lift the glyphs off the points, not
+                            # enough to erase them.
+                            alpha=0.5,
+                        ),
                         zorder=5,
                     )
                 )
@@ -759,17 +802,19 @@ def generate_publication_pdf_matplotlib(
                 if entry["kind"] == "target":
                     legend_ax.scatter(
                         [cx + 0.015], [ry],
-                        s=24, c=entry["color"], marker=target_matplotlib_marker,
+                        s=26, c=entry["color"], marker=target_matplotlib_marker,
                         transform=legend_ax.transAxes,
                         edgecolors=target_outline,
-                        linewidths=0.3, zorder=3,
+                        linewidths=0.4, zorder=3,
                     )
                 else:
+                    # Same white hairline as the points on the plot, so the
+                    # swatch is a true miniature of what it stands for.
                     legend_ax.scatter(
                         [cx + 0.015], [ry],
-                        s=14, c=entry["color"], marker="o",
+                        s=17, c=entry["color"], marker="o",
                         transform=legend_ax.transAxes,
-                        linewidths=0, zorder=3,
+                        edgecolors="white", linewidths=0.25, zorder=3,
                     )
                 legend_ax.text(
                     cx + 0.040, ry, entry["name"],

@@ -309,6 +309,93 @@ class TestLegendPositionsSurviveRebuild:
         assert not offenders, f"{offenders} must call rebuildLegendLayer() instead"
 
 
+class TestVisualHierarchy:
+    """The beautification pass: state, legibility and point separation.
+
+    These are source-contract tests because the page ships as one artifact read
+    from ``file://``; a reviewer cannot tell a washed-out legend from a correct
+    one, but the suite can tell that nothing reintroduced the old patterns.
+    """
+
+    def test_toggles_announce_state_with_a_class_not_opacity(self):
+        js = _js()
+        assert "function setToggleState(" in js
+        assert "aria-pressed" in js, "a screen reader needs the pressed state"
+        assert "style.opacity =\n        self.state" not in js, (
+            "opacity 0.4 reads as 'disabled', not as 'off'"
+        )
+        assert "'0.4'" not in js, "the old off-state opacity is back"
+
+    def test_buttons_open_in_the_state_the_config_describes(self):
+        js = _js()
+        init = js[js.index("// Init UI"):js.index("// Build initial view")]
+        for button in ("toggleModern", "toggleModernPopLabels",
+                       "toggleDensity", "toggleTargetLabels", "toggleZoom"):
+            assert f"setToggleState('{button}'" in init, (
+                f"{button} must be initialised from state, or the page opens "
+                "claiming a layer is off while it is drawing"
+            )
+
+    def test_enabling_population_labels_also_reveals_its_slider(self):
+        body = _function_body(
+            _js(), "document.getElementById('toggleModernPopLabels').onclick"
+        )
+        assert "modernAlphaRow" in body, (
+            "the handler turns the background on; the alpha slider used to stay hidden"
+        )
+
+    def test_points_are_separated_by_a_white_hairline(self):
+        marker = _function_body(_js(), "PCAPlot.prototype._marker")
+        assert "'#ffffff'" in marker, (
+            "filled markers must be stroked light; a same-colour stroke just "
+            "thickens an overlapping blob"
+        )
+
+    def test_target_and_centroid_labels_keep_a_white_under_stroke(self):
+        js = _js()
+        assert js.count("'paint-order': 'stroke'") >= 2, (
+            "labels over the cloud need the halo; paint-order keeps the text "
+            "selectable, which a background rectangle would not"
+        )
+
+    def test_centroid_labels_are_not_drawn_in_the_unreadable_tint(self):
+        labels = _function_body(_js(), "PCAPlot.prototype._drawPopulationCentroidLabels")
+        assert "fill: c.color" in labels, (
+            "a 10 px string in the muted tint is a grey smudge; the label must "
+            "carry the group's real colour"
+        )
+
+    def test_legend_text_keeps_a_readability_floor(self):
+        js = _js()
+        legend = _function_body(js, "PCAPlot.prototype._drawLegend")
+        slider = _function_body(js, "document.getElementById('modernAlpha').oninput")
+        assert "Math.max(0.72, bgAlpha)" in legend
+        assert "Math.max(0.72, v)" in slider, (
+            "dragging the alpha slider used to fade the legend labels with the "
+            "points, until the group names were unreadable"
+        )
+
+    def test_legend_panels_are_opaque_enough_to_read_over_points(self):
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        panel = css[css.index(".legendPanel {"):css.index(".legendPanel:hover")]
+        assert "rgba(255, 255, 255" in panel, (
+            "a transparent legend panel is unreadable once a cloud is dragged "
+            "underneath it"
+        )
+
+    def test_sidebar_groups_the_switches_separately_from_the_actions(self):
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        assert '<div class="toggles">' in html
+        assert 'class="toggle"' in html
+        for heading in ("View", "Layers", "Encoding", "Legend", "Export"):
+            assert f"<h2>{heading}</h2>" in html
+        for button_id in ("focusTargets", "resetView", "toggleZoom", "toggleModern",
+                          "toggleModernPopLabels", "toggleDensity",
+                          "toggleTargetLabels", "resetLegendLayout", "exportSvg",
+                          "exportPng", "exportPdf"):
+            assert f"id=\"{button_id}\"" in html, f"{button_id} lost its id in the reflow"
+
+
 class TestHtmlIsBuiltFromTemplates:
     """The dead embedded fallback rendered a blank page and must stay gone."""
 

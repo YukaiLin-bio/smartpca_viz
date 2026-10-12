@@ -32,7 +32,7 @@ from smartpca_viz.exporter import (
     write_readme,
     write_log,
 )
-from smartpca_viz.render_html import generate_interactive_html
+from smartpca_viz.render_html import generate_interactive_html, record_print_width_mm
 from smartpca_viz.render_pdf import generate_publication_pdf, generate_report_pdf
 from smartpca_viz.kde_heatmap import compute_kde_base64
 from smartpca_viz.warnings import WarningCollector
@@ -302,6 +302,12 @@ def main(argv: list[str] | None = None) -> int:
             f"Figure measures {render_result['figure_width_mm']} x "
             f"{render_result['figure_height_mm']} mm"
         )
+        # Hand the measured width to the page that was already written, so its
+        # export control can promise a dpi that the raster actually delivers.
+        if record_print_width_mm(
+            output_files[0], render_result["figure_width_mm"]
+        ):
+            info("Recorded the measured figure width in the interactive HTML")
 
     # Build provenance dict
     from smartpca_viz.render_pdf import HAS_MATPLOTLIB
@@ -331,6 +337,14 @@ def main(argv: list[str] | None = None) -> int:
         "figure_height_mm": render_result.get("figure_height_mm"),
         "publication_legend_columns": render_result.get("legend_columns"),
         "raster_dpi": render_result.get("raster_dpi"),
+        # The equal-aspect claim (pdf_equal_aspect): what one PC unit costs on
+        # each axis, in points.  Two numbers, not a boolean, so a reader can
+        # check the figure is isotropic without opening it.
+        "points_per_pc_unit": render_result.get("points_per_pc_unit"),
+        # V3's reproducibility claim: adjustText's own default is a one-second
+        # clock, which places labels differently on a busy machine.  A number
+        # here means the pass was bounded by iterations instead.
+        "label_adjust_iter_budget": render_result.get("label_adjust_iter_budget"),
         **eigenvalue_provenance,
     }
 

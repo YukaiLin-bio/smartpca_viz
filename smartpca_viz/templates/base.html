@@ -52,14 +52,20 @@
 <div id="searchMsg" class="note"></div>
 
 <h2>Export</h2>
+<div class="scaleControl dpiRow"><label for="exportDpi">Raster dpi</label><select id="exportDpi"><option value="150">150</option><option value="300" selected>300</option><option value="600">600</option><option value="1200">1200</option></select><span id="exportDpiNote"></span></div>
 <div class="row"><button id="previewLayout">Preview</button><button id="exportSvg">SVG (vector)</button><button id="exportPng">PNG</button><button id="exportPdf">Raster preview PDF</button></div>
+<p class="muted">PNG and the raster-preview PDF are sized from the figure width the PDF renderer measured, so the dpi named here is the dpi on the page. The vector figure is the <code>*_pca_plot.pdf</code> written by the run itself.</p>
+
+<h2>Share this view</h2>
+<div class="row"><button id="copyView">Copy link</button><button id="clearView">Reload without it</button></div>
+<div id="shareMsg" class="note"></div>
 
 <h2>Groups</h2><div id="groups" class="list"></div>
 <h2>Populations</h2><div id="populations" class="list"></div>
 <h2>Selected samples</h2>
 <button id="exportSelected">Export selected CSV</button>
 <pre id="selected"></pre>
-<p class="muted">Drag on the plot to box-select samples. Hover points for details. Each group legend block can be dragged independently; the layout is kept when you toggle options, and "Reset legend layout" re-flows it.</p>
+<p class="muted">Drag on the plot to box-select samples; the scroll wheel zooms about the cursor, Space held down pans, +/−/0 and Esc work from the keyboard once the plot has focus. Hover points for details, and click a group or population name to isolate it — click it again, or press Esc, to bring the rest back. Each group legend block can be dragged independently; the layout is kept when you toggle options, and "Reset legend layout" re-flows it.</p>
 </aside>
 <section>
 <svg id="plot" xmlns="http://www.w3.org/2000/svg"></svg>

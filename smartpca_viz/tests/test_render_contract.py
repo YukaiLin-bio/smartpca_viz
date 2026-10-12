@@ -1109,3 +1109,130 @@ class TestTargetInset(_LayerFixture):
         )
         assert on.count(">monk<") == 2, "expected the label once per panel"
         assert off.count(">monk<") == 1, "inset_target_labels: false still duplicated"
+
+
+class TestPrintWidthReachesTheInteractivePage:
+    """``record_print_width_mm`` is the only bridge from the renderer to the page.
+
+    The HTML is deliberately written before the PDF, so the measurement that the
+    export control needs can only be patched in afterwards — and a patch that
+    silently missed would leave the page promising a dpi it cannot deliver.
+    """
+
+    PAGE = (
+        '<script>\nconst PAYLOAD = {"project": "p", "config":'
+        '{"pdf_nature_col_width": 3.5}, "printWidthMm": null};\n</script>\n'
+    )
+
+    def _write(self, tmp_path: Path, page: str | None = None) -> Path:
+        path = tmp_path / "p_pca_interactive.html"
+        path.write_text(page or self.PAGE, encoding="utf-8")
+        return path
+
+    def test_the_default_payload_leaves_the_slot_empty(self):
+        from smartpca_viz.render_html import _PRINT_WIDTH_TOKEN
+
+        # The renderer writes null; if that ever changes the patch below has to
+        # change with it, and this is where the mismatch would surface.
+        assert _PRINT_WIDTH_TOKEN == '"printWidthMm": null'
+
+    def test_a_measured_width_replaces_the_placeholder(self, tmp_path):
+        from smartpca_viz.render_html import record_print_width_mm
+
+        path = self._write(tmp_path)
+        assert record_print_width_mm(path, 118.74) is True
+        text = path.read_text(encoding="utf-8")
+        assert '"printWidthMm": 118.7' in text, text
+        assert '"printWidthMm": null' not in text
+
+    def test_only_the_payload_slot_is_touched(self, tmp_path):
+        from smartpca_viz.render_html import record_print_width_mm
+
+        page = self.PAGE + self.PAGE.replace(
+            "const PAYLOAD", "const OTHER"
+        ).replace('"printWidthMm": null', '"keep": 1')
+        path = self._write(tmp_path, page)
+        before = path.read_text(encoding="utf-8")
+        assert record_print_width_mm(path, 88.9) is True
+        after = path.read_text(encoding="utf-8")
+        assert after.count('"printWidthMm": 88.9') == 1
+        assert after.count('"printWidthMm": null') == before.count(
+            '"printWidthMm": null'
+        ) - 1, "a second page in the same file must not be rewritten"
+
+    def test_a_page_that_already_carries_a_width_is_left_alone(self, tmp_path):
+        from smartpca_viz.render_html import record_print_width_mm
+
+        path = self._write(
+            tmp_path, '{"printWidthMm": 120.0}'
+        )
+        before = path.read_text(encoding="utf-8")
+        assert record_print_width_mm(path, 99.9) is False
+        assert path.read_text(encoding="utf-8") == before, (
+            "returning False is the caller's cue to log, not to guess"
+        )
+
+
+class TestLabelDeOverlapPass(_LayerFixture):
+    """V3: every label on the figure shares one pass, and that pass ends on a
+    count rather than on a clock.
+
+    Two passes could not see each other, so the 5 pt group names were placed
+    against the points and then dropped on top of the 8 pt sample names (zorder
+    had them the wrong way round too).  A single pass fixes the ordering; the
+    iteration budget is what makes its result reproducible, because adjustText's
+    own default is a one-second wall clock.
+    """
+
+    LABELS = {"monk", "PopC", "PopD"}
+    CONFIG = {"publication_target_label": True, "modern_label_mode": "population"}
+
+    def _spy(self, monkeypatch, tmp_path, name, overrides):
+        """Record every adjust_text() call the render makes, args and kwargs."""
+        import smartpca_viz.render_matplotlib as rm
+
+        calls: list[dict] = []
+
+        def fake_adjust(texts, **kwargs):
+            calls.append({
+                "texts": [t.get_text() for t in texts],
+                "kwargs": dict(kwargs),
+            })
+
+        monkeypatch.setattr(rm, "adjust_text", fake_adjust)
+        metrics, svg = self._render(tmp_path, name, overrides)
+        return calls, metrics, svg
+
+    def test_group_and_sample_names_are_adjusted_in_one_pass(
+        self, monkeypatch, tmp_path
+    ):
+        calls, _metrics, _svg = self._spy(monkeypatch, tmp_path, "onepass", self.CONFIG)
+        assert len(calls) == 1, (
+            f"expected one shared pass, got {len(calls)}: {calls}"
+        )
+        assert set(calls[0]["texts"]) == self.LABELS, calls[0]["texts"]
+
+    def test_target_names_claim_their_space_first(self, monkeypatch, tmp_path):
+        # adjust_text walks the list in order, so the list order is the
+        # precedence rule; the zorder swap only covers the residue.
+        calls, _metrics, _svg = self._spy(monkeypatch, tmp_path, "order", self.CONFIG)
+        assert calls[0]["texts"][0] == "monk", calls[0]["texts"]
+
+    def test_the_pass_ends_on_iterations_not_on_seconds(self, monkeypatch, tmp_path):
+        calls, metrics, _svg = self._spy(monkeypatch, tmp_path, "budget", self.CONFIG)
+        kwargs = calls[0]["kwargs"]
+        # Pinned as a literal, not as the module constant: the number is what a
+        # reader needs in order to place the labels the same way we did.
+        assert kwargs["iter_lim"] == 200, kwargs
+        assert "time_lim" not in kwargs, (
+            "a time budget would make placement depend on machine load again"
+        )
+        # The same number has to reach the run log, or the claim is unverifiable.
+        assert metrics["label_adjust_iter_budget"] == 200, metrics
+
+    def test_without_labels_there_is_no_pass(self, monkeypatch, tmp_path):
+        calls, metrics, _svg = self._spy(monkeypatch, tmp_path, "silent", {
+            "publication_target_label": False, "modern_label_mode": "none",
+        })
+        assert calls == [], calls
+        assert "label_adjust_iter_budget" not in metrics, metrics

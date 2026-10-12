@@ -33,10 +33,22 @@ except ImportError:
     pass
 
 HAS_ADJUSTTEXT = False
+# Whether the installed adjustText takes an iteration budget.  The tool needs
+# `iter_lim` to make label placement deterministic (see `_adjust_labels`), and
+# the dependency is unpinned, so ask rather than assume.
+ADJUST_SUPPORTS_ITER_LIM = False
 try:
     from adjustText import adjust_text
 
     HAS_ADJUSTTEXT = True
+    try:
+        import inspect
+
+        ADJUST_SUPPORTS_ITER_LIM = (
+            "iter_lim" in inspect.signature(adjust_text).parameters
+        )
+    except (TypeError, ValueError):  # pragma: no cover - exotic builds
+        pass
 except ImportError:
     pass
 
@@ -251,6 +263,10 @@ except Exception:
 
 _notified: set[str] = set()
 
+# Iteration budget handed to adjust_text when the caller does not choose one.
+# See `_adjust_labels` for why the library's own default is not usable here.
+_LABEL_ITER_LIMIT = 200
+
 
 def _notify(message: str) -> None:
     """Print a warning once per process.
@@ -265,16 +281,31 @@ def _notify(message: str) -> None:
 
 
 def _adjust_labels(texts: list[Any], **kwargs: Any) -> None:
-    """adjust_text() with the library's own noise kept off our stdout.
+    """adjust_text() with a deterministic budget and the library's noise muted.
 
-    adjustText 1.3.0 ships a leftover ``print(i, shifts[i])`` in its arrow
-    loop, which landed in the middle of this tool's ``✓`` progress lines and
-    read as our output. The call is wrapped rather than the library patched, so
-    the suppression is visible at every site, and anything adjust_text writes
-    to stderr (its logger, its warnings) still reaches the user.
+    Two things are wrapped here, both because the defaults lie:
+
+    * adjustText 1.3.0 ends its signature with "if both are None, time_lim is
+      set to 1 seconds".  A wall-clock cap makes the placed labels a function of
+      how busy the machine is — the demo's 95 labels (47 sample names, 48 group
+      names) got about ten iterations each before the clock cut the pass off,
+      and a figure rendered on a loaded cluster node came out differently from
+      the same one rendered on a warm desktop.  Measured on the demo at the
+      shipping Nature geometry (120 x 166 mm, equal aspect): the implicit
+      one-second pass left 213 overlapping pairs of 8 pt labels; `iter_lim=200`
+      leaves 57 and cuts the 8 pt x 5 pt cross overlaps from 117 to 29, for
+      roughly +3 s per figure.  Iterations are the unit that does not care what
+      else the CPU is doing.
+    * 1.3.0 also ships a leftover ``print(i, shifts[i])`` in its arrow loop,
+      which landed in the middle of this tool's ``✓`` progress lines and read as
+      our output.  The call is wrapped rather than the library patched, so the
+      suppression is visible at every site, and anything adjust_text writes to
+      stderr (its logger, its warnings) still reaches the user.
     """
     if not texts:
         return
+    if ADJUST_SUPPORTS_ITER_LIM:
+        kwargs.setdefault("iter_lim", _LABEL_ITER_LIMIT)
     import contextlib
     import io
 
@@ -1254,6 +1285,18 @@ def generate_publication_pdf_matplotlib(
             )
         else:
             arrow_lw = 0.3 if is_nature else 0.4
+            # Logged so a reader can tell whether the placement in front of them
+            # was reproducible: a number means iteration-bounded, None means
+            # this adjustText build only understands a clock.
+            budget = _LABEL_ITER_LIMIT if ADJUST_SUPPORTS_ITER_LIM else None
+            if metrics is not None:
+                metrics["label_adjust_iter_budget"] = budget
+            if budget is None:
+                _notify(
+                    "WARNING: this adjustText build has no iter_lim argument, so "
+                    "label placement falls back to its one-second time budget and "
+                    "may differ between runs and machines (pip install -U adjustText)"
+                )
             _adjust_labels(
                 all_labels, ax=ax,
                 arrowprops=dict(
@@ -1401,8 +1444,10 @@ def generate_publication_pdf_matplotlib(
             (x1, _y1) = ax.transData.transform((1.0, 0.0))
             (_x2, y2) = ax.transData.transform((0.0, 1.0))
             metrics["points_per_pc_unit"] = [
-                round((x1 - x0) * 72.0 / dpi, 4),
-                round((y2 - y0) * 72.0 / dpi, 4),
+                # float(): transData hands back numpy scalars, and those print as
+                # "np.float64(1160.66)" in the run log instead of as a number.
+                float(round((x1 - x0) * 72.0 / dpi, 4)),
+                float(round((y2 - y0) * 72.0 / dpi, 4)),
             ]
         except Exception:
             pass

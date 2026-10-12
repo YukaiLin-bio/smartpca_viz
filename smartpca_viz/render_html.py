@@ -125,6 +125,7 @@ def generate_interactive_html(
     config: dict[str, Any],
     project: str,
     kde_image: str | None = None,
+    print_width_mm: float | None = None,
 ) -> None:
     """Generate interactive HTML PCA visualization."""
     x_label, y_label = explained_variance_labels(eigvals)
@@ -158,8 +159,40 @@ def generate_interactive_html(
         "xLabel": x_label,
         "yLabel": y_label,
         "kdeImage": kde_image,
+        # What the exported raster is meant to be printed at.  The Nature
+        # renderer snaps the figure to a width tier, so this is almost never the
+        # requested column width; the CLI fills it in from the measurement once
+        # the PDF has been drawn (see record_print_width_mm).
+        "printWidthMm": print_width_mm,
     }
 
     payload_json = _json_for_script(payload)
     doc = _render_html_template(payload_json)
     path.write_text(doc, encoding="utf-8")
+
+
+# What json.dumps writes for the default above; the anchor for the patch below.
+_PRINT_WIDTH_TOKEN = '"printWidthMm": null'
+
+
+def record_print_width_mm(path: Path, width_mm: float) -> bool:
+    """Store the measured figure width in an HTML that is already on disk.
+
+    The interactive page is written before the PDF, on purpose: that is the order
+    the outputs come in, and a plotting failure should not take the page down with
+    it.  But the page's export control cannot promise "300 dpi" without knowing
+    the width the figure actually came out at, and only the renderer knows that.
+    So the number is written into the payload afterwards, by replacing the one
+    token the default serialises to.  Returns False when the token is not there
+    (a page that already carries a width), which the caller logs rather than
+    guesses.
+    """
+    text = path.read_text(encoding="utf-8")
+    if _PRINT_WIDTH_TOKEN not in text:
+        return False
+    value = json.dumps(round(float(width_mm), 1))
+    path.write_text(
+        text.replace(_PRINT_WIDTH_TOKEN, '"printWidthMm": ' + value, 1),
+        encoding="utf-8",
+    )
+    return True

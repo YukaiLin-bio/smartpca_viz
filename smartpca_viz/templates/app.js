@@ -231,10 +231,21 @@
     ctx.restore();
   }
 
-  function makePdfFromJpegDataUrl(jpegDataUrl, wPx, hPx) {
+  /* Build a single-page PDF holding one JPEG.
+     pageWidthPt is the width the figure is meant to be printed at, in PostScript
+     points.  It used to be hard-coded to 612 pt (US Letter): a raster exported
+     for 120 mm landed on an 8.5 in page, so the dpi named in the export control
+     was off by 2.9x the moment anyone opened the file.  The height always follows
+     the image aspect, so only the width needs passing in. */
+  function makePdfFromJpegDataUrl(jpegDataUrl, wPx, hPx, pageWidthPt) {
     var img = atob(jpegDataUrl.split(',')[1]);
     var imgLen = img.length;
-    var pageW = 612, pageH = Math.max(360, pageW * hPx / wPx);
+    var pageW = (typeof pageWidthPt === 'number' && pageWidthPt > 0)
+      ? pageWidthPt : 612;
+    // The image is drawn onto the whole page, so the page has to keep the image's
+    // own aspect ratio or the figure is stretched.  The old hard floor of 360 pt
+    // could do exactly that.
+    var pageH = (wPx > 0 && hPx > 0) ? pageW * hPx / wPx : pageW;
     var objs = [];
     function obj(s) { objs.push(s); return objs.length; }
     obj('<< /Type /Catalog /Pages 2 0 R >>');
@@ -298,14 +309,41 @@
     this.svg = document.getElementById('plot');
     this.tip = document.getElementById('tooltip');
 
+    // The canvas is interactive — drag to select, wheel to zoom, Space to pan —
+    // but it used to be a focus target for nobody: no tabindex meant Tab walked
+    // straight past the plot, so the whole view was mouse-only.  role="application"
+    // plus an aria-label says what it is, and the keys are bound in _bindEvents.
+    this.svg.setAttribute('tabindex', '0');
+    this.svg.setAttribute('role', 'application');
+    this.svg.setAttribute('aria-label',
+      payload.project + ' PC1 vs PC2 scatter. +/− zoom, 0 resets the view, '
+      + 'Escape clears the isolated group, Space held down pans, '
+      + 'drag draws a selection box.');
+
     // Pre-load KDE image for canvas exports
     this._kdeCanvasImg = null;
     // Un-padded PC1/PC2 extents, memoised by _dataBounds() (the KDE anchor)
     this._boundsCache = null;
+    // Screen layout cache (see _frame) and the memoised global view (_ext)
+    this._f = null;
+    this._globalExtent = null;
+    this._pendingDraw = false;
     if (this.p.kdeImage) {
       var img = new Image();
       img.src = 'data:image/png;base64,' + this.p.kdeImage;
+      // A data: URL decodes asynchronously just like a remote one: img.complete
+      // was false for the first moments after the page opened, and an export
+      // clicked in that window came out with the density layer missing and no
+      // error.  The promise resolves either way — a density layer that will
+      // never appear must not hang the export.
+      this._kdeCanvasReady = new Promise(function (resolve) {
+        img.onload = function () { resolve(true); };
+        img.onerror = function () { resolve(false); };
+        if (img.complete) resolve(img.naturalWidth > 0);
+      });
       this._kdeCanvasImg = img;
+    } else {
+      this._kdeCanvasReady = Promise.resolve(false);
     }
 
     this.state = {
@@ -349,8 +387,10 @@
       document.getElementById('modernAlphaValue').textContent = alphaVal.toFixed(2);
     }
 
-    // Build initial view
+    // Build initial view, then let the URL fragment override it: the page opens
+    // on the arrangement the link carries, or on the data when it carries none.
     this.state.view = this._ext();
+    this._readHash();
 
     // Bind events
     this._bindEvents();
@@ -358,7 +398,10 @@
     // Initial render
     this._controls();
     this.draw();
-    window.addEventListener('resize', this._safeDraw.bind(this));
+    // The fragment only starts being written once the page exists: opening a
+    // file should not dirty the address bar before the user has done anything.
+    this._hashArmed = true;
+    window.addEventListener('resize', this._requestDraw.bind(this));
   }
 
   /* ---------------------------------------------------------------
@@ -370,6 +413,26 @@
       console.error('PCAPlot draw error:', e);
       this._showError(e.message);
     }
+  };
+
+  /* One redraw per animation frame, however many requests came in.
+     A pan's mousemove fires every ~8 ms and a resize fires continuously, while
+     a full render of the plot costs more than that; calling draw() straight from
+     the handler made the browser queue renders faster than it could drain them,
+     so the cloud slid a half-second behind the cursor.  The layout cache is
+     dropped here because the window may have changed between the request and
+     the frame that services it. */
+  PCAPlot.prototype._requestDraw = function () {
+    if (this._pendingDraw) return;
+    this._pendingDraw = true;
+    var self = this;
+    var run = function () {
+      self._pendingDraw = false;
+      self._f = null;
+      self._safeDraw();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+    else setTimeout(run, 16);
   };
 
   PCAPlot.prototype._safe = function (fn) {
@@ -402,14 +465,28 @@
      View math
      --------------------------------------------------------------- */
 
+  /* The square view over a point set.  With no argument it means "the global
+     view", which never changes once the payload is parsed, so it is computed
+     once and returned as a copy — pan and zoom write through state.view in
+     place, and handing out the cached object itself would quietly rewrite the
+     reference the status bar compares against.
+     The min/max runs as two loops rather than Math.min.apply(null, xs): apply
+     spreads the array over the call stack, which throws RangeError somewhere
+     between 50k and 150k points depending on the engine. */
   PCAPlot.prototype._ext = function (points) {
-    points = points || this.p.points;
-    var xs = points.map(function (p) { return +p.PC1; });
-    var ys = points.map(function (p) { return +p.PC2; });
-    var minX = Math.min.apply(null, xs);
-    var maxX = Math.max.apply(null, xs);
-    var minY = Math.min.apply(null, ys);
-    var maxY = Math.max.apply(null, ys);
+    if (points === undefined) {
+      if (!this._globalExtent) this._globalExtent = this._ext(this.p.points);
+      var g = this._globalExtent;
+      return { minX: g.minX, maxX: g.maxX, minY: g.minY, maxY: g.maxY };
+    }
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (var i = 0; i < points.length; i++) {
+      var x = +points[i].PC1, y = +points[i].PC2;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
     var dx = (maxX - minX) || 1e-9;
     var dy = (maxY - minY) || 1e-9;
     return this._squareView({
@@ -442,12 +519,16 @@
      the density beyond the samples it was estimated from. */
   PCAPlot.prototype._dataBounds = function () {
     if (this._boundsCache) return this._boundsCache;
-    var xs = this.p.points.map(function (p) { return +p.PC1; });
-    var ys = this.p.points.map(function (p) { return +p.PC2; });
-    this._boundsCache = {
-      minX: Math.min.apply(null, xs), maxX: Math.max.apply(null, xs),
-      minY: Math.min.apply(null, ys), maxY: Math.max.apply(null, ys)
-    };
+    var pts = this.p.points;
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var x = +pts[i].PC1, y = +pts[i].PC2;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    this._boundsCache = { minX: minX, maxX: maxX, minY: minY, maxY: maxY };
     return this._boundsCache;
   };
 
@@ -473,28 +554,42 @@
     return { w: w, h: h, left: left, right: right, top: ytop, bottom: ybot };
   };
 
+  /* The layout cache.  _plotFrame() starts by reading svg.clientWidth, and
+     clientWidth is a forced layout: the browser has to recompute the whole page
+     before it can answer.  Every point asks for its screen x and its screen y,
+     so one frame of an 825-point plot used to cost ~1650 forced layouts and a
+     20k-point plot ~40k — the figure would drop to a few frames per second long
+     before the DOM itself got big.  draw() fills this cache once per render and
+     the four projections below read it; anything that knows the window changed
+     (the resize handler, _clear) drops it so the next read re-measures.
+     _plotFrame() itself stays public: the tests and the export paths call it. */
+  PCAPlot.prototype._frame = function () {
+    if (!this._f) this._f = this._plotFrame();
+    return this._f;
+  };
+
   PCAPlot.prototype._sx = function (x) {
-    var f = this._plotFrame();
+    var f = this._frame();
     return f.left + (x - this.state.view.minX)
       / (this.state.view.maxX - this.state.view.minX)
       * (f.right - f.left);
   };
 
   PCAPlot.prototype._sy = function (y) {
-    var f = this._plotFrame();
+    var f = this._frame();
     return f.bottom - (y - this.state.view.minY)
       / (this.state.view.maxY - this.state.view.minY)
       * (f.bottom - f.top);
   };
 
   PCAPlot.prototype._invSx = function (x) {
-    var f = this._plotFrame();
+    var f = this._frame();
     return this.state.view.minX + (x - f.left) / (f.right - f.left)
       * (this.state.view.maxX - this.state.view.minX);
   };
 
   PCAPlot.prototype._invSy = function (y) {
-    var f = this._plotFrame();
+    var f = this._frame();
     return this.state.view.maxY - (y - f.top) / (f.bottom - f.top)
       * (this.state.view.maxY - this.state.view.minY);
   };
@@ -634,7 +729,11 @@
   PCAPlot.prototype._pointRadius = function (p) {
     var base = (this.p.config.point_size || 5) * this.state.pointScale;
     if (this.state.modernBackground && p.is_modern_background) {
-      return base * (this.p.config.modern_background_size_multiplier || 3.0);
+      // Same meaning as in the PDF: a diameter ratio against a foreground
+      // point of this renderer, never an area ratio. Read as a number so a
+      // configured 0 means "zero" instead of falling back to the default.
+      var ratio = Number(this.p.config.modern_background_size_multiplier);
+      return base * (isFinite(ratio) && ratio > 0 ? ratio : 1);
     }
     return base;
   };
@@ -651,59 +750,183 @@
     return '';
   };
 
+  /* The hover chip, placed next to the cursor.  Split out of _bindTooltip because
+     a batched background point has no element to listen on — the hit index calls
+     this directly with the pointer position. */
+  PCAPlot.prototype._showTooltip = function (p, clientX, clientY) {
+    // The chip shows the colour the point is actually drawn in (so a muted
+    // background point is not labelled with its saturated legend colour), and
+    // the label/value rows let the eye scan down instead of parsing prose.
+    this.tip.innerHTML = '<div class="tipHead">'
+      + '<span class="tipChip" style="background:' + esc(this._color(p)) + '"></span>'
+      + '<b>' + esc(p.sample_id) + '</b>'
+      + (p.is_target ? '<span class="tipTag">target</span>' : '')
+      + '</div>'
+      + '<div class="tipRow"><span>group</span><em>' + esc(p.group) + '</em></div>'
+      + '<div class="tipRow"><span>population</span><em>' + esc(p.population) + '</em></div>'
+      + '<div class="tipRow"><span>PC1</span><em>' + (+p.PC1).toFixed(5) + '</em></div>'
+      + '<div class="tipRow"><span>PC2</span><em>' + (+p.PC2).toFixed(5) + '</em></div>';
+    this.tip.style.display = 'block';
+    // #tooltip is position:absolute inside the <section>, so its origin is the
+    // section's box, not the viewport: clientX/clientY have to be offset by the
+    // section's own position or the tooltip trails the cursor by the sidebar width.
+    var host = this.tip.parentNode.getBoundingClientRect();
+    var x = clientX - host.left + 12;
+    var y = clientY - host.top + 12;
+    var tw = this.tip.offsetWidth, th = this.tip.offsetHeight;
+    if (x + tw > host.width - 4) x = clientX - host.left - tw - 12;
+    if (y + th > host.height - 4) y = clientY - host.top - th - 12;
+    this.tip.style.left = Math.max(2, x) + 'px';
+    this.tip.style.top = Math.max(2, y) + 'px';
+  };
+
+  PCAPlot.prototype._hideTooltip = function () {
+    this.tip.style.display = 'none';
+  };
+
+  /* Click, or shift-click: selection stores point indices, which is what the
+     sidebar and the CSV export read back. */
+  PCAPlot.prototype._selectPoint = function (p, shiftKey) {
+    if (shiftKey) {
+      if (this.state.selected.has(p.idx)) this.state.selected.delete(p.idx);
+      else this.state.selected.add(p.idx);
+    } else {
+      this.state.selected = new Set([p.idx]);
+    }
+    this.draw();
+  };
+
   PCAPlot.prototype._bindTooltip = function (node, p) {
     var self = this;
+    // Every interactive marker carries its index: the canvas-level tooltip
+    // handler uses it to stand aside when the browser already hit-tested a real
+    // point under the cursor.
+    node.dataset.idx = String(p.idx);
     node.addEventListener('mousemove', function (ev) {
-      // The chip shows the colour the point is actually drawn in (so a muted
-      // background point is not labelled with its saturated legend colour), and
-      // the label/value rows let the eye scan down instead of parsing prose.
-      self.tip.innerHTML = '<div class="tipHead">'
-        + '<span class="tipChip" style="background:' + esc(self._color(p)) + '"></span>'
-        + '<b>' + esc(p.sample_id) + '</b>'
-        + (p.is_target ? '<span class="tipTag">target</span>' : '')
-        + '</div>'
-        + '<div class="tipRow"><span>group</span><em>' + esc(p.group) + '</em></div>'
-        + '<div class="tipRow"><span>population</span><em>' + esc(p.population) + '</em></div>'
-        + '<div class="tipRow"><span>PC1</span><em>' + (+p.PC1).toFixed(5) + '</em></div>'
-        + '<div class="tipRow"><span>PC2</span><em>' + (+p.PC2).toFixed(5) + '</em></div>';
-      self.tip.style.display = 'block';
-      // #tooltip is position:absolute inside the <section>, so its origin is the
-      // section's box, not the viewport: clientX/clientY have to be offset by the
-      // section's own position or the tooltip trails the cursor by the sidebar width.
-      var host = self.tip.parentNode.getBoundingClientRect();
-      var x = ev.clientX - host.left + 12;
-      var y = ev.clientY - host.top + 12;
-      var tw = self.tip.offsetWidth, th = self.tip.offsetHeight;
-      if (x + tw > host.width - 4) x = ev.clientX - host.left - tw - 12;
-      if (y + th > host.height - 4) y = ev.clientY - host.top - th - 12;
-      self.tip.style.left = Math.max(2, x) + 'px';
-      self.tip.style.top = Math.max(2, y) + 'px';
+      self._showTooltip(p, ev.clientX, ev.clientY);
     });
     node.addEventListener('mouseleave', function () {
-      self.tip.style.display = 'none';
+      self._hideTooltip();
     });
     node.addEventListener('click', function (ev) {
       // A click that ends a box-select drag must not throw the selection away.
       if (self._suppressNextClick) { self._suppressNextClick = false; return; }
-      if (ev.shiftKey) {
-        if (self.state.selected.has(p.idx)) self.state.selected.delete(p.idx);
-        else self.state.selected.add(p.idx);
-      } else {
-        self.state.selected = new Set([p.idx]);
-      }
-      self.draw();
+      self._selectPoint(p, ev.shiftKey);
     });
+  };
+
+  /* ---------------------------------------------------------------
+     Background batching and the hit index (large samples)
+     --------------------------------------------------------------- */
+
+  /* How many modern background samples make the cloud worth merging into paths.
+     Below it every point keeps its own element, because one <path> paints its
+     union in a single fill: overlapping semi-transparent circles stop darkening
+     where they overlap, and a 782-point cloud printed at 600 dpi would show it.
+     Above it the alternative is worse — at 20k samples the page carries 20k <g>
+     + 20k shape + 60k listeners, and it stutters on every zoom long before the
+     figure itself stops being readable. */
+  var BACKGROUND_BATCH_LIMIT = 3000;
+
+  function circleSubpath(x, y, r) {
+    var a = (x - r).toFixed(2), b = (y).toFixed(2), d = (2 * r).toFixed(2);
+    var rr = r.toFixed(2);
+    return 'M' + a + ',' + b + 'a' + rr + ',' + rr + ' 0 1,0 ' + d + ',0 a'
+      + rr + ',' + rr + ' 0 1,0 -' + d + ',0Z';
+  }
+
+  /* Draw the whole cloud as one <path> per colour/opacity/size, and keep a grid
+     over the same points so hovering and clicking still reach individual
+     samples (see _hitTest). */
+  PCAPlot.prototype._drawBatchedBackground = function (layer, points) {
+    var self = this;
+    var buckets = {};
+    var order = [];
+    points.forEach(function (p) {
+      var r = self._pointRadius(p);
+      var key = self._color(p) + '|' + (self._dim(p) ? 0.12 : self._alpha(p))
+        + '|' + r.toFixed(2);
+      var b = buckets[key];
+      if (!b) {
+        b = buckets[key] = { color: self._color(p), r: r,
+          opacity: self._dim(p) ? 0.12 : self._alpha(p), d: [] };
+        order.push(b);
+      }
+      b.d.push(circleSubpath(self._sx(+p.PC1), self._sy(+p.PC2), r));
+    });
+    order.forEach(function (b) {
+      layer.appendChild(self._el('path', {
+        d: b.d.join(''),
+        fill: b.color, stroke: '#ffffff', 'stroke-width': 0.4,
+        opacity: b.opacity, 'pointer-events': 'none'
+      }));
+    });
+    this._buildHitIndex(points);
+  };
+
+  /* A uniform grid in screen space, rebuilt with the frame it describes.  A
+     linear scan over 20k points per mousemove is 20k square roots per frame,
+     which is the cost this replaces; 3x3 cells of 24 px is about a dozen. */
+  PCAPlot.prototype._buildHitIndex = function (points) {
+    var cell = 24;
+    var map = {};
+    for (var i = 0; i < points.length; i++) {
+      var p = points[i];
+      var x = this._sx(+p.PC1), y = this._sy(+p.PC2);
+      var r = p.is_target ? this._targetRadius() : this._pointRadius(p);
+      var key = Math.floor(x / cell) + ',' + Math.floor(y / cell);
+      if (!map[key]) map[key] = [];
+      map[key].push({ p: p, x: x, y: y, r: r });
+    }
+    this._hit = { cell: cell, map: map };
+  };
+
+  PCAPlot.prototype._hitTest = function (px, py) {
+    var h = this._hit;
+    if (!h) return null;
+    var cx = Math.floor(px / h.cell), cy = Math.floor(py / h.cell);
+    var best = null, bestD = Infinity;
+    for (var i = -1; i <= 1; i++) {
+      for (var j = -1; j <= 1; j++) {
+        var bucket = h.map[(cx + i) + ',' + (cy + j)];
+        if (!bucket) continue;
+        for (var k = 0; k < bucket.length; k++) {
+          var e = bucket[k];
+          var dx = e.x - px, dy = e.y - py;
+          var d = dx * dx + dy * dy;
+          var reach = e.r + 3;
+          if (d <= reach * reach && d < bestD) { bestD = d; best = e.p; }
+        }
+      }
+    }
+    return best;
+  };
+
+  /* Pointer coordinates in the SVG's own user space (its viewBox is the client
+     box, so a plain offset is enough — no getScreenCTM matrix to invert). */
+  PCAPlot.prototype._pointerPos = function (ev) {
+    var rect = this.svg.getBoundingClientRect();
+    var sx = rect.width ? this.svg.viewBox.baseVal.width / rect.width : 1;
+    var sy = rect.height ? this.svg.viewBox.baseVal.height / rect.height : 1;
+    return {
+      x: (ev.clientX - rect.left) * (isFinite(sx) && sx > 0 ? sx : 1),
+      y: (ev.clientY - rect.top) * (isFinite(sy) && sy > 0 ? sy : 1)
+    };
   };
 
   /* ---------------------------------------------------------------
      Main draw
      --------------------------------------------------------------- */
 
+
+
   PCAPlot.prototype.draw = function () {
     this._clear();
+    // One forced layout per render, not per point (see _frame).
     var f = this._plotFrame();
-    var w = this.svg.clientWidth || 900;
-    var h = this.svg.clientHeight || 650;
+    this._f = f;
+    var w = f.w;
+    var h = f.h;
     this.svg.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
 
     // White background
@@ -774,16 +997,28 @@
 
     // Layer 1: Modern background as points (not per-sample text)
     if (this.state.modernBackground) {
+      var bg = [];
       this.p.points.forEach(function (p) {
         if (!p.is_modern_background || p.is_target) return;
         if (!self._visible(p)) return;
-        var x = self._sx(+p.PC1);
-        var y = self._sy(+p.PC2);
-        var r = self._pointRadius(p);
-        var m = self._marker(p, x, y, r);
-        self._bindTooltip(m, p);
-        layer.appendChild(m);
+        bg.push(p);
       });
+      if (bg.length >= BACKGROUND_BATCH_LIMIT) {
+        // One path per colour plus a grid the pointer can query — see
+        // _drawBatchedBackground for what the merge costs and what it buys.
+        self._drawBatchedBackground(layer, bg);
+      } else {
+        self._hit = null;
+        bg.forEach(function (p) {
+          var x = self._sx(+p.PC1);
+          var y = self._sy(+p.PC2);
+          var m = self._marker(p, x, y, self._pointRadius(p));
+          self._bindTooltip(m, p);
+          layer.appendChild(m);
+        });
+      }
+    } else {
+      this._hit = null;
     }
 
     // Population centroid labels (one per modern population)
@@ -837,8 +1072,8 @@
         var p = self.p.points[idx];
         if (!self._visible(p)) return;
         // Sized off the point itself. The old fixed r=10 sat *inside* a modern
-        // background point (r = 11.25 with the demo's 2.5x size multiplier) and
-        // floated well off a 4.5 px foreground point, so neither read as
+        // background point (2.5x the foreground radius in the old demo config)
+        // and floated well off a 4.5 px foreground point, so neither read as
         // "this sample is selected".
         var rr = (p.is_target ? self._targetRadius() : self._pointRadius(p)) + 4.5;
         layer.appendChild(self._el('circle', {
@@ -850,7 +1085,9 @@
     }
 
     this._drawLegend();
+    this._applyHighlightClasses();
     this._updateSelected();
+    this._scheduleHashWrite();
   };
 
   PCAPlot.prototype._ticks = function (min, max) {
@@ -939,11 +1176,10 @@
      Population centroid labels (one per modern population)
      --------------------------------------------------------------- */
 
-  PCAPlot.prototype._drawPopulationCentroidLabels = function (host) {
-    if (!this.state.modernBackground || !this.state.showPopLabels) return;
-    host = host || this.svg;
+  /* The centroids the label layer is drawn from, shared by the SVG and the
+     canvas export so the two cannot drift apart. */
+  PCAPlot.prototype._populationCentroids = function () {
     var self = this;
-    // Compute centroids per modern population
     var centroids = {};
     this.p.points.forEach(function (p) {
       if (!p.is_modern_background || p.is_target) return;
@@ -956,6 +1192,14 @@
       centroids[pop].sumPC2 += +p.PC2;
       centroids[pop].n += 1;
     });
+    return centroids;
+  };
+
+  PCAPlot.prototype._drawPopulationCentroidLabels = function (host) {
+    if (!this.state.modernBackground || !this.state.showPopLabels) return;
+    host = host || this.svg;
+    var self = this;
+    var centroids = this._populationCentroids();
 
     Object.keys(centroids).sort().forEach(function (pop) {
       var c = centroids[pop];
@@ -984,6 +1228,43 @@
       t.textContent = pop;
       host.appendChild(t);
     });
+  };
+
+  /* The canvas copy of the same layer.  It used to not exist at all: the PNG
+     and the preview PDF came out without a single population name while the
+     screen showed fifteen of them, so the figure you exported was not the
+     figure you were looking at.  Same offsets, same colours, same white
+     under-stroke as the SVG above. */
+  PCAPlot.prototype._drawPopulationCentroidLabelsOnCanvas = function (ctx) {
+    if (!this.state.modernBackground || !this.state.showPopLabels) return;
+    var centroids = this._populationCentroids();
+    Object.keys(centroids).sort().forEach(function (pop) {
+      var c = centroids[pop];
+      var cx = this._sx(c.sumPC1 / c.n);
+      var cy = this._sy(c.sumPC2 / c.n);
+      var lx = cx + 12, ly = cy - 8;
+      ctx.save();
+      ctx.strokeStyle = mutedColor(c.color);
+      ctx.globalAlpha = 0.6;
+      ctx.lineWidth = 0.4;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(lx, ly);
+      ctx.stroke();
+      ctx.restore();
+      ctx.save();
+      ctx.font = '10px Arial, Helvetica, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.globalAlpha = 0.92;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.4;
+      ctx.strokeText(pop, lx + 3, ly + 3);
+      ctx.fillStyle = c.color;
+      ctx.fillText(pop, lx + 3, ly + 3);
+      ctx.restore();
+    }, this);
   };
 
   // The legend layout belongs to the user: dragging panels and the
@@ -1092,11 +1373,11 @@
       // Click group name in legend → highlight
       var titleSpan = panel.querySelector('.legend-group-label');
       if (titleSpan) {
-        titleSpan.onclick = function () {
+        makeHighlightToggle(titleSpan, 'group', g.group, function () {
           self.state.highlightGroup = self.state.highlightGroup === g.group ? null : g.group;
           self.state.highlightPop = null;
           self.draw();
-        };
+        });
       }
 
       layer.appendChild(panel);
@@ -1153,24 +1434,273 @@
     layer.dataset.ready = '';
     window.plot && window.plot._drawLegend();
   }
+  /* A legend name is the only way to isolate one group, and it used to be a
+     plain <span> with an onclick: unreachable by Tab, invisible to an assistive
+     technology, and with nothing on screen to say which name is currently
+     isolated or that a second click undoes it.  Role, tabindex and aria-pressed
+     turn it into the toggle button it always pretended to be, and Enter/Space
+     do exactly what the mouse does.  The data-hl-* attributes are what
+     _applyHighlightClasses() reads, because the drawn title carries suffixes
+     like " (bg)" that are not part of the group name. */
+  function makeHighlightToggle(span, kind, name, toggle) {
+    span.setAttribute('tabindex', '0');
+    span.setAttribute('role', 'button');
+    span.setAttribute('aria-pressed', 'false');
+    span.setAttribute('aria-label', (kind === 'group' ? 'Group ' : 'Population ') + name);
+    span.title = 'Click to isolate; click again or press Esc to clear';
+    span.dataset.hlKind = kind;
+    span.dataset.hlName = name;
+    span.onclick = function (ev) {
+      // The canvas pan listens on the document for Space; a click here is not a
+      // key, but the span sits inside panels that do drag, so stop the bubble.
+      ev.stopPropagation();
+      toggle();
+    };
+    span.onkeydown = function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') {
+        // stopPropagation keeps the page-wide Space handler from turning the
+        // canvas into a pan surface while a name is being toggled.
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggle();
+      }
+    };
+  }
+
+  /* Pointer events rather than mousedown: the legend panels get dragged on
+     tablets too, and setPointerCapture holds the drag together when the pointer
+     leaves the panel mid-move — the old document-level handler lost its events
+     on a fast flick.  The fragment is refreshed on release because dragging a
+     panel does not redraw the plot, so nothing else would put the new position
+     in the URL. */
   function makeDraggable(elm) {
-    elm.onmousedown = function (e) {
+    elm.onpointerdown = function (e) {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       var d = {
         x: e.clientX - elm.offsetLeft,
         y: e.clientY - elm.offsetTop
       };
       e.preventDefault();
       e.stopPropagation();
-      document.onmousemove = function (ev) {
+      try { elm.setPointerCapture(e.pointerId); } catch (err) { /* no capture */ }
+      var move = function (ev) {
         elm.style.left = (ev.clientX - d.x) + 'px';
         elm.style.top = (ev.clientY - d.y) + 'px';
       };
-      document.onmouseup = function () {
-        document.onmousemove = null;
-        document.onmouseup = null;
+      var up = function () {
+        elm.removeEventListener('pointermove', move);
+        elm.removeEventListener('pointerup', up);
+        elm.removeEventListener('pointercancel', up);
+        legendUserPos[elm.dataset.group] = {
+          left: elm.style.left, top: elm.style.top
+        };
+        if (window.plot) window.plot._scheduleHashWrite();
       };
+      elm.addEventListener('pointermove', move);
+      elm.addEventListener('pointerup', up);
+      elm.addEventListener('pointercancel', up);
     };
   }
+
+  /* ---------------------------------------------------------------
+     Shareable state in the URL fragment
+     --------------------------------------------------------------- */
+
+  /* Everything the user arranges lived in memory, so a refresh dropped the view,
+     the hidden groups, the isolated name, the legend arrangement and every
+     toggle — including the legend positions that were asked for specifically.
+     location.hash is the one storage that is right for a page opened from disk:
+     localStorage is keyed by origin, and file:// pages share an origin, so two
+     projects' HTML would read each other's state.  A fragment also makes the
+     arrangement a URL that can be pasted into an email.
+     The box selection is deliberately not encoded: a 400-sample lasso is more
+     characters than any address bar keeps. */
+
+  function hashNum(v) {
+    return String(Math.round(v * 1e6) / 1e6);
+  }
+
+  /* Set a <select> from the fragment and keep the value only if the browser
+     accepted it — assigning an unknown option leaves select.value empty, and a
+     half-applied state is worse than an ignored one. */
+  function pickSelect(id, raw) {
+    var el = document.getElementById(id);
+    if (!el || raw === undefined) return null;
+    var v = decodeURIComponent(raw);
+    el.value = v;
+    return el.value === v ? v : null;
+  }
+
+  PCAPlot.prototype._encodeState = function () {
+    var s = this.state;
+    var q = [];
+    if (s.view) {
+      q.push('v=' + [hashNum(s.view.minX), hashNum(s.view.maxX),
+        hashNum(s.view.minY), hashNum(s.view.maxY)].join(','));
+    }
+    q.push('cg=' + encodeURIComponent(s.colorBy));
+    q.push('lm=' + encodeURIComponent(s.labelMode));
+    q.push('ps=' + hashNum(s.pointScale));
+    q.push('ts=' + hashNum(s.targetScale));
+    q.push('ls=' + hashNum(s.legendScale));
+    q.push('ma=' + hashNum(this.p.config.modern_background_alpha || 0));
+    var flags = '';
+    if (s.modernBackground) flags += 'M';
+    if (s.showDensity) flags += 'D';
+    if (s.showTargetLabels) flags += 'T';
+    if (s.zoomMode) flags += 'Z';
+    if (s.showPopLabels) flags += 'P';
+    if (flags) q.push('f=' + flags);
+    if (s.hiddenGroups.size) {
+      q.push('hg=' + Array.from(s.hiddenGroups).map(encodeURIComponent).join(','));
+    }
+    if (s.hiddenPops.size) {
+      q.push('ho=' + Array.from(s.hiddenPops).map(encodeURIComponent).join(','));
+    }
+    if (s.highlightGroup) q.push('gi=' + encodeURIComponent(s.highlightGroup));
+    if (s.highlightPop) q.push('po=' + encodeURIComponent(s.highlightPop));
+    var pos = [];
+    Object.keys(legendUserPos).forEach(function (k) {
+      var p = legendUserPos[k];
+      pos.push(encodeURIComponent(k) + ':' + parseFloat(p.left) + ','
+        + parseFloat(p.top));
+    });
+    if (pos.length) q.push('lg=' + pos.join('|'));
+    return q.join('&');
+  };
+
+  /* Read a fragment into state, UI controls included.  Unknown keys are ignored
+     and bad numbers are dropped: a hand-edited or stale link should give a
+     partial restore, never a page that refuses to draw.  The view is re-squared
+     because the 1:1 scale is a property of the figure, not of the link. */
+  PCAPlot.prototype._applyState = function (raw) {
+    var self = this;
+    var s = this.state;
+    var q = {};
+    String(raw || '').replace(/^#/, '').split('&').forEach(function (kv) {
+      var i = kv.indexOf('=');
+      if (i > 0) q[kv.slice(0, i)] = kv.slice(i + 1);
+    });
+    if (!Object.keys(q).length) return false;
+
+    if (q.v) {
+      var n = q.v.split(',').map(parseFloat);
+      if (n.length === 4 && n.every(isFinite) && n[1] > n[0] && n[3] > n[2]) {
+        s.view = this._squareView({
+          minX: n[0], maxX: n[1], minY: n[2], maxY: n[3]
+        });
+      }
+    }
+    var cg = pickSelect('colorBy', q.cg);
+    if (cg) s.colorBy = cg;
+    var lm = pickSelect('labelMode', q.lm);
+    if (lm) s.labelMode = lm;
+    var slider = function (id, valueId, raw, apply) {
+      if (raw === undefined) return;
+      var v = parseFloat(raw);
+      var el = document.getElementById(id);
+      if (!isFinite(v) || !el) return;
+      apply(v);
+      el.value = Math.round(v * 100);
+      var out = document.getElementById(valueId);
+      if (out) out.textContent = Math.round(v * 100) + '%';
+    };
+    slider('pointScale', 'pointScaleValue', q.ps, function (v) { s.pointScale = v; });
+    slider('targetScale', 'targetScaleValue', q.ts, function (v) { s.targetScale = v; });
+    slider('legendScale', 'legendScaleValue', q.ls, function (v) {
+      s.legendScale = v;
+      window.__legendScale = v;
+    });
+    if (q.ma !== undefined) {
+      var ma = parseFloat(q.ma);
+      if (isFinite(ma) && ma >= 0 && ma <= 1) {
+        this.p.config.modern_background_alpha = ma;
+        var as = document.getElementById('modernAlpha');
+        if (as) as.value = Math.round(ma * 100);
+        var av = document.getElementById('modernAlphaValue');
+        if (av) av.textContent = ma.toFixed(2);
+      }
+    }
+    var flags = q.f === undefined ? null : q.f;
+    if (flags !== null) {
+      s.modernBackground = flags.indexOf('M') >= 0;
+      s.showDensity = flags.indexOf('D') >= 0;
+      s.showTargetLabels = flags.indexOf('T') >= 0;
+      s.zoomMode = flags.indexOf('Z') >= 0;
+      s.showPopLabels = flags.indexOf('P') >= 0;
+      setToggleState('toggleModern', s.modernBackground);
+      setToggleState('toggleDensity', s.showDensity);
+      setToggleState('toggleTargetLabels', s.showTargetLabels);
+      setToggleState('toggleZoom', s.zoomMode);
+      setToggleState('toggleModernPopLabels', s.showPopLabels);
+      var row = document.getElementById('modernAlphaRow');
+      if (row) row.style.display = s.modernBackground ? 'grid' : 'none';
+    }
+    var known = function (list) {
+      var m = {};
+      list.forEach(function (n) { m[n] = 1; });
+      return m;
+    };
+    var names = function (raw, list) {
+      var m = known(list);
+      return String(raw).split(',').filter(Boolean).map(decodeURIComponent)
+        .filter(function (n) { return m[n]; });
+    };
+    if (q.hg !== undefined) s.hiddenGroups = new Set(names(q.hg, this.p.groups));
+    if (q.ho !== undefined) s.hiddenPops = new Set(names(q.ho, this.p.populations));
+    if (q.gi !== undefined) {
+      s.highlightGroup = names(q.gi, this.p.groups)[0] || null;
+    }
+    if (q.po !== undefined) {
+      s.highlightPop = names(q.po, this.p.populations)[0] || null;
+    }
+    if (q.lg !== undefined) {
+      q.lg.split('|').forEach(function (entry) {
+        var i = entry.indexOf(':');
+        if (i <= 0) return;
+        var xy = entry.slice(i + 1).split(',').map(parseFloat);
+        if (xy.length !== 2 || !xy.every(isFinite)) return;
+        legendUserPos[decodeURIComponent(entry.slice(0, i))] = {
+          left: xy[0] + 'px', top: xy[1] + 'px'
+        };
+      });
+    }
+    return true;
+  };
+
+  PCAPlot.prototype._readHash = function () {
+    if (!location.hash || location.hash.length < 2) return false;
+    try {
+      return this._applyState(location.hash);
+    } catch (e) {
+      // A malformed escape must not cost the user the plot.
+      console.warn('Ignoring the URL fragment:', e.message);
+      return false;
+    }
+  };
+
+  PCAPlot.prototype._scheduleHashWrite = function () {
+    var self = this;
+    if (!this._hashArmed) return;
+    if (this._hashTimer) clearTimeout(this._hashTimer);
+    this._hashTimer = setTimeout(function () {
+      self._hashTimer = null;
+      var s = '#' + self._encodeState();
+      if (s === location.hash) return;
+      try {
+        history.replaceState(null, '', s);
+      } catch (e) {
+        // Some engines refuse replaceState on file:// pages.  The state is then
+        // not in the address bar, but the link button builds the same string.
+        self._hashString = s;
+      }
+    }, 250);
+  };
+
+  PCAPlot.prototype._shareUrl = function () {
+    var s = '#' + this._encodeState();
+    return location.href.replace(/#.*$/, '') + s;
+  };
 
   /* ---------------------------------------------------------------
      Control panel / event binding
@@ -1185,7 +1715,11 @@
     this.p.groups.forEach(function (g) {
       var d = document.createElement('div');
       d.className = 'item';
-      d.innerHTML = '<input type="checkbox" checked data-group="' + esc(g) + '">'
+      // The box has to start in the state the page is in, otherwise a restored
+      // fragment draws the group away while its checkbox still looks ticked.
+      d.innerHTML = '<input type="checkbox"'
+        + (self.state.hiddenGroups.has(g) ? '' : ' checked')
+        + ' data-group="' + esc(g) + '">'
         + '<span class="swatch" style="background:'
         + (self.p.groupColors[g] || '#999') + '"></span>'
         + '<span>' + esc(g) + '</span>';
@@ -1194,11 +1728,11 @@
         else self.state.hiddenGroups.add(g);
         self.draw();
       };
-      d.querySelector('span:last-child').onclick = function () {
+      makeHighlightToggle(d.querySelector('span:last-child'), 'group', g, function () {
         self.state.highlightGroup = self.state.highlightGroup === g ? null : g;
         self.state.highlightPop = null;
         self.draw();
-      };
+      });
       gd.appendChild(d);
     });
 
@@ -1208,7 +1742,9 @@
     this.p.populations.forEach(function (p) {
       var d = document.createElement('div');
       d.className = 'item';
-      d.innerHTML = '<input type="checkbox" checked data-pop="' + esc(p) + '">'
+      d.innerHTML = '<input type="checkbox"'
+        + (self.state.hiddenPops.has(p) ? '' : ' checked')
+        + ' data-pop="' + esc(p) + '">'
         + '<span class="swatch" style="background:'
         + (self.p.populationColors[p] || '#999') + '"></span>'
         + '<span>' + esc(p) + '</span>';
@@ -1217,20 +1753,76 @@
         else self.state.hiddenPops.add(p);
         self.draw();
       };
-      d.querySelector('span:last-child').onclick = function () {
+      makeHighlightToggle(d.querySelector('span:last-child'), 'pop', p, function () {
         self.state.highlightPop = self.state.highlightPop === p ? null : p;
         self.state.highlightGroup = null;
         self.draw();
-      };
+      });
       pd.appendChild(d);
     });
   };
 
+  /* Frame a set of samples.  One sample has no extent at all: the 6 % padding
+     _ext computes on its 1e-9 box used to zoom the canvas onto a single dot,
+     which is the opposite of finding it.  A framed view therefore never comes
+     closer than a fraction of the whole cloud — the neighbourhood is what tells
+     the reader the hit is in the right cluster. */
   PCAPlot.prototype._focus = function (points) {
-    if (points.length) {
-      this.state.view = this._ext(points);
-      this.draw();
-    }
+    if (!points.length) return;
+    var box = this._ext(points);
+    var g = this._ext();
+    var cx = (box.minX + box.maxX) / 2, cy = (box.minY + box.maxY) / 2;
+    var span = Math.max(box.maxX - box.minX, (g.maxX - g.minX) / 20);
+    this.state.view = this._squareView({
+      minX: cx - span / 2, maxX: cx + span / 2,
+      minY: cy - span / 2, maxY: cy + span / 2
+    });
+    this.draw();
+  };
+
+  /* Zoom by `factor` keeping the data point under (dataX, dataY) exactly where
+     it is on screen — that is what makes a wheel feel attached to the feature
+     under the cursor instead of to the middle of the canvas.
+     Both axes scale by the same number, so a view that was square stays square
+     and the 1:1 rule survives the gesture without re-squaring.  The clamp is
+     what stops a long scroll from collapsing the span onto one sample (which
+     looked like an empty plot) or flying out to a speck. */
+  PCAPlot.prototype._zoomAbout = function (dataX, dataY, factor) {
+    var v = this.state.view;
+    var g = this._ext();
+    var globalSpan = g.maxX - g.minX;
+    var span = (v.maxX - v.minX) * factor;
+    span = Math.min(Math.max(span, globalSpan / 2000), globalSpan * 20);
+    var k = span / (v.maxX - v.minX);
+    if (!isFinite(k) || k === 1) return false;
+    this.state.view = {
+      minX: dataX - (dataX - v.minX) * k,
+      maxX: dataX + (v.maxX - dataX) * k,
+      minY: dataY - (dataY - v.minY) * k,
+      maxY: dataY + (v.maxY - dataY) * k
+    };
+    return true;
+  };
+
+  /* Mirror the highlight state into the legend and the sidebar.
+     The legend is not rebuilt while `data-ready` is set, so a highlight that
+     only lived in state.view was invisible: nothing on screen showed which
+     group was isolated or that the name is a toggle.  Calling this from draw()
+     covers every writer — the legend, the sidebar, the Esc key and reset. */
+  PCAPlot.prototype._applyHighlightClasses = function () {
+    var hg = this.state.highlightGroup;
+    var hp = this.state.highlightPop;
+    Array.prototype.forEach.call(
+      document.querySelectorAll('[data-hl-kind]'),
+      function (el) {
+        var on = (el.dataset.hlKind === 'group' && hg != null
+          && el.dataset.hlName === hg)
+          || (el.dataset.hlKind === 'pop' && hp != null
+            && el.dataset.hlName === hp);
+        if (el.classList) el.classList.toggle('highlighted', !!on);
+        el.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    );
   };
 
   PCAPlot.prototype._updateSelected = function () {
@@ -1347,9 +1939,10 @@
     };
 
     // ── Search (fuzzy match by sample_id, population, group) ──
-    document.getElementById('searchBtn').onclick = self._safe(function () {
+    var runSearch = self._safe(function (jump) {
       var q = document.getElementById('searchBox').value.trim().toLowerCase();
-      if (!q) { document.getElementById('searchMsg').textContent = ''; return; }
+      var msg = document.getElementById('searchMsg');
+      if (!q) { msg.textContent = ''; return; }
       var matches = [];
       self.p.points.forEach(function (p) {
         if (p.sample_id.toLowerCase().indexOf(q) !== -1
@@ -1359,17 +1952,39 @@
         }
       });
       if (matches.length === 1) {
-        document.getElementById('searchMsg').textContent = 'Found: ' + self.p.points[matches[0]].sample_id;
+        msg.textContent = 'Found: ' + self.p.points[matches[0]].sample_id;
         self.state.selected = new Set(matches);
       } else if (matches.length > 1) {
-        document.getElementById('searchMsg').textContent = 'Found ' + matches.length + ' matches';
+        msg.textContent = 'Found ' + matches.length + ' matches';
         self.state.selected = new Set(matches);
       } else {
-        document.getElementById('searchMsg').textContent = 'Not found: ' + q;
+        msg.textContent = 'Not found: ' + q;
         self.state.selected.clear();
+      }
+      // Enter and the button go one step further and frame the hits: selecting
+      // 30 samples of a population you cannot see is only half an answer.
+      // _focus() squares the box, so jumping to a match never stretches the view.
+      if (jump && matches.length) {
+        self._focus(matches.map(function (i) { return self.p.points[i]; }));
+        return;
       }
       self.draw();
     });
+    document.getElementById('searchBtn').onclick = function () { runSearch(true); };
+    // Live as you type, but only after the reader stops for 120 ms: one redraw
+    // per keystroke of a 20k-point payload is not something to spend casually,
+    // and a partially typed query has no answer worth framing the view on yet.
+    var searchTimer = null;
+    document.getElementById('searchBox').oninput = function () {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(function () { runSearch(false); }, 120);
+    };
+    document.getElementById('searchBox').onkeydown = function (ev) {
+      if (ev.key === 'Enter') {
+        clearTimeout(searchTimer);
+        runSearch(true);
+      }
+    };
 
     document.getElementById('legendScale').oninput = function (e) {
       var s = (+e.target.value) / 100;
@@ -1403,10 +2018,11 @@
 
     document.getElementById('exportPng').onclick = self._safe(async function () {
       try {
-        var r = await self._renderLayoutToCanvas(2);
+        var r = await self._renderLayoutToCanvas();
         r.canvas.toBlob(function (b) {
           if (!b) { alert('PNG export failed.'); return; }
           downloadBlob(self.p.project + '_current_layout.png', b);
+          self._reportExportResolution('PNG', r);
         }, 'image/png');
       } catch (e) {
         alert('PNG export failed: ' + e.message);
@@ -1435,6 +2051,59 @@
       }
     });
 
+    // The dpi control re-plans the export: the note under it is the only place a
+    // user can see, before clicking, how many pixels a given dpi implies and
+    // whether the canvas limit is about to clamp it.
+    var dpiSelect = document.getElementById('exportDpi');
+    if (dpiSelect) {
+      dpiSelect.onchange = self._safe(function () {
+        self._updateExportNote();
+      });
+    }
+    self._updateExportNote();
+
+    // ── Share this view ──
+    // The fragment is written as it changes, but "copy the address" is not
+    // something a page can do for you, and on a file:// page the address bar is
+    // easy to lose.  The button hands over the same string; if the clipboard is
+    // refused (it needs a secure context and a user gesture) the URL is shown in
+    // full so it can still be copied by hand.
+    var copyView = document.getElementById('copyView');
+    if (copyView) {
+      copyView.onclick = self._safe(function () {
+        var msg = document.getElementById('shareMsg');
+        var url = self._shareUrl();
+        var show = function (copied) {
+          if (!msg) return;
+          msg.textContent = copied
+            ? 'Copied. The link carries the view, the hidden groups and pops, the'
+              + ' isolated name, the legend arrangement and every toggle — not the'
+              + ' box selection.'
+            : url;
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(
+            function () { show(true); },
+            function () { show(false); }
+          );
+        } else {
+          show(false);
+        }
+      });
+    }
+    var clearView = document.getElementById('clearView');
+    if (clearView) {
+      clearView.onclick = self._safe(function () {
+        try {
+          history.replaceState(null, '', location.pathname + location.search);
+        } catch (e) {
+          self._hashArmed = false;
+          location.hash = '';
+        }
+        location.reload();
+      });
+    }
+
     document.getElementById('exportSelected').onclick = self._safe(function () {
       var rows = [];
       self.state.selected.forEach(function (i) {
@@ -1450,15 +2119,79 @@
       download(self.p.project + '_selected.csv', csv, 'text/csv');
     });
 
+    // ── Wheel zoom, centred on the cursor ──
+    // The page had no wheel handler at all: scrolling over the plot scrolled the
+    // document, and the only ways in were the drag box and the dblclick reset.
+    // passive:false is what lets preventDefault actually fire — with the default
+    // passive listener the browser ignores the call and the plot stays put while
+    // the page moves.
+    this.svg.addEventListener('wheel', function (ev) {
+      var r = self.svg.getBoundingClientRect();
+      var f = self._plotFrame();
+      var px = ev.clientX - r.left;
+      var py = ev.clientY - r.top;
+      // Only the data box carries data. A wheel over the legend lanes or the
+      // axis titles must not zoom into the margin.
+      if (px < f.left || px > f.right || py < f.top || py > f.bottom) return;
+      ev.preventDefault();
+      // deltaMode: 0 = pixels, 1 = lines (Firefox), 2 = pages.
+      var unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 100 : 1;
+      var factor = Math.exp((ev.deltaY * unit) / 600);
+      if (self._zoomAbout(self._invSx(px), self._invSy(py), factor)) {
+        self._requestDraw();
+      }
+    }, { passive: false });
+
+    // ── Keyboard control of the view ──
+    // Bound to the canvas rather than the document: the plot only sees these
+    // when it has focus, so typing "+3" in the search box still types "+3".
+    this.svg.addEventListener('keydown', function (ev) {
+      var f = self._plotFrame();
+      var cx = (f.left + f.right) / 2, cy = (f.top + f.bottom) / 2;
+      var dataX = self._invSx(cx), dataY = self._invSy(cy);
+      if (ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        if (self._zoomAbout(dataX, dataY, 1 / 1.25)) self._requestDraw();
+      } else if (ev.key === '-' || ev.key === '_') {
+        ev.preventDefault();
+        if (self._zoomAbout(dataX, dataY, 1.25)) self._requestDraw();
+      } else if (ev.key === '0') {
+        ev.preventDefault();
+        self.state.view = self._ext();
+        self.draw();
+      }
+    });
+
+    // Escape clears an isolation from anywhere, not only when the canvas happens
+    // to have focus — a highlighted group is something the reader wants out of
+    // as soon as they see it, wherever the cursor is.  It is deliberately not
+    // one of the canvas keys above: those must not fire while a name is being
+    // typed into the search box, and Esc is the one key that is safe there too.
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'Escape') return;
+      if (!self.state.highlightGroup && !self.state.highlightPop) return;
+      self.state.highlightGroup = null;
+      self.state.highlightPop = null;
+      self.draw();
+    });
+
     // ── SVG drag (box-select / zoom) ──
+    // Pointer events rather than mouse events: one code path then covers mouse,
+    // touch and stylus (the page already sets touch-action:none, so a finger on
+    // a tablet used to do nothing at all), and setPointerCapture below keeps the
+    // stream coming to the canvas even when a fast drag leaves it — with mouse
+    // events the move simply stopped arriving and the box froze where the
+    // cursor had been.
     var drag = null;
-    this.svg.addEventListener('mousedown', function (ev) {
+    this.svg.addEventListener('pointerdown', function (ev) {
       if (ev.button !== 0) return;
+      try { self.svg.setPointerCapture(ev.pointerId); } catch (e) { /* older engines */ }
       // A previous drag may have left the guard set with no marker under the
       // cursor to consume it; starting a new gesture invalidates it.
       self._suppressNextClick = false;
       var r = self.svg.getBoundingClientRect();
       drag = {
+        pointerId: ev.pointerId,
         x0: ev.clientX - r.left,
         y0: ev.clientY - r.top,
         rect: self._el('rect', {
@@ -1470,7 +2203,7 @@
       self.svg.appendChild(drag.rect);
     });
 
-    this.svg.addEventListener('mousemove', function (ev) {
+    this.svg.addEventListener('pointermove', function (ev) {
       if (!drag) return;
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
@@ -1493,8 +2226,9 @@
       drag.rect.setAttribute('height', Math.abs(y - drag.y0));
     });
 
-    this.svg.addEventListener('mouseup', function (ev) {
+    this.svg.addEventListener('pointerup', function (ev) {
       if (!drag) return;
+      try { self.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already gone */ }
       if (drag.rect.parentNode) drag.rect.parentNode.removeChild(drag.rect);
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
@@ -1538,6 +2272,40 @@
       self.draw();
     });
 
+    // A touch that the browser takes back (a system gesture, or the palm being
+    // lifted) fires pointercancel instead of pointerup; without this the box
+    // would stay on screen and the next pointermove would keep dragging it.
+    this.svg.addEventListener('pointercancel', function () {
+      if (drag && drag.rect.parentNode) drag.rect.parentNode.removeChild(drag.rect);
+      drag = null;
+    });
+
+    // ── Hovering and clicking a merged background point ──
+    // The merged paths are pointer-events:none, so the pointer lands on the
+    // canvas instead: the hit index is what turns that position back into a
+    // sample.  A marker that still has its own element answers for itself — the
+    // browser has already hit-tested it, and two handlers writing the same chip
+    // would fight over where it sits.
+    this.svg.addEventListener('pointermove', function (ev) {
+      if (drag || panState) return;
+      if (ev.target.closest && ev.target.closest('[data-idx]')) return;
+      if (!self._hit) return;
+      var pos = self._pointerPos(ev);
+      var p = self._hitTest(pos.x, pos.y);
+      if (p) self._showTooltip(p, ev.clientX, ev.clientY);
+      else if (self.tip.style.display === 'block') self._hideTooltip();
+    });
+
+    this.svg.addEventListener('click', function (ev) {
+      if (ev.target.closest && ev.target.closest('[data-idx]')) return;
+      if (!self._hit) return;
+      // The click that closes a box-select drag must not undo the selection.
+      if (self._suppressNextClick) { self._suppressNextClick = false; return; }
+      var pos = self._pointerPos(ev);
+      var p = self._hitTest(pos.x, pos.y);
+      if (p) self._selectPoint(p, ev.shiftKey);
+    });
+
     // ── Double-click zoom out ──
     this.svg.addEventListener('dblclick', function () {
       self.state.view = self._ext();
@@ -1563,21 +2331,26 @@
         panState = null;
       }
     });
-    // Override existing mousedown to support pan
-    // We'll store the original handlers and wrap them
-    // Actually, let's just add a separate handler that runs first
-    this.svg.addEventListener('mousedown', function (ev) {
-      if (ev.button !== 0 || !self._spaceDown) return;
+    // The pan gesture takes the pointer before the box handlers do.
+    // A finger has no Space key, so on touch a plain drag pans the view instead
+    // of drawing a selection box — unless zoom mode is on, where the box is the
+    // whole point of the gesture.  Picking up the pointer below is what keeps a
+    // drag that runs off the canvas alive.
+    this.svg.addEventListener('pointerdown', function (ev) {
+      var touchPan = ev.pointerType === 'touch' && !self.state.zoomMode;
+      if (ev.button !== 0 || !(self._spaceDown || touchPan)) return;
       ev.stopImmediatePropagation();
+      try { self.svg.setPointerCapture(ev.pointerId); } catch (e) { /* older engines */ }
       var r = self.svg.getBoundingClientRect();
       panState = {
+        pointerId: ev.pointerId,
         startX: ev.clientX - r.left,
         startY: ev.clientY - r.top,
         viewStart: { minX: self.state.view.minX, maxX: self.state.view.maxX, minY: self.state.view.minY, maxY: self.state.view.maxY }
       };
       self.svg.style.cursor = 'grabbing';
     }, true); // capture phase so it fires first
-    this.svg.addEventListener('mousemove', function (ev) {
+    this.svg.addEventListener('pointermove', function (ev) {
       if (!panState) return;
       var r = self.svg.getBoundingClientRect();
       // Normalise by the *plot* box, not the whole SVG: the data only spans
@@ -1593,13 +2366,19 @@
       self.state.view.maxX = panState.viewStart.maxX - dx * rx;
       self.state.view.minY = panState.viewStart.minY + dy * ry;
       self.state.view.maxY = panState.viewStart.maxY + dy * ry;
-      self.draw();
+      self._requestDraw();
     });
-    this.svg.addEventListener('mouseup', function (ev) {
+    this.svg.addEventListener('pointerup', function (ev) {
       if (!panState) return;
+      try { self.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already gone */ }
       panState = null;
       if (self._spaceDown) self.svg.style.cursor = 'grab';
       else if (!self.state.zoomMode) self.svg.style.cursor = '';
+    });
+    this.svg.addEventListener('pointercancel', function () {
+      if (!panState) return;
+      panState = null;
+      if (!self.state.zoomMode) self.svg.style.cursor = '';
     });
   };
 
@@ -1613,17 +2392,23 @@
     var v = this.state.view;
     var el = document.getElementById('statusBar');
     if (!el) return;
-    var isGlobal = (
-      Math.abs(v.minX - this._ext().minX) < 0.0001 &&
-      Math.abs(v.maxX - this._ext().maxX) < 0.0001
-    );
+    // The global view is cached, so this is one lookup, not a full scan of the
+    // points; it used to run twice per render inside this very comparison.
+    var g = this._ext();
+    var isGlobal = Math.abs(v.minX - g.minX) < 0.0001
+      && Math.abs(v.maxX - g.maxX) < 0.0001;
     var f = this._plotFrame();
     // One number, because the view is square and the plot box is square: a unit
     // of PC1 and a unit of PC2 are the same length on screen.  Showing it makes
     // the 1:1 claim checkable without a ruler.
     var pxPerUnit = (f.right - f.left) / (v.maxX - v.minX);
+    // The same reason the legend gets a border: a highlight that only dims the
+    // other points has no name attached to it, and no visible way out.
+    var hl = this.state.highlightGroup || this.state.highlightPop;
     el.innerHTML = '<span><b>' + total + '</b> points</span>'
       + '<span><b>' + sel + '</b> selected</span>'
+      + (hl ? '<span class="hl-note">isolated: <b>' + esc(String(hl))
+          + '</b> — click the name again, or Esc</span>' : '')
       + '<span>' + (isGlobal ? 'Global view' : 'Zoomed') + '</span>'
       + '<span>1:1 &mdash; ' + pxPerUnit.toFixed(1) + ' px per PC unit</span>'
       + '<span>PC1 [' + v.minX.toFixed(3) + ', ' + v.maxX.toFixed(3) + ']'
@@ -1709,17 +2494,100 @@
     };
   };
 
-  PCAPlot.prototype._renderLayoutToCanvas = function (scale) {
-    scale = scale || 2;
+  /* The width the exported raster is meant to be printed at, in mm.
+     payload.printWidthMm is the figure width the PDF renderer measured (see
+     cli.py); the fallback is the requested column width from the config. */
+  PCAPlot.prototype._printWidthMm = function () {
+    return this.p.printWidthMm
+      || (this.p.config.pdf_nature_col_width || 3.5) * 25.4;
+  };
+
+  /* Turn the dpi in the export control into a canvas scale.
+     "scale = scale || 2" tied the resolution to the window: an 807 px layout
+     came out at roughly 176 dpi for a 120 mm figure, while the methods text
+     promises a journal 300-600.  Scaling from the measured print width is what
+     makes the number in the control the number on the page. */
+  PCAPlot.prototype._exportScaleFor = function (layoutWidthPx) {
+    var el = document.getElementById('exportDpi');
+    var dpi = el ? parseInt(el.value, 10) : NaN;
+    if (!isFinite(dpi) || dpi <= 0) return 2;
+    var px = dpi * (this._printWidthMm() / 25.4);
+    // Engines refuse canvases past roughly 16384 px on a side, and silently
+    // hand back a blank surface; clamping beats exporting a white page.
+    var maxScale = Math.min(20, 16000 / Math.max(layoutWidthPx, 1));
+    return Math.max(0.5, Math.min(maxScale, px / Math.max(layoutWidthPx, 1)));
+  };
+
+  PCAPlot.prototype._renderLayoutToCanvas = function () {
     var self = this;
     var size = this._layoutSizeFromSvg(this._currentLayoutSvgString());
+    var scale = this._exportScaleFor(size.w);
     var c = document.createElement('canvas');
-    c.width = size.w * scale;
-    c.height = size.h * scale;
+    c.width = Math.round(size.w * scale);
+    c.height = Math.round(size.h * scale);
     var ctx = c.getContext('2d');
+    if (!ctx) {
+      return Promise.reject(new Error(
+        'the browser would not allocate a ' + c.width + ' x ' + c.height
+        + ' canvas; choose a lower dpi'));
+    }
     ctx.scale(scale, scale);
-    this._drawCurrentLayoutOnCanvas(ctx, size.w, size.h);
-    return Promise.resolve({ canvas: c, width: size.w, height: size.h });
+    // Wait for the density layer to decode, or the first export after the page
+    // opens comes out without it.
+    return this._kdeCanvasReady.then(function () {
+      self._drawCurrentLayoutOnCanvas(ctx, size.w, size.h);
+      var gotDpi = c.width / (self._printWidthMm() / 25.4);
+      return {
+        canvas: c, width: size.w, height: size.h, scale: scale,
+        requestedDpi: (function () {
+          var el = document.getElementById('exportDpi');
+          var d = el ? parseInt(el.value, 10) : NaN;
+          return isFinite(d) && d > 0 ? d : null;
+        })(),
+        dpi: gotDpi
+      };
+    });
+  };
+
+  /* Say, before the click, what the dpi control means in pixels and mm.
+     The number in the control is only honest if the canvas it implies is
+     reachable; past the ~16384 px engine limit the scale is clamped, and the
+     note has to admit that instead of the export quietly coming out smaller. */
+  PCAPlot.prototype._updateExportNote = function () {
+    var el = document.getElementById('exportDpiNote');
+    if (!el) return;
+    var size = this._layoutSizeFromSvg(this._currentLayoutSvgString());
+    var scale = this._exportScaleFor(size.w);
+    var mm = this._printWidthMm();
+    var dpi = size.w * scale / (mm / 25.4);
+    var sel = document.getElementById('exportDpi');
+    var want = sel ? parseInt(sel.value, 10) : NaN;
+    var txt = Math.round(dpi) + ' dpi — ' + Math.round(size.w * scale) + '×'
+      + Math.round(size.h * scale) + ' px at ' + (Math.round(mm * 10) / 10) + ' mm';
+    if (isFinite(want) && want > 0 && dpi < want - 1) {
+      txt += ' (capped by the canvas limit)';
+    }
+    el.textContent = txt;
+    el.title = this.p.printWidthMm
+      ? 'Anchored on the figure width measured by the PDF renderer ('
+        + mm.toFixed(1) + ' mm).'
+      : 'No measured figure width in the payload, so this is anchored on the '
+        + 'requested column width (' + mm.toFixed(1) + ' mm), not the width the'
+        + ' PDF actually came out at.';
+  };
+
+  /* Report what actually came out.  The note under the dpi control is where the
+     plan was shown, so it is where the result belongs — the status bar gets
+     rebuilt by the next draw() and would swallow the line. */
+  PCAPlot.prototype._reportExportResolution = function (kind, r) {
+    var el = document.getElementById('exportDpiNote');
+    var line = kind + ' ' + r.canvas.width + '×' + r.canvas.height + ' px at '
+      + Math.round(r.dpi) + ' dpi / '
+      + (Math.round(this._printWidthMm() * 10) / 10) + ' mm'
+      + (r.requestedDpi && r.dpi < r.requestedDpi - 1
+        ? ' (capped below the requested ' + r.requestedDpi + ')' : '');
+    this._exportResult = line;
+    if (el) el.textContent = line;
   };
 
   PCAPlot.prototype._drawCurrentLayoutOnCanvas = function (ctx, w, h) {
@@ -1822,6 +2690,11 @@
       });
     }
 
+    // Population centroid labels, in the same place and the same style the SVG
+    // layer uses (they used to be screen-only, so an exported figure lost every
+    // one of them).
+    this._drawPopulationCentroidLabelsOnCanvas(ctx);
+
     // Non-target, non-modern
     this.p.points.forEach(function (p) {
       if (p.is_target) return;
@@ -1842,7 +2715,11 @@
       drawCanvasMarker(ctx, self._shapeForPoint(p), x, y, r,
         self.p.config.target_color || '#FFD400',
         self.p.config.target_outline_color || '#FF0000', 1, true);
-      if (self.p.config.label_targets) {
+      // state.showTargetLabels, not config.label_targets: the config value is
+      // the *default* the checkbox was seeded from, and the canvas used to read
+      // it while the screen read the switch — untick "Target labels" and the
+      // exported PNG still came out labelled.
+      if (self.state.showTargetLabels) {
         // Same white under-stroke the on-screen label uses, so the exported PNG
         // matches what the user is looking at.
         ctx.strokeStyle = '#ffffff';
@@ -1857,18 +2734,23 @@
       self._drawPointLabelCanvas(ctx, p, x, y, r);
     });
 
-    // Selection circles
+    // Selection circles: the same dashed ring the screen draws, sized off the
+    // point.  A fixed r=10 solid circle sat inside a background point and far
+    // off a small foreground one, so the export marked the wrong things.
     if (this.state.selected.size) {
-      ctx.strokeStyle = '#111';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#0f1d2b';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([3, 2]);
       var self2 = this;
       this.state.selected.forEach(function (idx) {
         var p = self2.p.points[idx];
         if (!self2._visible(p)) return;
+        var rr = (p.is_target ? self2._targetRadius() : self2._pointRadius(p)) + 4.5;
         ctx.beginPath();
-        ctx.arc(self2._sx(+p.PC1), self2._sy(+p.PC2), 10, 0, Math.PI * 2);
+        ctx.arc(self2._sx(+p.PC1), self2._sy(+p.PC2), rr, 0, Math.PI * 2);
         ctx.stroke();
       });
+      ctx.setLineDash([]);
     }
 
     ctx.restore();   // undo the axes-box clip
@@ -1948,10 +2830,14 @@
 
   PCAPlot.prototype._exportCurrentLayoutPdf = async function () {
     try {
-      var r = await this._renderLayoutToCanvas(2);
+      var r = await this._renderLayoutToCanvas();
       var jpeg = r.canvas.toDataURL('image/jpeg', 0.95);
-      var pdf = makePdfFromJpegDataUrl(jpeg, r.canvas.width, r.canvas.height);
+      // The page is the print width, not US Letter, so the dpi named in the
+      // control is the dpi the raster really is once someone opens the PDF.
+      var pageW = this._printWidthMm() * 72 / 25.4;
+      var pdf = makePdfFromJpegDataUrl(jpeg, r.canvas.width, r.canvas.height, pageW);
       downloadBlob(this.p.project + '_current_layout.pdf', pdf);
+      this._reportExportResolution('PDF', r);
     } catch (e) {
       alert('PDF export failed: ' + e.message);
     }

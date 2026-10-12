@@ -203,10 +203,15 @@ class TestInteractionContract:
         )
 
     def test_shift_click_adds_to_the_selection(self):
+        # The click lives in _selectPoint now, because a merged background point
+        # has no element of its own to listen on: the same rule has to apply to
+        # both ways in, or shift means two different things on one canvas.
+        select = _function_body(_js(), "PCAPlot.prototype._selectPoint")
+        assert "shiftKey" in select, "selection must honour shift for additive picking"
+        assert "this.state.selected.add" in select
+        assert "this.state.selected.delete" in select
         click = _function_body(_js(), "node.addEventListener('click'")
-        assert "ev.shiftKey" in click, "click handler must honour shift for additive selection"
-        assert "self.state.selected.add" in click
-        assert "self.state.selected.delete" in click
+        assert "self._selectPoint(p, ev.shiftKey)" in click
 
     def test_drag_release_suppresses_the_synthetic_click(self):
         js = _js()
@@ -217,17 +222,67 @@ class TestInteractionContract:
         # empty space must not leave it armed for an unrelated later click.
         mousedown = _function_body(js, "SVG drag (box-select / zoom)")
         assert "_suppressNextClick = false" in mousedown
+        # …and by the canvas-level click too, which is what a merged background
+        # point goes through.
+        canvas_click = _function_body(js, "this.svg.addEventListener('click'")
+        assert "self._suppressNextClick = false" in canvas_click
 
     def test_tooltip_anchors_to_its_positioned_ancestor(self):
         """#tooltip is absolute inside the section, so clientX needs the section offset."""
-        tip = _function_body(_js(), "PCAPlot.prototype._bindTooltip")
-        assert "self.tip.parentNode.getBoundingClientRect()" in tip
+        tip = _function_body(_js(), "PCAPlot.prototype._showTooltip")
+        assert "this.tip.parentNode.getBoundingClientRect()" in tip
         assert "host.left" in tip and "host.top" in tip
         assert "offsetWidth" in tip, "tooltip must flip before overflowing the plot"
 
     def test_marker_click_selections_by_point_index(self):
-        click = _function_body(_js(), "node.addEventListener('click'")
-        assert "p.idx" in click, "selection stores point indices, which is what the UI reads back"
+        select = _function_body(_js(), "PCAPlot.prototype._selectPoint")
+        assert "p.idx" in select, "selection stores point indices, which is what the UI reads back"
+
+    def test_a_merged_point_is_still_reachable_by_pointer(self):
+        """H3: batching the cloud must not cost the samples their tooltips.
+
+        One <path> per colour means one element for hundreds of samples, so the
+        hover and the click have to come from a position index instead of from
+        the element — and the index must not be a linear scan per mouse move.
+        """
+        js = _js()
+        batch = _function_body(js, "PCAPlot.prototype._drawBatchedBackground")
+        assert "'pointer-events': 'none'" in batch, (
+            "a merged path that took the pointer events would report one hit for "
+            "the whole cloud"
+        )
+        assert "_buildHitIndex(points)" in batch
+        index = _function_body(_js(), "PCAPlot.prototype._buildHitIndex")
+        assert "Math.floor(x / cell)" in index, (
+            "a grid, not a scan: 20k points per mousemove is the thing being fixed"
+        )
+        query = _function_body(js, "PCAPlot.prototype._hitTest")
+        assert "h.cell" in query and "bestD" in query
+        for neighbour in ("-1; i <= 1", "-1; j <= 1"):
+            assert neighbour in query, "the query has to see the neighbouring cells"
+        # The canvas only answers for points that have no element of their own.
+        hover = _function_body(js, "Hovering and clicking a merged background point")
+        assert "ev.target.closest('[data-idx]')" in hover, (
+            "a marker with its own element must keep owning the chip"
+        )
+        assert "self._showTooltip(p, ev.clientX, ev.clientY)" in hover
+
+    def test_the_merge_is_gated_on_size_not_always_on(self):
+        """One path paints its union in a single fill, so overlapping translucent
+        circles stop darkening where they overlap.  At print scale that is
+        visible; the merge is only worth it once the node count is the problem."""
+        js = _js()
+        limit = re.search(r"var BACKGROUND_BATCH_LIMIT = (\d+);", js)
+        assert limit, "the merge needs an explicit threshold"
+        assert int(limit.group(1)) >= 1000, (
+            f"{limit.group(1)} would merge the demo-sized cloud and change its look"
+        )
+        branch = js[js.index("if (bg.length >= BACKGROUND_BATCH_LIMIT)"):][:520]
+        assert "_drawBatchedBackground" in branch
+        assert "self._hit = null" in branch, (
+            "below the threshold no index may be consulted, or a stale one would "
+            "answer for points that have elements"
+        )
 
 
 class TestDrawClipping:
@@ -313,7 +368,7 @@ class TestIsotropicView:
 
     def test_every_view_writer_goes_through_the_square(self):
         js = _js()
-        zoom = _function_body(js, "this.svg.addEventListener('mouseup', function (ev)")
+        zoom = _function_body(js, "this.svg.addEventListener('pointerup', function (ev)")
         assert "self._squareView({" in zoom, "drag-zoom must not produce a stretched view"
         focus = _function_body(js, "PCAPlot.prototype._focus = function")
         assert "this._ext(points)" in focus, "focus reuses _ext, which squares"
@@ -321,7 +376,7 @@ class TestIsotropicView:
     def test_zoom_rectangle_shows_what_the_zoom_will_be(self):
         """A square view cannot deliver a rectangular drag, so the drag is squared."""
         move = _function_body(
-            _js(), "this.svg.addEventListener('mousemove', function (ev)"
+            _js(), "this.svg.addEventListener('pointermove', function (ev)"
         )
         assert "Math.max(Math.abs(x - drag.x0), Math.abs(y - drag.y0))" in move
         assert "'width', side" in move and "'height', side" in move, (
@@ -333,9 +388,9 @@ class TestIsotropicView:
         assert "Math.abs(x - drag.x0)" in move
 
     def test_a_click_in_zoom_mode_does_not_collapse_the_view(self):
-        zoom = _function_body(_js(), "this.svg.addEventListener('mouseup', function (ev)")
+        zoom = _function_body(_js(), "this.svg.addEventListener('pointerup', function (ev)")
         assert "span >= 4" in zoom, (
-            "mousedown+mouseup with no travel made a 0x0 box; the old code "
+            "pointerdown+pointerup with no travel made a 0x0 box; the old code "
             "zoomed the view onto a single data unit and the plot looked empty"
         )
 
@@ -385,6 +440,7 @@ def _run_view_math(points, width: int, height: int) -> dict:
             _js_method("_ext") + ";",
             _js_method("_dataBounds") + ";",
             _js_method("_plotFrame") + ";",
+            _js_method("_frame") + ";",
             _js_method("_sx") + ";",
             _js_method("_sy") + ";",
             "var c = new PCAPlot();",
@@ -393,10 +449,17 @@ def _run_view_math(points, width: int, height: int) -> dict:
             " clientHeight: Number(process.argv[4]) };",
             "c.state = { view: c._ext() };",
             "var v = c.state.view, f = c._plotFrame(), b = c._dataBounds();",
+            # H1: the projections read a cached frame instead of re-measuring the
+            # host on every call. The cache must agree with the live measurement,
+            # and must be filled by _plotFrame rather than by some other maths.
+            "var coldX = c._sx(1) - c._sx(0), coldY = c._sy(0) - c._sy(1);",
+            "c._f = c._plotFrame();",
             "process.stdout.write(JSON.stringify({",
             "  spanX: v.maxX - v.minX, spanY: v.maxY - v.minY,",
             "  boxW: f.right - f.left, boxH: f.bottom - f.top,",
             "  pxX: c._sx(1) - c._sx(0), pxY: c._sy(0) - c._sy(1),",
+            "  coldX: coldX, coldY: coldY,",
+            "  cached: c._f === c._plotFrame() ? 0 : 1,",
             "  contains: [v.minX <= b.minX, v.maxX >= b.maxX,",
             "               v.minY <= b.minY, v.maxY >= b.maxY]",
             "}));",
@@ -449,6 +512,187 @@ def test_the_flat_cloud_keeps_its_real_shape_and_gains_margin():
     assert out["spanY"] == pytest.approx(0.896, abs=1e-12)
     assert out["spanX"] > 0.8, "PC1 span must stay the widest axis"
 
+
+def _free_function(name: str) -> str:
+    """Full source of a module-level ``function name(...)`` in app.js."""
+    js = _js()
+    start = js.index(f"function {name}(")
+    return js[start:js.index("{", start)] + _block(js, js.index("{", start))
+
+
+def _js_methods(*names: str) -> list[str]:
+    return [_js_method(n) + ";" for n in names]
+
+
+# The helpers the merged-cloud path needs, extracted and run under node with a
+# stub element factory: "20k samples become six paths and still answer a hover"
+# is arithmetic about the page, and no amount of string scanning proves it.
+_BATCH_HELPERS = [
+    "var MUTED_STRENGTH = 0.42;",
+    _free_function("mutedColor") + ";",
+    _free_function("circleSubpath") + ";",
+    "var PCAPlot = function () {};",
+    *_js_methods(
+        "_color", "_alpha", "_dim", "_pointRadius", "_targetRadius",
+        "_plotFrame", "_frame", "_sx", "_sy",
+        "_buildHitIndex", "_hitTest", "_drawBatchedBackground",
+    ),
+]
+
+def _run_batch_math(n: int, colors: int = 3, queries: int = 200) -> dict:
+    """Merge an n-sample cloud under node and report what it cost the page.
+
+    The samples are generated inside the harness rather than passed in: 20k of
+    them as an argv blob would blow the command-line limit, and the grid they sit
+    on only needs to be sparse and regular.
+    """
+    harness = "\n".join(
+        _BATCH_HELPERS
+        + [
+            # Any number of groups, each with its own colour: the merge bucket is
+            # keyed on the colour, so the palette must not cap the test.
+            "var colorOf = function (k) { var v = (k * 40503 + 10011) % 16777216;"
+            " var s = v.toString(16);"
+            " while (s.length < 6) s = '0' + s; return '#' + s; };",
+            "var N = Number(process.argv[2]), K = Number(process.argv[3]);",
+            "var pts = [];",
+            "for (var i = 0; i < N; i++) {",
+            "  var gx = i % 61, gy = Math.floor(i / 61) % 61;",
+            "  pts.push({ idx: i, sample_id: 'S' + i, group: 'G' + (i % K),"
+            " population: 'P' + (i % K), group_color: colorOf(i % K),"
+            " population_color: colorOf(i % K),",
+            # Kept inside +/-0.4 while the view runs to +/-0.6, so the harness can
+            # ask about a patch of margin that has no sample in it at all.
+            "    PC1: gx / 60 * 0.8 - 0.4, PC2: gy / 60 * 0.8 - 0.4,",
+            "    is_target: false, is_modern_background: true, symbol: 'circle' });",
+            "}",
+            "var c = new PCAPlot();",
+            "c.p = { points: pts, config: { point_size: 5,"
+            " modern_background_size_multiplier: 1.0,"
+            " modern_background_alpha: 0.45, target_color: '#FFD400' } };",
+            "c.svg = { clientWidth: Number(process.argv[4]),"
+            " clientHeight: Number(process.argv[5]) };",
+            "c.state = { view: { minX: -0.6, maxX: 0.6, minY: -0.6, maxY: 0.6 },"
+            " pointScale: 1, targetScale: 1, colorBy: 'group',"
+            " modernBackground: true, hiddenGroups: new Set(),"
+            " hiddenPops: new Set(), highlightGroup: null, highlightPop: null };",
+            "var appended = [];",
+            "c._el = function (name, attrs) { return { tag: name, attrs: attrs }; };",
+            "var layer = { appendChild: function (e) { appended.push(e); } };",
+            "var t0 = process.hrtime.bigint();",
+            "c._drawBatchedBackground(layer, c.p.points);",
+            "var t1 = process.hrtime.bigint();",
+            # A hover on a sample's own pixel must name that sample; a hover out
+            # in the empty margin must name nothing.
+            "var first = c.p.points[0];",
+            "var hx = c._sx(first.PC1), hy = c._sy(first.PC2);",
+            "var far = c._sx(0.58), fy = c._sy(0.58);",
+            "var t2 = process.hrtime.bigint();",
+            "var hits = 0;",
+            "for (var k = 0; k < Number(process.argv[6]); k++) {"
+            " if (c._hitTest(hx + (k % 3) - 1, hy)) hits++; }",
+            "var t3 = process.hrtime.bigint();",
+            "var sub = 0;",
+            "appended.forEach(function (e) {"
+            " sub += (e.attrs.d.match(/M/g) || []).length; });",
+            # The other half of the claim: the index must answer what a full scan
+            # of every sample answers.  Positions and reach are hoisted into typed
+            # arrays so the scan is the plain nearest-neighbour search, nothing else.
+            "var xs = new Float64Array(N), ys = new Float64Array(N),"
+            " reach = new Float64Array(N);",
+            "for (var i = 0; i < N; i++) { xs[i] = c._sx(pts[i].PC1);"
+            " ys[i] = c._sy(pts[i].PC2); reach[i] = c._pointRadius(pts[i]) + 3; }",
+            # Count what the index actually reads, rather than how long it takes:
+            # every bucket array is swapped for a proxy that tallies element
+            # access.  Wall-clock is not a criterion here — the same code on this
+            # machine gave 1.49 ms, 1.60 ms and 2.24 ms for the same 200 queries,
+            # depending on what else was running, and the old bound was 2.0 ms.
+            "var reads = 0;",
+            "Object.keys(c._hit.map).forEach(function (k) {",
+            "  var arr = c._hit.map[k];",
+            "  c._hit.map[k] = new Proxy(arr, { get: function (t, prop) {",
+            "    if (typeof prop === 'string' && prop !== 'length') reads++;",
+            "    return t[prop]; } });",
+            "});",
+            "var agree = 0;",
+            "for (var k = 0; k < Number(process.argv[6]); k++) {",
+            "  var qx = hx + (k % 3) - 1, qy = hy, best = Infinity;",
+            "  for (var m = 0; m < N; m++) {",
+            "    var dx = xs[m] - qx, dy = ys[m] - qy, d = dx * dx + dy * dy;",
+            "    if (d <= reach[m] * reach[m] && d < best) best = d;",
+            "  }",
+            # Coincident samples share one pixel, so the claim is 'the index finds
+            # a point as close as the closest one', not 'the same sample_id'.
+            "  var h = c._hitTest(qx, qy);",
+            "  if (h) { var ex = xs[h.idx] - qx, ey = ys[h.idx] - qy;",
+            "           if (ex * ex + ey * ey <= best + 1e-9) agree++; }",
+            "}",
+            "process.stdout.write(JSON.stringify({",
+            "  nodes: appended.length, subpaths: sub,",
+            "  onPoint: (function (h) { return h ? h.sample_id : null; })"
+            "(c._hitTest(hx, hy)),",
+            "  onFar: (function (h) { return h ? h.sample_id : null; })"
+            "(c._hitTest(far, fy)),",
+            "  pointerEvents: appended.length ? appended[0].attrs['pointer-events'] : null,",
+            "  opacity: appended.length ? appended[0].attrs.opacity : null,",
+            "  cells: Object.keys(c._hit.map).length, hits: hits,",
+            "  samples: N, queries: Number(process.argv[6]), agree: agree,",
+            "  readPerQuery: reads / Number(process.argv[6]),",
+            "  buildMs: Number(t1 - t0) / 1e6, queryMs: Number(t3 - t2) / 1e6",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, str(n), str(colors), "1040", "805", str(queries)],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_20k_background_samples_collapse_into_paths_and_stay_hittable():
+    """H3 measured rather than asserted: the merge is the point of the change."""
+    out = _run_batch_math(20000, colors=6)
+    # One path per (colour, opacity, size) — six groups, so six, not 20 000 nodes.
+    assert out["nodes"] == 6, out
+    # …and no sample is lost in the merge.
+    assert out["subpaths"] == 20000, out
+    assert out["pointerEvents"] == "none", out
+    assert out["opacity"] == pytest.approx(0.45), out
+    assert out["onPoint"] == "S0", "a merged sample must still answer a hover"
+    assert out["onFar"] is None, "the index may not invent a hit over empty margin"
+    assert out["hits"] == 200, out
+    assert out["cells"] < 20000, out
+    # Two claims about the index, both arithmetic: it finds a sample as close as a
+    # scan of all 20 000 would find, and it looks at a small fraction of them to do
+    # it.  A millisecond bound belongs to the machine, not to the code — the same
+    # 200 queries measured 1.49 / 1.60 / 2.24 ms in three runs here — so the cost
+    # is counted in samples inspected instead, with a 20x margin over a linear scan.
+    assert out["agree"] == out["queries"], (
+        "the index returned a farther sample than a full scan would have found"
+    )
+    assert out["readPerQuery"] * 20 < out["samples"], (
+        f"a query inspects {out['readPerQuery']:.0f} of {out['samples']} samples"
+    )
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_merge_scales_with_groups_not_with_samples():
+    small = _run_batch_math(2000, colors=2)
+    large = _run_batch_math(20000, colors=2)
+    assert small["nodes"] == large["nodes"], (
+        "ten times the samples, the same number of nodes — that is the claim"
+    )
+    assert large["subpaths"] == 10 * small["subpaths"], (large, small)
 
 
 class TestLegendCanvasUsesInstanceConfig:
@@ -609,3 +853,879 @@ class TestHtmlIsBuiltFromTemplates:
     def test_templates_exist_on_disk(self):
         for name in ("base.html", "app.js", "styles.css"):
             assert (TEMPLATE_DIR / name).exists(), f"missing template {name}"
+
+
+class TestFrameCacheAndCoalescedRedraw:
+    """H1/H2: the cost of a frame must not scale with the number of points.
+
+    ``svg.clientWidth`` is a forced-layout read — the browser flushes every
+    pending DOM mutation before it answers — and ``draw()`` appends nodes while
+    it is running.  With each point asking for its screen x and screen y
+    separately, and each of those calls measuring the host again, one frame of an
+    825-point plot cost ~1650 layout flushes and a 20k-point plot ~40k.  The
+    frame is now measured once per render into ``this._f`` and the four
+    projections read that, so the fixed cost per frame is one measurement.
+    """
+
+    def test_projections_read_the_cache_instead_of_measuring_the_host(self):
+        for name in ("_sx", "_sy", "_invSx", "_invSy"):
+            body = _function_body(_js(), f"PCAPlot.prototype.{name} = function")
+            assert "this._frame()" in body, f"{name} must use the cached frame"
+            assert "this._plotFrame()" not in body, (
+                f"{name} still measures the host on every call"
+            )
+
+    def test_the_cache_is_filled_by_plot_frame(self):
+        # Not a second implementation of the layout: the cache has to be exactly
+        # what _plotFrame() computes, or the 1:1 geometry above is untested.
+        frame = _function_body(_js(), "PCAPlot.prototype._frame = function")
+        assert "this._f = this._plotFrame()" in frame
+        assert "return this._f" in frame
+
+    def test_draw_publishes_a_fresh_frame_before_any_point_is_projected(self):
+        draw = _function_body(_js(), "PCAPlot.prototype.draw = function")
+        assert "this._f = f" in draw
+        assert draw.index("this._f = f") < draw.index("_sx("), (
+            "the cache must be filled before the first projection of the render"
+        )
+
+    def test_a_coalesced_redraw_drops_the_cache_before_measuring_again(self):
+        # The window may have changed between the request and the frame that
+        # services it, and nothing else re-measures: keeping the old box would
+        # draw the new viewBox over the coordinates of the previous one.
+        req = _function_body(_js(), "PCAPlot.prototype._requestDraw = function")
+        # run() is a plain callback, so the instance reaches it as `self`.
+        assert "self._f = null" in req
+        assert req.index("self._f = null") < req.index("self._safeDraw()")
+
+    def test_pan_and_resize_coalesce_instead_of_queuing_one_render_each(self):
+        # mousemove arrives every ~8 ms while a render costs more than that;
+        # calling draw() straight from the handler built a backlog the reader
+        # sees as the cloud lagging behind the cursor.
+        pan = _span_around(
+            _js(), "panState.viewStart.maxX - panState.viewStart.minX",
+            before=900, after=700,
+        )
+        assert "self._requestDraw()" in pan, "pan still renders per mousemove"
+        assert "self.draw()" not in pan
+        assert _js().count("this._requestDraw.bind(this))") >= 1, (
+            "the window resize handler must coalesce too"
+        )
+
+    def test_request_draw_renders_at_most_once_per_frame(self):
+        req = _function_body(_js(), "PCAPlot.prototype._requestDraw = function")
+        assert "if (this._pendingDraw) return" in req, (
+            "without the in-flight flag every queued frame renders again"
+        )
+        assert "self._pendingDraw = false" in req, (
+            "the flag is never cleared, so only the first redraw ever happens"
+        )
+        assert "requestAnimationFrame" in req
+        # The node harness and older engines have no rAF at all.
+        assert "setTimeout(run, 16)" in req
+
+
+class TestExtentsUnderNode:
+    """H2: ``_ext()`` is cached, returns a copy, and survives a big point set."""
+
+    @staticmethod
+    def _harness(body: str) -> dict:
+        fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+        fd.write(
+            "\n".join(
+                [
+                    "var PCAPlot = function () {};",
+                    _js_method("_squareView") + ";",
+                    _js_method("_ext") + ";",
+                    _js_method("_dataBounds") + ";",
+                    "var c = new PCAPlot();",
+                    "var n = Number(process.argv[2]);",
+                    "var pts = new Array(n);",
+                    "for (var i = 0; i < n; i++) {",
+                    "  pts[i] = { PC1: (i % 7919) / 7919 * 4 - 2,",
+                    "                    PC2: (i % 104729) / 104729 * 2 - 1 };",
+                    "}",
+                    "c.p = { points: pts };",
+                    body,
+                ]
+            )
+        )
+        fd.close()
+        try:
+            proc = subprocess.run(
+                [NODE, fd.name, "200000"], capture_output=True, text=True, timeout=120
+            )
+            assert proc.returncode == 0, proc.stderr
+            return json.loads(proc.stdout)
+        finally:
+            Path(fd.name).unlink(missing_ok=True)
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_200k_points_do_not_reach_the_apply_argument_limit(self):
+        """``Math.min.apply(null, xs)`` throws RangeError somewhere near 100k.
+
+        The array is spread over the call stack, so the limit belongs to the
+        engine, not to the data — the exact failure a 20k-sample run would trip
+        on eventually.  Two hundred thousand points now have to give real
+        numbers back.
+        """
+        out = self._harness(
+            "var v = c._ext(pts), b = c._dataBounds();"
+            "process.stdout.write(JSON.stringify({"
+            "  finite: [v.minX, v.maxX, v.minY, v.maxY].every(Number.isFinite),"
+            "  square: Math.abs((v.maxX - v.minX) - (v.maxY - v.minY)) < 1e-9,"
+            "  contains: [v.minX <= b.minX, v.maxX >= b.maxX,"
+            "               v.minY <= b.minY, v.maxY >= b.maxY],"
+            "  spanX: v.maxX - v.minX"
+            "}));"
+        )
+        assert out["finite"], "_ext() fell over on a large point set"
+        assert out["square"], "the global view must stay 1:1"
+        assert all(out["contains"]), "squaring widens, never crops"
+        assert 4.4 < out["spanX"] < 4.6, out["spanX"]  # PC1 4.0 + 6% padding each side
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_cached_global_view_is_not_the_object_callers_write_through(self):
+        """state.view is mutated in place by pan and zoom.
+
+        So the memoised global extent cannot be the same object: handing it out
+        would let a pan rewrite the reference the status bar compares against,
+        and 'Global view' would never come back after a zoom-out.
+        """
+        out = self._harness(
+            "var g0 = c._ext(); var orig = g0.minX;"
+            "var g1 = c._ext(); g1.minX = -1e9;"
+            "var g2 = c._ext();"
+            "process.stdout.write(JSON.stringify({"
+            "  unchanged: g2.minX === orig,"
+            "  distinct: g1 !== g2 && g0 !== g1,"
+            "  computed_once: g0.minX === g2.minX && g0.maxY === g2.maxY"
+            "}));"
+        )
+        assert out["unchanged"], "writing through state.view corrupted the cache"
+        assert out["distinct"], "_ext() returns the cached object itself"
+        assert out["computed_once"]
+
+
+def _zoom_harness(body: str) -> dict:
+    """Run the page's own zoom maths under node: anchor, 1:1 and the clamps."""
+    harness = "\n".join(
+        [
+            "var PCAPlot = function () {};",
+            _js_method("_squareView") + ";",
+            _js_method("_ext") + ";",
+            _js_method("_plotFrame") + ";",
+            _js_method("_frame") + ";",
+            _js_method("_sx") + ";",
+            _js_method("_sy") + ";",
+            _js_method("_invSx") + ";",
+            _js_method("_invSy") + ";",
+            _js_method("_zoomAbout") + ";",
+            "var c = new PCAPlot();",
+            "c.p = { points: JSON.parse(process.argv[2]) };",
+            "c.svg = { clientWidth: 1040, clientHeight: 805 };",
+            "c.state = { view: c._ext() };",
+            body,
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(_FLAT_POINTS)],  # type: ignore[list-item]
+            capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+class TestCursorAnchoredZoom:
+    """H4: the wheel zooms, about the cursor, without breaking 1:1."""
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_point_under_the_cursor_does_not_move(self):
+        js = (
+            "var f = c._plotFrame();",
+            "var px = f.left + 0.7 * (f.right - f.left);",
+            "var py = f.top + 0.25 * (f.bottom - f.top);",
+            "var ax = c._invSx(px), ay = c._invSy(py);",
+            "c._zoomAbout(ax, ay, 0.5);",
+            "process.stdout.write(JSON.stringify({",
+            "  beforeX: px, beforeY: py,",
+            "  afterX: c._sx(ax), afterY: c._sy(ay),",
+            "  ok: c._zoomAbout(ax, ay, 0.5)",
+            "}))",
+        )
+        out = _zoom_harness("".join(js))
+        assert out["afterX"] == pytest.approx(out["beforeX"], abs=1e-9), (
+            "the feature the cursor was on slid away as it zoomed: the wheel was "
+            "centred on the view, not on the pointer"
+        )
+        assert out["afterY"] == pytest.approx(out["beforeY"], abs=1e-9)
+        assert out["ok"]
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_zooming_keeps_the_two_axes_the_same_length(self):
+        out = _zoom_harness(
+            "var f = c._plotFrame(); var v0 = c.state.view;"
+            "var px = f.left + 0.3 * (f.right - f.left);"
+            "c._zoomAbout(c._invSx(px), c._invSy(f.top + 40), 0.42);"
+            "var v = c.state.view;"
+            "process.stdout.write(JSON.stringify({"
+            "  spanX: v.maxX - v.minX, spanY: v.maxY - v.minY,"
+            "  wasX: v0.maxX - v0.minX,"
+            "  pxX: c._sx(1) - c._sx(0), pxY: c._sy(0) - c._sy(1)"
+            "}));"
+        )
+        assert out["spanX"] == pytest.approx(out["spanY"], abs=1e-12), (
+            "a wheel gesture that re-introduced an anisotropic view would undo "
+            "the whole 1:1 property in one scroll"
+        )
+        assert out["pxX"] == pytest.approx(out["pxY"], abs=1e-9)
+        assert out["spanX"] == pytest.approx(out["wasX"] * 0.42, rel=1e-9)
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_zoom_is_bounded_both_ways(self):
+        out = _zoom_harness(
+            "var g = c._ext(), gs = g.maxX - g.minX;"
+            "c._zoomAbout(0, 0, 1e-9); var tiny = c.state.view;"
+            "c.state.view = { minX: g.minX, maxX: g.maxX, minY: g.minY, maxY: g.maxY };"
+            "c._zoomAbout(0, 0, 1e9); var huge = c.state.view;"
+            "process.stdout.write(JSON.stringify({"
+            "  tinyRatio: (tiny.maxX - tiny.minX) / gs,"
+            "  hugeRatio: (huge.maxX - huge.minX) / gs"
+            "}));"
+        )
+        assert out["tinyRatio"] == pytest.approx(1 / 2000, rel=1e-6), out
+        assert out["hugeRatio"] == pytest.approx(20, rel=1e-6), out
+
+    def test_the_wheel_listener_is_not_passive(self):
+        # preventDefault() is ignored under the default passive listener, and
+        # without it the page scrolls out from under the cursor instead.
+        wheel = _function_body(_js(), "this.svg.addEventListener('wheel', function (ev)")
+        assert "ev.preventDefault()" in wheel
+        assert "{ passive: false }" in _js()[
+            _js().index("this.svg.addEventListener('wheel'"):
+            _js().index("this.svg.addEventListener('wheel'") + 1400
+        ]
+        assert "self._zoomAbout(self._invSx(px), self._invSy(py), factor)" in wheel
+        # A wheel over the legend lanes must not zoom into the margin.
+        assert "px < f.left || px > f.right" in wheel
+
+    def test_zoom_scales_with_delta_mode(self):
+        # Firefox reports lines, not pixels: without the factor a wheel notch
+        # would zoom a different amount per browser.
+        wheel = _function_body(_js(), "this.svg.addEventListener('wheel', function (ev)")
+        assert "ev.deltaMode === 1 ? 16" in wheel
+
+
+class TestPointerDragAndKeyboard:
+    """H4/H5: one gesture path for mouse, touch and pen; keys for the canvas."""
+
+    def test_the_drag_gestures_use_pointer_events(self):
+        js = _js()
+        assert js.count("this.svg.addEventListener('pointerdown'") == 2, (
+            "box-select and pan are both still on mousedown"
+        )
+        assert js.count("this.svg.addEventListener('pointermove'") == 3, (
+            "box-select, pan and the merged-cloud hover are the three move paths"
+        )
+        assert "this.svg.addEventListener('mouse" not in js, (
+            "a mouse-only drag is inoperable on the touch and pen devices the "
+            "page already declares touch-action:none for"
+        )
+        # Tooltips stay on mouse events: a hover chip has no drag to capture.
+        assert "node.addEventListener('mousemove'" in js
+
+    def test_the_pointer_is_captured_for_the_duration_of_a_drag(self):
+        # Without capture, a fast drag that leaves the canvas stops delivering
+        # moves: the selection box freezes where the cursor exited.
+        js = _js()
+        assert js.count("setPointerCapture(ev.pointerId)") == 2
+        assert js.count("releasePointerCapture(ev.pointerId)") == 2
+        assert "addEventListener('pointercancel'" in js, (
+            "a cancelled touch left the drag rect on the canvas for good"
+        )
+
+    def test_touch_pans_unless_zoom_mode_is_on(self):
+        pan = _span_around(_js(), "var touchPan = ev.pointerType", before=60, after=500)
+        assert "ev.pointerType === 'touch' && !self.state.zoomMode" in pan
+        assert "self._spaceDown || touchPan" in pan, (
+            "a finger either always pans or never pans; the box has to stay "
+            "available for the zoom gesture it is the only way to make"
+        )
+
+    def test_the_canvas_is_a_focus_target_that_says_what_it_does(self):
+        svg = _js()
+        assert "this.svg.setAttribute('tabindex', '0')" in svg
+        assert "this.svg.setAttribute('role', 'application')" in svg
+        label = svg[svg.index("setAttribute('aria-label'"):]
+        for key in ("+", "0", "Escape", "Space"):
+            assert key in label[:400], f"aria-label does not mention {key}"
+
+    def test_the_view_keys_are_bound_to_the_canvas_not_the_document(self):
+        # Bound to the document these would fire while a sample name is being
+        # typed: the search box needs to keep its "+3" and its "0".
+        keys = _function_body(_js(), "this.svg.addEventListener('keydown', function (ev)")
+        for needle in ("ev.key === '+'", "ev.key === '-'", "ev.key === '0'"):
+            assert needle in keys
+        assert "self._requestDraw()" in keys
+        assert "self.state.view = self._ext()" in keys
+
+    def test_escape_clears_an_isolation_from_anywhere(self):
+        js = _js()
+        esc = _span_around(js, "if (ev.key !== 'Escape') return", before=120, after=600)
+        assert "self.state.highlightGroup = null" in esc
+        assert "self.state.highlightPop = null" in esc
+        assert "document.addEventListener('keydown'" in esc
+        # ... and the legend/canvas cannot be the only way to see that it happened
+        assert "classList.toggle('highlighted'" in js
+        assert "el.setAttribute('aria-pressed'" in js
+        assert 'isolated: <b>' in js, "the status bar must name what is isolated"
+
+    def test_every_highlight_entry_point_is_a_real_button(self):
+        helper = _function_body(_js(), "function makeHighlightToggle(span, kind, name, toggle)")
+        for attr in ("tabindex", "role', 'button", "aria-pressed", "dataset.hlKind"):
+            assert attr in helper, f"a keyboard-reachable toggle needs {attr}"
+        assert "ev.key === 'Enter'" in helper
+        assert helper.count("ev.stopPropagation()") == 2, (
+            "Space must not also arm the canvas pan while a name is toggled, and "
+            "the click must not bubble into the panel's own drag handling"
+        )
+        js = _js()
+        assert js.count("makeHighlightToggle(") == 4, (
+            "legend titles plus the group and population sidebar lists"
+        )
+
+
+class TestSearchReachability:
+    """H6: the search runs as you type, on Enter, and frames what it found."""
+
+    def _block_of(self, needle: str) -> str:
+        return _span_around(_js(), needle, before=200, after=1600)
+
+    def test_enter_submits_and_debounce_runs_live(self):
+        js = _js()
+        assert "searchBox').onkeydown" in js, "Enter did nothing but submit nothing"
+        assert "searchBox').oninput" in js
+        assert "setTimeout(function () { runSearch(false); }, 120)" in js
+        assert "clearTimeout(searchTimer)" in js
+
+    def test_enter_frames_the_matches_and_typing_only_marks_them(self):
+        live = self._block_of("if (jump && matches.length)")
+        assert "self._focus(matches.map" in live, (
+            "a hit you cannot see is not an answer: Enter has to frame the bbox"
+        )
+        assert "searchBtn').onclick = function () { runSearch(true); }" in _js()
+        assert "runSearch(false)" in _js(), (
+            "live search must not yank the view on every keystroke"
+        )
+
+    def test_focusing_a_match_still_goes_through_the_square_view(self):
+        assert "this._ext(points)" in _function_body(
+            _js(), "PCAPlot.prototype._focus = function"
+        )
+
+
+class TestHighlightAndFocusStyles:
+    """H5: the keyboard and highlight affordances have to be *visible*.
+
+    A class the script toggles but the stylesheet never defines is invisible
+    feedback, and a focusable element with no focus ring is a keyboard trap: the
+    reader can be on the canvas and cannot tell.
+    """
+
+    @staticmethod
+    def _css() -> str:
+        return (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+
+    def test_the_isolated_name_has_a_style(self):
+        css = self._css()
+        assert ".item span:last-child.highlighted" in css
+        assert ".legend-group-label.highlighted" in css
+
+    def test_the_canvas_and_the_names_have_a_focus_ring(self):
+        css = self._css()
+        assert "#plot:focus-visible" in css
+        assert ".legend-group-label:focus-visible" in css
+
+    def test_the_isolation_is_named_in_the_status_bar(self):
+        assert ".status-bar .hl-note" in self._css()
+
+    def test_the_secondary_text_clears_the_contrast_line_it_claims(self):
+        css = self._css()
+        muted = css[css.index(".muted {"):]
+        colour = muted[muted.index("color: #") + len("color: #"):][:6]
+
+        def lum(hexs: str) -> float:
+            chan = [int(hexs[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+            lin = [(v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+                   for v in chan]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+        # The aside is #ffffff; the group/population lists are #fafbfc.
+        for ground in ("ffffff", "fafbfc"):
+            hi, lo = max(lum(colour), lum(ground)), min(lum(colour), lum(ground))
+            ratio = (hi + 0.05) / (lo + 0.05)
+            assert ratio >= 4.5, f".muted #{colour} on #{ground}: {ratio:.2f}:1"
+
+
+class TestViewStateSurvivesAReload:
+    """H7: the arrangement is in the URL fragment, not only in memory.
+
+    A file:// page has no server and no usable localStorage — every local HTML
+    shares one origin, so two projects would read each other's state — so the
+    fragment is the one place a view can be saved, bookmarked or emailed.
+    """
+
+    def test_the_page_never_touches_web_storage(self):
+        # The comment that explains *why* the fragment is used instead of
+        # web storage names localStorage, so the scan looks for a property
+        # access, not for the word.
+        js = _js()
+        for forbidden in ("localStorage", "sessionStorage", "indexedDB"):
+            assert not re.search(forbidden + r"\s*[.[]", js), (
+                f"{forbidden} on a file:// page is shared by every local HTML file"
+            )
+
+    def test_every_piece_of_state_has_a_key(self):
+        enc = _function_body(_js(), "PCAPlot.prototype._encodeState")
+        for key in ("v=", "cg=", "lm=", "ps=", "ts=", "ls=", "ma=", "f=",
+                    "hg=", "ho=", "gi=", "po=", "lg="):
+            assert f"'{key}" in enc, f"_encodeState drops {key}"
+        assert "legendUserPos" in enc, (
+            "the dragged legend arrangement is the state he asked to keep"
+        )
+
+    def test_the_fragment_is_read_before_the_first_draw_and_written_after(self):
+        ctor = _function_body(_js(), "function PCAPlot(payload)")
+        assert "this._readHash()" in ctor
+        assert ctor.index("this._readHash()") < ctor.index("this._bindEvents()"), (
+            "the controls bind before the first draw; a fragment applied after "
+            "them would be overwritten by their defaults"
+        )
+        assert ctor.index("this.draw()") < ctor.index("this._hashArmed = true"), (
+            "opening a file must not dirty the address bar before the user has "
+            "done anything"
+        )
+        draw = _function_body(_js(), "PCAPlot.prototype.draw = function")
+        assert "_scheduleHashWrite()" in draw
+        write = _function_body(_js(), "PCAPlot.prototype._scheduleHashWrite")
+        assert "history.replaceState" in write, (
+            "an added history entry per pan would fill the back list"
+        )
+        assert "if (s === location.hash) return" in write
+
+    def test_a_broken_fragment_restores_nothing_rather_than_crashing(self):
+        read = _function_body(_js(), "PCAPlot.prototype._readHash")
+        assert "try" in read and "catch" in read
+        apply = _function_body(_js(), "PCAPlot.prototype._applyState")
+        assert "this._squareView(" in apply, (
+            "a hand-edited view must not be able to break the 1:1 scale"
+        )
+        assert "return false" in apply, "an empty fragment must be reported as such"
+
+    def test_the_restored_state_is_visible_in_the_controls(self):
+        js = _js()
+        controls = _function_body(js, "PCAPlot.prototype._controls")
+        assert "self.state.hiddenGroups.has(g) ? '' : ' checked'" in controls
+        assert "self.state.hiddenPops.has(p) ? '' : ' checked'" in controls
+        # A legend drag does not redraw, so it has to ask for the write itself.
+        drag = _function_body(js, "function makeDraggable(elm)")
+        assert "_scheduleHashWrite()" in drag
+        assert "legendUserPos[elm.dataset.group]" in drag
+
+
+def _run_state_round_trip(fragment: str) -> dict:
+    """Encode, apply and re-encode the page's own state under node."""
+    harness = "\n".join(
+        [
+            "var legendUserPos = {};",
+            _free_function("hashNum") + ";",
+            _free_function("setToggleState") + ";",
+            "var OPTIONS = { colorBy: ['group', 'population'], labelMode: ['none',"
+            " 'group', 'sample_id', 'population'] };",
+            # A <select> keeps the value only if it names an option; the stub has
+            # to behave the same way or the test proves nothing.
+            _free_function("pickSelect") + ";",
+            "var document = { getElementById: function (id) {"
+            " if (!document._s) document._s = {};"
+            " if (!document._s[id]) {"
+            "   var el = { value: '', textContent: '', style: {},"
+            "     classList: { add: function () {}, remove: function () {} },"
+            "     setAttribute: function () {} };"
+            "   if (OPTIONS[id]) { var allowed = OPTIONS[id];"
+            "     Object.defineProperty(el, 'value', {"
+            "       get: function () { return this._v || ''; },"
+            "       set: function (v) { this._v = allowed.indexOf(v) >= 0 ? v : ''; }"
+            "     });"
+            "   }"
+            "   document._s[id] = el;"
+            " }"
+            " return document._s[id]; } };",
+            # The legend renderer reads one browser global, so restoring the
+            # legend scale has to reach it; the harness has to offer it.
+            "var window = { __legendScale: 1 };",
+            "var PCAPlot = function () {};",
+            _js_method("_squareView") + ";",
+            _js_method("_encodeState") + ";",
+            _js_method("_applyState") + ";",
+            "var c = new PCAPlot();",
+            "c.p = { groups: ['Ancient', 'Modern', 'With, comma'], populations: ['P1', 'P2'],"
+            " config: { modern_background_alpha: 0.4 } };",
+            # A view the page could actually be showing: the app keeps both axes
+            # at one span, so the seed has to as well or the round trip is
+            # legitimately allowed to square it.
+            "c.state = { view: { minX: -0.123456, maxX: 0.987654,"
+            " minY: -0.555555, maxY: 0.555555 }, colorBy: 'population',"
+            " labelMode: 'sample_id',"
+            " hiddenGroups: new Set(['Modern', 'With, comma']),"
+            " hiddenPops: new Set(['P2']), highlightGroup: null, highlightPop: 'P1',"
+            " modernBackground: true, showDensity: true, showTargetLabels: false,"
+            " zoomMode: true, showPopLabels: true, pointScale: 1.4, targetScale: 0.8,"
+            " legendScale: 1.2, selected: new Set([1, 2]) };",
+            "legendUserPos['Target'] = { left: '120px', top: '44px' };",
+            "legendUserPos['Ancient'] = { left: '8px', top: '300.5px' };",
+            "var encoded = c._encodeState();",
+            "var d = new PCAPlot();",
+            "var cfg = { modern_background_alpha: 0.35 };"
+            "d.p = { groups: c.p.groups, populations: c.p.populations, config: cfg };",
+            "d.state = { view: c._squareView({ minX: -1, maxX: 1, minY: -1, maxY: 1 }),"
+            " colorBy: 'group', labelMode: 'none',"
+            " hiddenGroups: new Set(), hiddenPops: new Set(),"
+            " highlightGroup: null, highlightPop: null, modernBackground: false,"
+            " showDensity: false, showTargetLabels: true, zoomMode: false,"
+            " showPopLabels: false, pointScale: 1, targetScale: 1, legendScale: 1,"
+            " selected: new Set() };",
+            "var applied = d._applyState(JSON.parse(process.argv[2]));",
+            # A stale or hand-edited fragment must not be able to wreck the view.
+            "var bad = new PCAPlot();",
+            "bad.p = { groups: ['A'], populations: ['B'], config: {} };",
+            "bad.state = { view: { minX: -1, maxX: 1, minY: -1, maxY: 1 },"
+            " colorBy: 'group', hiddenGroups: new Set(), hiddenPops: new Set(),"
+            " pointScale: 1, legendScale: 1 };",
+            "bad._applyState('v=0,4,0,1&cg=banana&hg=NotAGroup&ps=abc&lg=nope');",
+            "process.stdout.write(JSON.stringify({",
+            "  encoded: encoded,",
+            "  roundTrip: d._encodeState() === encoded,",
+            "  applied: applied,",
+            "  view: [d.state.view.minX, d.state.view.maxX, d.state.view.minY,"
+            "          d.state.view.maxY],",
+            "  hidden: Array.from(d.state.hiddenGroups).concat("
+            "            Array.from(d.state.hiddenPops)),",
+            "  colorBy: d.state.colorBy, labelMode: d.state.labelMode,",
+            "  legend: legendUserPos['Target'],",
+            "  legendScale: window.__legendScale,",
+            "  flags: [d.state.modernBackground, d.state.showDensity,"
+            "          d.state.showTargetLabels, d.state.zoomMode],",
+            "  badView: [bad.state.view.maxX - bad.state.view.minX,"
+            "            bad.state.view.maxY - bad.state.view.minY],",
+            "  badColor: bad.state.colorBy,",
+            "  badHidden: Array.from(bad.state.hiddenGroups).length,",
+            "  badScale: bad.state.pointScale",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(fragment)],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestFragmentRoundTrip:
+    """The fragment is a file a user can edit, so its parser is a contract."""
+
+    def test_encode_apply_encode_is_a_fixed_point(self):
+        first = _run_state_round_trip("")
+        out = _run_state_round_trip(first["encoded"])
+        assert out["applied"] is True
+        assert out["roundTrip"] is True, first["encoded"]
+        assert out["encoded"] == first["encoded"]
+
+    def test_names_are_recovered_whole_even_when_they_contain_a_comma(self):
+        first = _run_state_round_trip("")
+        out = _run_state_round_trip(first["encoded"])
+        assert sorted(out["hidden"]) == ["Modern", "P2", "With, comma"], out
+        assert out["legend"] == {"left": "120px", "top": "44px"}
+
+    def test_the_view_and_the_legend_positions_come_back_unchanged(self):
+        first = _run_state_round_trip("")
+        out = _run_state_round_trip(first["encoded"])
+        assert out["view"] == pytest.approx(
+            [-0.123456, 0.987654, -0.555555, 0.555555], abs=1e-6
+        ), first["encoded"]
+        assert out["legendScale"] == 1.2, (
+            "the legend renderer reads the global, not the state"
+        )
+
+    def test_a_stale_fragment_cannot_stretch_the_plot(self):
+        out = _run_state_round_trip("v=0,4,0,1")
+        # Re-squared around the request: the 4-wide axis wins, the 1-tall one is
+        # widened to match rather than squashed.
+        assert out["badView"][0] == pytest.approx(4.0)
+        assert out["badView"][1] == pytest.approx(4.0), out
+        assert out["badColor"] == "group", "an unknown colorBy must be ignored"
+        assert out["badHidden"] == 0, "an unknown group name must be dropped"
+        assert out["badScale"] == 1, "a non-numeric size must leave the control alone"
+
+
+def _run_export_math(dpi: object, print_width_mm: float | None,
+                     layout_w: int = 807, layout_h: int = 1186) -> dict:
+    """Ask the page what a dpi setting means, and what PDF page it builds.
+
+    Extracted from app.js and run under node because "the dpi in the control is
+    the dpi on the page" is arithmetic on three numbers the browser only knows
+    at click time: the measured print width, the layout width in CSS pixels and
+    the canvas limit.
+    """
+    has_select = isinstance(dpi, (int, float)) or (
+        isinstance(dpi, str) and dpi not in ("", "none")
+    )
+    harness = "\n".join(
+        [
+            _free_function("makePdfFromJpegDataUrl") + ";",
+            "var PCAPlot = function () {};",
+            _js_method("_printWidthMm") + ";",
+            _js_method("_exportScaleFor") + ";",
+            _js_method("_updateExportNote") + ";",
+            "var els = {};",
+            # The note element has to keep what it is given, or reading it back
+            # proves nothing.
+            "var document = { getElementById: function (id) {"
+            " if (id === 'exportDpi' && !HAS_SELECT) return null;"
+            " if (!els[id]) els[id] = { id: id, value: '', textContent: '',"
+            " title: '' };"
+            " return els[id]; } };",
+            f"var HAS_SELECT = {json.dumps(has_select)};",
+            "var p = new PCAPlot();",
+            "p.p = { printWidthMm: " + json.dumps(print_width_mm) + ","
+            " config: { pdf_nature_col_width: 3.5 } };",
+            "p._layoutSizeFromSvg = function () { return { w: LAYOUT_W,"
+            " h: LAYOUT_H }; };",
+            "p._currentLayoutSvgString = function () { return ''; };",
+            f"var LAYOUT_W = {layout_w}, LAYOUT_H = {layout_h};",
+            "if (HAS_SELECT) {"
+            " document.getElementById('exportDpi').value = String(DPI); }",
+            "var scale = p._exportScaleFor(LAYOUT_W);",
+            "p._updateExportNote();",
+            "var mm = p._printWidthMm();",
+            "var cw = Math.round(LAYOUT_W * scale), ch = Math.round(LAYOUT_H * scale);",
+            "var jpeg = 'data:image/jpeg;base64,' + btoa('0123456789'.repeat(8));",
+            "var measured = makePdfFromJpegDataUrl(jpeg, cw, ch, mm * 72 / 25.4);",
+            "var letter = makePdfFromJpegDataUrl(jpeg, cw, ch, undefined);",
+            "var zero = makePdfFromJpegDataUrl(jpeg, cw, ch, 0);",
+            "Promise.all([measured.text(), letter.text(), zero.text()]).then("
+            "function (texts) {",
+            "  var box = function (t) {"
+            "    var m = t.match(/\\/MediaBox \\[0 0 ([\\d.]+) ([\\d.]+)\\]/);"
+            "    if (!m) throw new Error('no MediaBox in ' + t.slice(0, 200));"
+            "    return [Number(m[1]), Number(m[2])]; };",
+            "  process.stdout.write(JSON.stringify({",
+            "    scale: scale, canvas: [cw, ch], mm: mm,",
+            "    note: els.exportDpiNote.textContent, title: els.exportDpiNote.title,",
+            "    measured: box(texts[0]), letter: box(texts[1]), zero: box(texts[2]),",
+            "  }));",
+            "});",
+        ]
+    )
+    harness = harness.replace("String(DPI)", f"String({json.dumps(dpi)})")
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+MM120 = 120.0
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestRasterExportIsAnchoredOnThePrintWidth:
+    """H8: the dpi named in the export control has to be the dpi on the page.
+
+    The scale used to come from the window width and the PDF page was hard-coded
+    to US Letter, so a 120 mm figure at "300 dpi" arrived as 1417 px on an 8.5 in
+    page — 167 dpi the moment anyone opened it.
+    """
+
+    def test_the_pdf_page_is_the_measured_figure_width(self):
+        out = _run_export_math(300, MM120)
+        page_w, page_h = out["measured"]
+        assert page_w == pytest.approx(120 * 72 / 25.4, abs=0.01)
+        assert page_w != pytest.approx(612, abs=1), "the letter page is the bug"
+        # The image is painted across the whole page, so the page has to keep the
+        # image's own ratio or the figure is stretched on paper.
+        assert page_h / page_w == pytest.approx(out["canvas"][1] / out["canvas"][0],
+                                                rel=1e-3)
+        achieved = out["canvas"][0] / (page_w / 72)
+        assert achieved == pytest.approx(300, rel=0.01), out
+
+    def test_the_page_width_falls_back_only_when_nothing_was_measured(self):
+        out = _run_export_math(300, MM120)
+        cw, ch = out["canvas"]
+        # US Letter is what a caller with no measured width used to get, and it
+        # stays the default; the height follows the image either way, so the
+        # fallback can no longer stretch the figure.
+        assert out["letter"][0] == 612.0
+        assert out["letter"][1] / out["letter"][0] == pytest.approx(ch / cw, rel=1e-3)
+        assert out["zero"][0] == 612.0, "a zero width must not give a zero page"
+
+    def test_the_control_promises_what_the_canvas_delivers(self):
+        out = _run_export_math(300, MM120)
+        assert out["note"] == "300 dpi — 1417×2083 px at 120 mm", out
+        assert "measured by the PDF renderer" in out["title"]
+
+    def test_the_fallback_is_the_requested_column_not_the_measured_one(self):
+        # No printWidthMm in the payload: 3.5 inch column, 88.9 mm.
+        out = _run_export_math(300, None)
+        assert out["mm"] == pytest.approx(88.9, abs=0.01)
+        assert "No measured figure width" in out["title"], out
+
+    def test_an_unreachable_dpi_is_clamped_and_says_so(self):
+        out = _run_export_math(4000, MM120)
+        assert out["canvas"][0] <= 16000, out
+        assert out["scale"] == pytest.approx(16000 / 807, rel=1e-6)
+        assert "capped by the canvas limit" in out["note"], out
+
+    def test_a_broken_control_keeps_the_previous_default(self):
+        assert _run_export_math("abc", MM120)["scale"] == 2
+        assert _run_export_math("none", MM120)["scale"] == 2, (
+            "no control at all must still export, at the scale the page used to"
+        )
+
+
+class TestExportControlIsWired:
+    """The maths above is worthless if nothing calls it."""
+
+    def test_the_pdf_handler_passes_the_print_width_in_points(self):
+        export = _function_body(
+            _js(), "PCAPlot.prototype._exportCurrentLayoutPdf = async function"
+        )
+        assert "this._printWidthMm() * 72 / 25.4" in export
+        assert re.search(r"makePdfFromJpegDataUrl\([^)]*pageW\)", export), export
+
+    def test_the_note_is_written_after_every_change(self):
+        js = _js()
+        change = _function_body(js, "dpiSelect.onchange = self._safe(function")
+        assert "_updateExportNote()" in change
+        # The note has to be there before the first click, not only after a change.
+        binding = _function_body(js, "PCAPlot.prototype._bindEvents = function")
+        assert binding.count("self._updateExportNote()") == 2, (
+            "once from the change handler, once when the controls are wired"
+        )
+        assert binding.rindex("self._updateExportNote()") > binding.index(
+            "dpiSelect.onchange"
+        ), "the first plan must be written after the control exists"
+        png = _function_body(js, "document.getElementById('exportPng').onclick")
+        assert "_renderLayoutToCanvas()" in png, (
+            "the scale is read from the layout width, so the canvas size and the "
+            "note must come from the same measurement"
+        )
+        # The status bar is rebuilt by the next draw() and would swallow the line.
+        report = _js_method("_reportExportResolution")
+        assert "getElementById('exportDpiNote')" in report
+        assert "statusBar" not in report
+
+    def test_the_control_offers_the_journal_dpi_values(self):
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        assert '<select id="exportDpi">' in html
+        for value in ("150", "300", "600", "1200"):
+            assert f'<option value="{value}"' in html
+        assert '<option value="300" selected>' in html
+        assert 'id="exportDpiNote"' in html
+        assert ".scaleControl.dpiRow" in css
+
+
+def _run_focus_math(points: list, pick: int) -> dict:
+    """Frame one sample under node and report the view the page lands on."""
+    harness = "\n".join(
+        [
+            "var PCAPlot = function () {};",
+            _js_method("_squareView") + ";",
+            _js_method("_ext") + ";",
+            _js_method("_focus") + ";",
+            "var drawn = 0;",
+            "PCAPlot.prototype.draw = function () { drawn++; };",
+            "var c = new PCAPlot();",
+            "c.p = { points: JSON.parse(process.argv[2]) };",
+            "var g = c._ext();",
+            "c.state = { view: g };",
+            f"c._focus([c.p.points[{pick}]]);",
+            "var one = c.state.view;",
+            "c._focus(c.p.points);",
+            "var all = c.state.view;",
+            "c._focus([]);",
+            "process.stdout.write(JSON.stringify({",
+            "  globalSpan: g.maxX - g.minX,",
+            "  oneSpan: [one.maxX - one.minX, one.maxY - one.minY],",
+            "  oneCentre: [(one.minX + one.maxX) / 2, (one.minY + one.maxY) / 2],",
+            "  allSpan: [all.maxX - all.minX, all.maxY - all.minY],",
+            "  draws: drawn,",
+            "  point: [c.p.points[" + str(pick) + "].PC1, c.p.points["
+            + str(pick) + "].PC2],",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(points)],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+_FOCUS_POINTS = [
+    {"PC1": -0.5, "PC2": -0.5},
+    {"PC1": 0.0, "PC2": 0.0},
+    {"PC1": 0.5, "PC2": 0.5},
+]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_framing_one_sample_keeps_a_neighbourhood():
+    out = _run_focus_math(_FOCUS_POINTS, 0)
+    span_x, span_y = out["oneSpan"]
+    # The centre stays on the sample, but a zero-extent pick no longer zooms the
+    # canvas onto a single dot: the floor is a twentieth of the whole cloud.
+    assert out["globalSpan"] == pytest.approx(1.12, rel=1e-6)
+    assert span_x == pytest.approx(1.12 / 20, rel=1e-6), out
+    assert span_x == pytest.approx(span_y, rel=1e-9), "the view stays isotropic"
+    assert out["oneCentre"] == pytest.approx(out["point"], abs=1e-9), out
+    assert out["draws"] == 2, (
+        "the two non-empty framings redraw; the empty one must not"
+    )
+    assert out["allSpan"][0] == pytest.approx(out["globalSpan"], rel=1e-6), (
+        "framing everything must not zoom out further than the data"
+    )

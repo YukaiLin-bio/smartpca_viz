@@ -184,6 +184,33 @@ button.toggle.on::before {
   background: #e8ecf0;
 }
 
+/* The name that is currently isolating a group has to look switched-on: without
+   it the only difference on screen is that everything else got fainter, and
+   there was no way to tell which name caused it or that pressing it again was
+   how you got out.  Border + background on the name itself, not the row, so it
+   matches the hover affordance the mouse already had. */
+.item span:last-child.highlighted,
+.legend-group-label.highlighted {
+  background: #d6e6f7;
+  box-shadow: inset 0 0 0 1px #145aa0;
+  color: #0d3f72;
+  outline: none;
+}
+
+/* Keyboard reachability needs a visible focus target: the canvas and the legend
+   names are now tabbable, and a focus ring is what shows where the keys go.
+   :focus-visible keeps it off mouse clicks, where it would just be noise. */
+#plot:focus-visible {
+  outline: 2px solid #145aa0;
+  outline-offset: -2px;
+}
+
+.item span:last-child:focus-visible,
+.legend-group-label:focus-visible {
+  outline: 2px solid #145aa0;
+  outline-offset: 1px;
+}
+
 .swatch {
   width: 10px;
   height: 10px;
@@ -229,6 +256,21 @@ button.toggle.on::before {
   border: 1px solid #c9d1d9;
   border-radius: 5px;
   background: white;
+}
+
+/* The export dpi row carries a sentence in the value column ("300 dpi —
+   1417×2083 px at 120 mm"), not a percentage, so it gets the remaining width
+   and a smaller face rather than the shared 40 px slot. */
+.scaleControl.dpiRow {
+  grid-template-columns: 72px 84px minmax(0, 1fr);
+  align-items: start;
+}
+
+.scaleControl.dpiRow span {
+  font-size: 11px;
+  line-height: 1.3;
+  color: #5c6a77;
+  overflow-wrap: anywhere;
 }
 
 /* ── Plot area ── */
@@ -330,7 +372,10 @@ section {
 /* ── Muted text ── */
 
 .muted {
-  color: #687684;
+  /* Measured against the aside's #ffffff this was 4.65:1 — over the 4.5:1 line
+     for body text by a hair, on the smallest text on the page. Darkened to
+     5.55:1 (5.36:1 where it falls on a #fafbfc list); still reads as secondary. */
+  color: #5c6a77;
   font-size: 11px;
   line-height: 1.5;
   padding: 0 14px;
@@ -434,6 +479,18 @@ section {
 .status-bar b {
   color: #f0f2f5;
   font-weight: 700;
+}
+
+/* An isolation is worth flagging in the one place that is always on screen,
+   with the way out spelled next to it. */
+.status-bar .hl-note {
+  color: #cfe3fa;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, .24);
+}
+
+.status-bar .hl-note b {
+  color: #ffffff;
 }
 
 /* ── Search box ── */

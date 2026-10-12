@@ -37,7 +37,7 @@ from smartpca_viz.exporter import (
     write_readme,
     write_log,
 )
-from smartpca_viz.render_html import generate_interactive_html
+from smartpca_viz.render_html import generate_interactive_html, record_print_width_mm
 from smartpca_viz.render_pdf import generate_publication_pdf, generate_report_pdf
 from smartpca_viz.kde_heatmap import compute_kde_base64
 from smartpca_viz.model import ParsedData, Styles
@@ -180,13 +180,19 @@ class PCAVisualizer:
         )
         raster_paths, format_notes = raster_plot_paths(out_dir, project_prefix, self._config)
         warnings.extend(format_notes)
-        generate_publication_pdf(
+        render_result = generate_publication_pdf(
             output_files[1], merged, group_order, pop_order, styles, eigvals,
             self._config, project_prefix, raster_paths=raster_paths,
         )
         for raster in raster_paths:
             if raster.exists():
                 output_files.append(raster)
+        # Same hand-off as the CLI: the page's export control needs the width the
+        # figure was actually measured at, which only exists after the render.
+        if render_result.get("figure_width_mm"):
+            record_print_width_mm(
+                output_files[0], render_result["figure_width_mm"]
+            )
         input_paths = {
             "evec": self.evec_path,
             "meta": self.meta_path,

@@ -73,6 +73,27 @@ class TestApiOutputs:
         for name in ("api_pca_interactive.html", "api_pca_merged_data.csv", "api_run.log"):
             assert (out / name).is_file()
 
+    def test_the_page_carries_the_width_the_pdf_came_out_at(self, api_run):
+        """The export control has to promise a dpi on the page the PDF really is.
+
+        The API is the slower of the two entry points to wire the measurement in,
+        and it was the one left out: the page then anchored its raster on the
+        *requested* column width, which the Nature renderer snaps to a tier.
+        """
+        import re
+
+        _, out = api_run
+        html = (out / "api_pca_interactive.html").read_text(encoding="utf-8")
+        recorded = re.search(r'"printWidthMm": ([\d.]+)', html)
+        assert recorded, "the run never handed a measured width to the page"
+        pdf = (out / "api_pca_plot.pdf").read_bytes()
+        box = re.search(rb"/MediaBox \[\s*[\d.]+ [\d.]+ ([\d.]+) [\d.]+\s*\]", pdf)
+        assert box, "no MediaBox found in the PDF"
+        page_width_mm = float(box.group(1)) * 25.4 / 72
+        assert float(recorded.group(1)) == pytest.approx(page_width_mm, abs=0.1), (
+            f"the page says {recorded.group(1)} mm, the PDF is {page_width_mm} mm"
+        )
+
 
 @requires_matplotlib
 class TestApiConfig:

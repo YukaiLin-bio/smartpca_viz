@@ -410,6 +410,9 @@ section {
   left: 0;
   right: 0;
   height: 28px;
+  /* The readouts are white-space:nowrap and the window can be narrower than
+     their combined width; clip instead of giving the page a scrollbar. */
+  overflow: hidden;
   background: rgba(22,32,42,.82);
   color: #c8d0d8;
   font-size: 11px;

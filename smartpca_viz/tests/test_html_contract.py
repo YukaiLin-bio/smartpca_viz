@@ -1,10 +1,12 @@
 """Contract tests for the interactive HTML layer.
 
-Two halves: ``_json_for_script`` is exercised directly because an unescaped
-payload can turn a sample name into executable JavaScript, and ``app.js`` is
+Three halves: ``_json_for_script`` is exercised directly because an unescaped
+payload can turn a sample name into executable JavaScript, ``app.js`` is
 scanned statically because the page is opened from ``file://`` without a test
-runner — a mis-declared event parameter or a missing shape branch therefore
-has to be caught by the suite.
+runner — a mis-declared event parameter or a missing shape branch therefore has
+to be caught by the suite — and the view math is extracted and run under node,
+because "one unit of PC1 is as long as one unit of PC2" is arithmetic that a
+string scan can only hint at.
 """
 
 from __future__ import annotations
@@ -12,10 +14,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+import pytest  # noqa: E402
 from smartpca_viz.config import ENUMS  # noqa: E402
 from smartpca_viz.palette import SYMBOLS  # noqa: E402
 from smartpca_viz.render_html import _json_for_script  # noqa: E402
@@ -238,20 +244,211 @@ class TestDrawClipping:
         assert "ctx.clip()" in canvas
         assert "ctx.restore()" in canvas, "an unbalanced clip leaks into the legend panels"
 
-    def test_kde_overlay_tracks_the_view(self):
-        """The density image spans the *global* extent, so it must be re-projected."""
+    def test_kde_overlay_is_anchored_to_the_sample_bounds(self):
+        """The PNG covers the *un-padded* bounds KDE was gridded over.
+
+        ``globalView`` was the padded, now square view: the density was already
+        misregistered by 6% and square framing made the miss much larger, so both
+        projections have to read ``_dataBounds()``.
+        """
         js = _js()
         svg_draw = _function_body(js, "PCAPlot.prototype.draw = function")
         canvas_draw = _function_body(js, "PCAPlot.prototype._drawPlotOnCanvas")
         for body, label in [(svg_draw, "SVG"), (canvas_draw, "canvas")]:
             kde = body[body.index("showDensity"): body.index("showDensity") + 900]
-            assert "globalView" in kde, f"{label} KDE rect must be derived from globalView"
+            assert "_dataBounds()" in kde, (
+                f"{label} KDE rect must be placed from the sample bounds it was "
+                "estimated over, not from the view"
+            )
             assert "_sx(" in kde and "_sy(" in kde, f"{label} KDE must use the current projection"
+        assert "globalView" not in js, "the dead globalView state is gone with its readers"
 
     def test_ticks_use_nice_numbers_not_raw_extents(self):
         js = _js()
         assert "_tickPositions" in js and "_fmtTick" in js
         assert "PCAPlot.prototype._ticks = function" in js
+
+
+def _span_around(js: str, needle: str, before: int = 700, after: int = 1000) -> str:
+    """A slice around ``needle``, for code that is not a named function."""
+    i = js.index(needle)
+    return js[max(0, i - before): i + after]
+
+
+class TestIsotropicView:
+    """One unit of PC1 has to be as long on screen as one unit of PC2.
+
+    PC1 and PC2 carry wildly different variance, so an independent stretch on
+    each axis (the old behaviour: a 1040x805 canvas holding a 500x591 box) turns
+    a distance diagram into a shape that depends on the window.  Two changes are
+    coupled here: a square plot box and an equal-span data view.  Getting one
+    of them wrong leaves the picture stretched, so both are locked, together
+    with the interactions that write ``state.view``.
+    """
+
+    def test_ext_returns_a_square_view(self):
+        ext = _function_body(_js(), "PCAPlot.prototype._ext = function")
+        assert "this._squareView({" in ext, (
+            "the default and focus views must both be squared, not just the "
+            "initial one — _ext() is where every reset comes from"
+        )
+
+    def test_square_view_widens_the_short_axis_about_the_centre(self):
+        sq = _function_body(_js(), "PCAPlot.prototype._squareView = function")
+        assert "Math.max(dx, dy)" in sq, (
+            "cropping the long axis instead would throw away samples"
+        )
+        assert "(v.minX + v.maxX) / 2" in sq and "(v.minY + v.maxY) / 2" in sq
+
+    def test_plot_box_is_square(self):
+        frame = _function_body(_js(), "PCAPlot.prototype._plotFrame = function")
+        assert "Math.min(right - left, ybot - ytop)" in frame
+        for side in (
+            "left = cx - box / 2",
+            "right = cx + box / 2",
+            "ytop = cy - box / 2",
+            "ybot = cy + box / 2",
+        ):
+            assert side in frame, f"_plotFrame must re-centre on {side}"
+
+    def test_every_view_writer_goes_through_the_square(self):
+        js = _js()
+        zoom = _function_body(js, "this.svg.addEventListener('mouseup', function (ev)")
+        assert "self._squareView({" in zoom, "drag-zoom must not produce a stretched view"
+        focus = _function_body(js, "PCAPlot.prototype._focus = function")
+        assert "this._ext(points)" in focus, "focus reuses _ext, which squares"
+
+    def test_zoom_rectangle_shows_what_the_zoom_will_be(self):
+        """A square view cannot deliver a rectangular drag, so the drag is squared."""
+        move = _function_body(
+            _js(), "this.svg.addEventListener('mousemove', function (ev)"
+        )
+        assert "Math.max(Math.abs(x - drag.x0), Math.abs(y - drag.y0))" in move
+        assert "'width', side" in move and "'height', side" in move, (
+            "both edges must snap to the same length or the drawn frame lies "
+            "about the resulting view"
+        )
+        # The box-select path keeps its free rectangle: selection is about which
+        # points fall inside, not about geometry.
+        assert "Math.abs(x - drag.x0)" in move
+
+    def test_a_click_in_zoom_mode_does_not_collapse_the_view(self):
+        zoom = _function_body(_js(), "this.svg.addEventListener('mouseup', function (ev)")
+        assert "span >= 4" in zoom, (
+            "mousedown+mouseup with no travel made a 0x0 box; the old code "
+            "zoomed the view onto a single data unit and the plot looked empty"
+        )
+
+    def test_pan_is_measured_against_the_plot_box(self):
+        pan = _span_around(_js(), "panState.viewStart.maxX - panState.viewStart.minX",
+                           before=900, after=700)
+        assert "(ev.clientX - r.left - panState.startX) / (f.right - f.left)" in pan
+        assert "(ev.clientY - r.top - panState.startY) / (f.bottom - f.top)" in pan, (
+            "dividing the cursor travel by the whole SVG size made the cloud "
+            "slide faster than the mouse, and at different rates per axis once "
+            "the two spans became equal"
+        )
+        assert "startX) / (r.right - r.left)" not in pan
+
+    def test_status_bar_states_the_shared_scale(self):
+        bar = _function_body(_js(), "PCAPlot.prototype._updateStatusBar = function")
+        assert "px per PC unit" in bar and "_plotFrame()" in bar
+        assert "v.maxX - v.minX" in bar, "the readout must be the real x scale"
+        for glyph in ("\U0001f310", "\U0001f50d"):
+            assert glyph not in bar, "emoji were dropped from the UI chrome in E9"
+
+
+NODE = shutil.which("node")
+
+# A deliberately flat cloud: PC1 spans 4x PC2, the case that used to stretch.
+_FLAT_POINTS = [
+    {"PC1": x, "PC2": y}
+    for x, y in [(-0.4, -0.1), (0.4, 0.1), (0.0, 0.0), (-0.2, 0.08), (0.3, -0.07)]
+]
+
+
+def _js_method(name: str) -> str:
+    """Full source of ``PCAPlot.prototype.<name> = function (...) {...}``."""
+    js = _js()
+    decl = f"PCAPlot.prototype.{name} = function"
+    start = js.index(decl)
+    brace = js.index("{", js.index("function", start))
+    return js[start:brace] + _block(js, brace)
+
+
+def _run_view_math(points, width: int, height: int) -> dict:
+    """Run the page's own projection maths under node, with the DOM stubbed out."""
+    harness = "\n".join(
+        [
+            "var PCAPlot = function () {};",
+            _js_method("_squareView") + ";",
+            _js_method("_ext") + ";",
+            _js_method("_dataBounds") + ";",
+            _js_method("_plotFrame") + ";",
+            _js_method("_sx") + ";",
+            _js_method("_sy") + ";",
+            "var c = new PCAPlot();",
+            "c.p = { points: JSON.parse(process.argv[2]) };",
+            "c.svg = { clientWidth: Number(process.argv[3]),"
+            " clientHeight: Number(process.argv[4]) };",
+            "c.state = { view: c._ext() };",
+            "var v = c.state.view, f = c._plotFrame(), b = c._dataBounds();",
+            "process.stdout.write(JSON.stringify({",
+            "  spanX: v.maxX - v.minX, spanY: v.maxY - v.minY,",
+            "  boxW: f.right - f.left, boxH: f.bottom - f.top,",
+            "  pxX: c._sx(1) - c._sx(0), pxY: c._sy(0) - c._sy(1),",
+            "  contains: [v.minX <= b.minX, v.maxX >= b.maxX,",
+            "               v.minY <= b.minY, v.maxY >= b.maxY]",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(points), str(width), str(height)],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@pytest.mark.parametrize(
+    "width,height",
+    [(1040, 805), (800, 1200), (1600, 700), (1200, 1200), (620, 480)],
+)
+def test_scale_is_isotropic_for_every_window_shape(width: int, height: int):
+    out = _run_view_math(_FLAT_POINTS, width, height)
+    assert out["spanX"] == pytest.approx(out["spanY"], abs=1e-12), (
+        f"{width}x{height}: the data view is not square"
+    )
+    assert out["boxW"] == pytest.approx(out["boxH"], abs=1e-9), (
+        f"{width}x{height}: the plot box is not square"
+    )
+    # The claim the user can check with a ruler.
+    assert out["pxX"] == pytest.approx(out["pxY"], abs=1e-9), (
+        f"{width}x{height}: {out['pxX']:.4f} px per PC1 unit vs "
+        f"{out['pxY']:.4f} per PC2 unit"
+    )
+    assert all(out["contains"]), "squaring may widen, never crop"
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_flat_cloud_keeps_its_real_shape_and_gains_margin():
+    """PC1/PC2 = 4:1 in the data, so the square view buys margin, not distortion."""
+    out = _run_view_math(_FLAT_POINTS, 1040, 805)
+    # 0.8 of data + 6% padding on each side; the 0.2-wide PC2 axis is widened to
+    # the same 0.896 instead of being squashed into it.
+    assert out["spanX"] == pytest.approx(0.896, abs=1e-12)
+    assert out["spanY"] == pytest.approx(0.896, abs=1e-12)
+    assert out["spanX"] > 0.8, "PC1 span must stay the widest axis"
+
 
 
 class TestLegendCanvasUsesInstanceConfig:

@@ -300,6 +300,8 @@
 
     // Pre-load KDE image for canvas exports
     this._kdeCanvasImg = null;
+    // Un-padded PC1/PC2 extents, memoised by _dataBounds() (the KDE anchor)
+    this._boundsCache = null;
     if (this.p.kdeImage) {
       var img = new Image();
       img.src = 'data:image/png;base64,' + this.p.kdeImage;
@@ -349,10 +351,6 @@
 
     // Build initial view
     this.state.view = this._ext();
-    // The KDE overlay is rendered over the full-data extent, so it has to be
-    // positioned from these data coordinates rather than the current frame;
-    // otherwise zooming left the density sitting still while points moved.
-    this.state.globalView = this.state.view;
 
     // Bind events
     this._bindEvents();
@@ -414,12 +412,43 @@
     var maxY = Math.max.apply(null, ys);
     var dx = (maxX - minX) || 1e-9;
     var dy = (maxY - minY) || 1e-9;
-    return {
+    return this._squareView({
       minX: minX - dx * 0.06,
       maxX: maxX + dx * 0.06,
       minY: minY - dy * 0.06,
       maxY: maxY + dy * 0.06
+    });
+  };
+
+  /* Widen the shorter axis so one unit of PC1 is exactly as long as one unit of
+     PC2.  A PCA biplot is a distance diagram: stretch the axes independently and
+     two clusters that look far apart may overlap, and the angle structure the
+     reader is meant to eyeball stops meaning anything.  The plot box is square
+     (see _plotFrame), so an equal-span view is what makes the scale isotropic;
+     the cost is plain margin on the short axis, which is the honest picture. */
+  PCAPlot.prototype._squareView = function (v) {
+    var dx = v.maxX - v.minX, dy = v.maxY - v.minY;
+    var cx = (v.minX + v.maxX) / 2, cy = (v.minY + v.maxY) / 2;
+    var s = Math.max(dx, dy) || 1e-9;
+    return {
+      minX: cx - s / 2, maxX: cx + s / 2,
+      minY: cy - s / 2, maxY: cy + s / 2
     };
+  };
+
+  /* The rectangle the KDE PNG actually covers: compute_kde_base64() grids over
+     the un-padded bounds of every sample, so the overlay has to be placed by
+     those numbers.  Using the (padded, and now square) view instead would smear
+     the density beyond the samples it was estimated from. */
+  PCAPlot.prototype._dataBounds = function () {
+    if (this._boundsCache) return this._boundsCache;
+    var xs = this.p.points.map(function (p) { return +p.PC1; });
+    var ys = this.p.points.map(function (p) { return +p.PC2; });
+    this._boundsCache = {
+      minX: Math.min.apply(null, xs), maxX: Math.max.apply(null, xs),
+      minY: Math.min.apply(null, ys), maxY: Math.max.apply(null, ys)
+    };
+    return this._boundsCache;
   };
 
   PCAPlot.prototype._plotFrame = function () {
@@ -433,12 +462,14 @@
     if (right - left < 360) { left = 78; right = w - 52; }
     if (ybot - ytop < 280) { ytop = 48; ybot = h - 64; }
     var cx = (left + right) / 2, cy = (ytop + ybot) / 2;
-    var pw = (right - left);
-    var ph = (ybot - ytop);
-    left = cx - pw / 2;
-    right = cx + pw / 2;
-    ytop = cy - ph / 2;
-    ybot = cy + ph / 2;
+    // A square box, so the isotropic view above really is isotropic: the axes
+    // stay 1:1 whatever the window shape, and the leftover space is used by the
+    // legend lanes instead of by stretching the data.
+    var box = Math.min(right - left, ybot - ytop);
+    left = cx - box / 2;
+    right = cx + box / 2;
+    ytop = cy - box / 2;
+    ybot = cy + box / 2;
     return { w: w, h: h, left: left, right: right, top: ytop, bottom: ybot };
   };
 
@@ -698,9 +729,11 @@
     var layer = this._el('g', { 'clip-path': 'url(#pcaDataClip)' });
     this.svg.appendChild(layer);
 
-    // KDE heatmap overlay, placed in data coordinates so it tracks the view
+    // KDE heatmap overlay. Anchored to the sample bounds the grid was computed
+    // over, then projected through the current view, so it tracks zoom and pan
+    // without drifting off the samples it describes.
     if (this.state.showDensity && this.p.kdeImage) {
-      var gv = this.state.globalView;
+      var gv = this._dataBounds();
       var kx0 = this._sx(gv.minX), kx1 = this._sx(gv.maxX);
       var ky0 = this._sy(gv.maxY), ky1 = this._sy(gv.minY);
       layer.appendChild(this._el('image', {
@@ -1442,6 +1475,18 @@
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
       var y = ev.clientY - r.top;
+      if (self.state.zoomMode) {
+        // Draw the box the zoom can actually deliver: the view stays 1:1, so a
+        // rectangle drag would show a frame that is not the one that lands.
+        var side = Math.max(Math.abs(x - drag.x0), Math.abs(y - drag.y0));
+        var x1 = drag.x0 + (x >= drag.x0 ? side : -side);
+        var y1 = drag.y0 + (y >= drag.y0 ? side : -side);
+        drag.rect.setAttribute('x', Math.min(drag.x0, x1));
+        drag.rect.setAttribute('y', Math.min(drag.y0, y1));
+        drag.rect.setAttribute('width', side);
+        drag.rect.setAttribute('height', side);
+        return;
+      }
       drag.rect.setAttribute('x', Math.min(x, drag.x0));
       drag.rect.setAttribute('y', Math.min(y, drag.y0));
       drag.rect.setAttribute('width', Math.abs(x - drag.x0));
@@ -1464,15 +1509,22 @@
       drag = null;
 
       if (self.state.zoomMode) {
-        var zx1 = self._invSx(x1), zx2 = self._invSx(x2);
-        var zy1 = self._invSy(y2), zy2 = self._invSy(y1);
-        var dx = zx2 - zx1 || 1e-9, dy = zy2 - zy1 || 1e-9;
-        self.state.view = {
-          minX: zx1 - dx * 0.06, maxX: zx2 + dx * 0.06,
-          minY: zy1 - dy * 0.06, maxY: zy2 + dy * 0.06
-        };
-        self.state.selected.clear();
-        self.draw();
+        // A click without a drag has no box to zoom to; without this guard it
+        // collapsed the view onto one data point and the plot looked broken.
+        var span = Math.max(x2 - x1, y2 - y1);
+        if (span >= 4) {
+          var zx1 = self._invSx(x1), zx2 = self._invSx(x2);
+          var zy1 = self._invSy(y2), zy2 = self._invSy(y1);
+          var dx = zx2 - zx1 || 1e-9, dy = zy2 - zy1 || 1e-9;
+          self.state.view = self._squareView({
+            minX: zx1 - dx * 0.06, maxX: zx2 + dx * 0.06,
+            minY: zy1 - dy * 0.06, maxY: zy2 + dy * 0.06
+          });
+          self.state.selected.clear();
+          self.draw();
+        } else {
+          self._updateStatusBar();
+        }
         return;
       }
 
@@ -1528,8 +1580,13 @@
     this.svg.addEventListener('mousemove', function (ev) {
       if (!panState) return;
       var r = self.svg.getBoundingClientRect();
-      var dx = (ev.clientX - r.left - panState.startX) / (r.right - r.left);
-      var dy = (ev.clientY - r.top - panState.startY) / (r.bottom - r.top);
+      // Normalise by the *plot* box, not the whole SVG: the data only spans
+      // f.left..f.right, so dividing by the host width made the cloud slide at
+      // 1.5x the cursor (and by different rates on x and y once the view went
+      // 1:1, which reads as the picture slipping sideways under the mouse).
+      var f = self._plotFrame();
+      var dx = (ev.clientX - r.left - panState.startX) / (f.right - f.left);
+      var dy = (ev.clientY - r.top - panState.startY) / (f.bottom - f.top);
       var rx = panState.viewStart.maxX - panState.viewStart.minX;
       var ry = panState.viewStart.maxY - panState.viewStart.minY;
       self.state.view.minX = panState.viewStart.minX - dx * rx;
@@ -1560,11 +1617,17 @@
       Math.abs(v.minX - this._ext().minX) < 0.0001 &&
       Math.abs(v.maxX - this._ext().maxX) < 0.0001
     );
+    var f = this._plotFrame();
+    // One number, because the view is square and the plot box is square: a unit
+    // of PC1 and a unit of PC2 are the same length on screen.  Showing it makes
+    // the 1:1 claim checkable without a ruler.
+    var pxPerUnit = (f.right - f.left) / (v.maxX - v.minX);
     el.innerHTML = '<span><b>' + total + '</b> points</span>'
       + '<span><b>' + sel + '</b> selected</span>'
-      + '<span>' + (isGlobal ? '🌐 Global view' : '🔍 Zoomed') + '</span>'
-      + '<span>PC1: [' + v.minX.toFixed(3) + ', ' + v.maxX.toFixed(3) + ']</span>'
-      + '<span>PC2: [' + v.minY.toFixed(3) + ', ' + v.maxY.toFixed(3) + ']</span>';
+      + '<span>' + (isGlobal ? 'Global view' : 'Zoomed') + '</span>'
+      + '<span>1:1 &mdash; ' + pxPerUnit.toFixed(1) + ' px per PC unit</span>'
+      + '<span>PC1 [' + v.minX.toFixed(3) + ', ' + v.maxX.toFixed(3) + ']'
+      + ' &middot; PC2 [' + v.minY.toFixed(3) + ', ' + v.maxY.toFixed(3) + ']</span>';
   };
 
   /* ---------------------------------------------------------------
@@ -1736,9 +1799,9 @@
     ctx.rect(f.left, f.top, f.right - f.left, f.bottom - f.top);
     ctx.clip();
 
-    // KDE heatmap overlay (canvas export), tracked to the current view
+    // KDE heatmap overlay (canvas export), same anchor as the SVG layer
     if (this.state.showDensity && this._kdeCanvasImg && this._kdeCanvasImg.complete && this._kdeCanvasImg.naturalWidth > 0) {
-      var gv = this.state.globalView;
+      var gv = this._dataBounds();
       var kx0 = this._sx(gv.minX), kx1 = this._sx(gv.maxX);
       var ky0 = this._sy(gv.maxY), ky1 = this._sy(gv.minY);
       try {

@@ -173,6 +173,21 @@ def _nature_modern_color(group_color: str) -> str:
     return palette_muted_color(group_color, strength=0.42)
 
 
+def _rgba(color: Any, alpha: float) -> Any:
+    """A colour with its own alpha, so a patch's fill and edge can differ.
+
+    Passing ``alpha=`` to a Patch sets face and edge together, which made the
+    group envelopes a 0.10 wash on both: readable as an outline, but the fill
+    muddied the background cloud wherever a group had a wide spread.
+    """
+    from matplotlib.colors import to_rgba
+
+    try:
+        return to_rgba(color, alpha)
+    except (TypeError, ValueError):
+        return (0.4, 0.4, 0.4, alpha)
+
+
 # ─── Style presets ───────────────────────────────────────────────
 
 _NATURE_RCPARAMS = {
@@ -249,6 +264,27 @@ def _notify(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+def _adjust_labels(texts: list[Any], **kwargs: Any) -> None:
+    """adjust_text() with the library's own noise kept off our stdout.
+
+    adjustText 1.3.0 ships a leftover ``print(i, shifts[i])`` in its arrow
+    loop, which landed in the middle of this tool's ``✓`` progress lines and
+    read as our output. The call is wrapped rather than the library patched, so
+    the suppression is visible at every site, and anything adjust_text writes
+    to stderr (its logger, its warnings) still reaches the user.
+    """
+    if not texts:
+        return
+    import contextlib
+    import io
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            adjust_text(texts, **kwargs)
+    except Exception:
+        pass  # adjust_text may fail on some inputs
+
+
 # ─── Publication PDF ─────────────────────────────────────────────
 
 
@@ -284,6 +320,401 @@ def _save_flat_tiff(fig: Any, path: Path, dpi: float, tight: Any) -> None:
         path, format="TIFF", compression="tiff_lzw", dpi=(dpi, dpi)
     )
 
+
+# ─── Group summary layer: envelope, centroid, SD bars ────────────
+
+# scipy.stats.chi2.ppf(0.95, 2): the radius factor that turns a covariance
+# ellipse of two PC coordinates into the region holding 95% of the group.
+CHISQ_95_TWO_DOF = 5.991464547107979
+
+
+def _convex_hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone chain hull, in pure Python.
+
+    numpy/scipy are optional dependencies here (a machine with only PyYAML still
+    renders the draft PDF), and a hull of a few hundred points is not a
+    performance problem.
+    """
+    pts = sorted(set(points))
+    if len(pts) <= 2:
+        return pts
+
+    def half(seq: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []
+        for p in seq:
+            while len(out) >= 2:
+                (x1, y1), (x2, y2) = out[-2], out[-1]
+                cross = (x2 - x1) * (p[1] - y1) - (y2 - y1) * (p[0] - x1)
+                if cross <= 0:
+                    out.pop()
+                else:
+                    break
+            out.append(p)
+        return out
+
+    lower = half(pts)
+    upper = half(list(reversed(pts)))
+    return lower[:-1] + upper[:-1]
+
+
+def _group_stats(xs: list[float], ys: list[float]) -> dict[str, float]:
+    """Mean, sample SDs and the covariance terms of one group."""
+    n = len(xs)
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs) / (n - 1)
+    syy = sum((y - mean_y) ** 2 for y in ys) / (n - 1)
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / (n - 1)
+    return {
+        "n": float(n),
+        "mean_x": mean_x,
+        "mean_y": mean_y,
+        "sd_x": math.sqrt(max(sxx, 0.0)),
+        "sd_y": math.sqrt(max(syy, 0.0)),
+        "cov": sxy,
+        "var_x": sxx,
+        "var_y": syy,
+    }
+
+
+def _ellipse_axes(stats: dict[str, float]) -> tuple[float, float, float]:
+    """Semi-axes (a, b) and rotation in degrees of the 95% data ellipse.
+
+    Eigen-decomposition of the 2x2 covariance, written out because the matrix is
+    two-by-two and a linear-algebra dependency is not worth the import: it keeps
+    this path working on a machine that has matplotlib but not numpy.
+    """
+    tx, ty, cov = stats["var_x"], stats["var_y"], stats["cov"]
+    trace = tx + ty
+    det_diff = math.sqrt(max((tx - ty) ** 2 + 4.0 * cov * cov, 0.0))
+    lam1 = max((trace + det_diff) / 2.0, 0.0)
+    lam2 = max((trace - det_diff) / 2.0, 0.0)
+    angle = math.degrees(0.5 * math.atan2(2.0 * cov, tx - ty))
+    scale = math.sqrt(CHISQ_95_TWO_DOF)
+    return (
+        math.sqrt(lam1) * scale,
+        math.sqrt(lam2) * scale,
+        angle,
+    )
+
+
+def _add_group_envelopes(
+    ax: Any,
+    rows: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> None:
+    """Draw one summary per foreground group: envelope, centroid, SD bars.
+
+    Colour alone cannot carry 100+ groups — two palette colours close in Lab
+    space read as one cloud. The envelope adds a shape-independent second
+    channel (spread) without touching the palette, so no group's colour changes
+    and the palette tests keep their meaning.
+    """
+    mode = str(config.get("group_envelope", "none") or "none").lower()
+    if mode not in ("convex", "ellipse95"):
+        return
+
+    from matplotlib.patches import Ellipse, Polygon
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for row in rows:
+        if row.get("is_target") or row.get("is_modern_background"):
+            continue
+        g = row.get("group", "Unknown")
+        if g not in groups:
+            groups[g] = []
+            order.append(g)
+        groups[g].append(row)
+
+    skipped = 0
+    drawn = 0
+    for g in order:
+        grows = groups[g]
+        if len(grows) < 3:
+            # A hull or ellipse of 2 points is a line segment and of 1 a dot:
+            # a shape that looks like a group but asserts nothing.
+            skipped += 1
+            continue
+        xs = [float(r["PC1"]) for r in grows]
+        ys = [float(r["PC2"]) for r in grows]
+        color = grows[0].get("group_color", "#666666")
+        st = _group_stats(xs, ys)
+
+        if mode == "convex":
+            hull = _convex_hull(list(zip(xs, ys)))
+            if len(hull) >= 3:
+                ax.add_patch(Polygon(
+                    hull, closed=True,
+                    facecolor=_rgba(color, 0.06), edgecolor=_rgba(color, 0.50),
+                    alpha=None, linewidth=0.5, zorder=1.5,
+                ))
+        else:
+            a, b, theta = _ellipse_axes(st)
+            ax.add_patch(Ellipse(
+                (st["mean_x"], st["mean_y"]), 2.0 * a, 2.0 * b, angle=theta,
+                facecolor=_rgba(color, 0.06), edgecolor=_rgba(color, 0.50),
+                alpha=None, linewidth=0.5, zorder=1.5,
+            ))
+
+        ax.errorbar(
+            st["mean_x"], st["mean_y"],
+            xerr=st["sd_x"], yerr=st["sd_y"],
+            fmt="none", ecolor=color, elinewidth=0.5,
+            capsize=1.2, capthick=0.5, alpha=0.85, zorder=3,
+        )
+        ax.plot(
+            [st["mean_x"]], [st["mean_y"]],
+            marker="+", color=color, markersize=3.0,
+            markeredgewidth=0.6, linestyle="none", zorder=3,
+        )
+        drawn += 1
+
+    if skipped:
+        _notify(
+            f"[layers] group_envelope={mode}: {skipped} group(s) with fewer than "
+            f"3 samples were skipped ({drawn} summarised)."
+        )
+
+
+def _draw_target_inset(
+    fig: Any,
+    ax: Any,
+    rows: list[dict[str, Any]],
+    config: dict[str, Any],
+    is_nature: bool,
+    fontsize_floor: float,
+) -> bool:
+    """Add a magnified panel around the target cluster. Returns True if drawn.
+
+    47 targets in the demo occupy 8.5 x 7.1 mm of the page, and the stars are
+    ~4 mm across, so 79% of the pairs overlap and no label can be read at print
+    size. This does not suppress anything (the labels all stay, per P2): it
+    gives them a panel about four times the linear scale, in the corner farthest
+    from the cluster so the main view stays unobstructed.
+    """
+    targets = [row for row in rows if row.get("is_target")]
+    if len(targets) < 2:
+        return False
+
+    xs = [float(r["PC1"]) for r in targets]
+    ys = [float(r["PC2"]) for r in targets]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    # A 30% margin is what turns "the targets" into "the targets and the
+    # reference samples they sit among", without letting a spread-out target set
+    # swallow the whole figure.
+    pad_x = max((x1 - x0) * 0.30, 1e-6)
+    pad_y = max((y1 - y0) * 0.30, 1e-6)
+    reg = (x0 - pad_x, x1 + pad_x, y0 - pad_y, y1 + pad_y)
+
+    pos = ax.get_position()
+    in_w, in_h = 0.46, 0.40
+    fig_w_in, fig_h_in = fig.get_size_inches()
+    panel_ratio = (in_w * pos.width * fig_w_in) / (in_h * pos.height * fig_h_in)
+
+    # Make the region isotropic *before* the panel exists, by widening the short
+    # axis about its centre — the same rule the main axes and app.js apply.
+    # Setting manual limits and then asking matplotlib for a fixed data aspect
+    # made it print "Ignoring fixed x limits to fulfill fixed data aspect",
+    # once per render, and quietly resize the panel's view anyway.
+    if config.get("pdf_equal_aspect", False) and panel_ratio > 0:
+        mid_x = (reg[0] + reg[1]) / 2.0
+        mid_y = (reg[2] + reg[3]) / 2.0
+        have = (reg[1] - reg[0]) / max(reg[3] - reg[2], 1e-12)
+        if have < panel_ratio:
+            half = (reg[3] - reg[2]) * panel_ratio / 2.0
+            reg = (mid_x - half, mid_x + half, reg[2], reg[3])
+        else:
+            half = (reg[1] - reg[0]) / panel_ratio / 2.0
+            reg = (reg[0], reg[1], mid_y - half, mid_y + half)
+
+    # Where the cluster sits inside the axes, in axes fraction.
+    xlim, ylim = ax.get_xlim(), ax.get_ylim()
+    span_x = xlim[1] - xlim[0]
+    span_y = ylim[1] - ylim[0]
+    cx = ((x0 + x1) / 2.0 - xlim[0]) / span_x if span_x else 0.5
+    cy = ((y0 + y1) / 2.0 - ylim[0]) / span_y if span_y else 0.5
+    m = 0.02  # gap between the panel and the plot frame, axes fraction
+
+    # The panel hides whatever is under it, so it goes where the fewest samples
+    # are rather than simply opposite the cluster: in the demo the target cluster
+    # sits mid-frame, which put a "far" corner straight over the Siberian cline.
+    best = None
+    for fx in (0, 1):
+        for fy in (0, 1):
+            xf0, xf1 = sorted((m if fx == 0 else 1.0 - m - in_w,
+                               m + in_w if fx == 0 else 1.0 - m))
+            yf0, yf1 = sorted((m if fy == 0 else 1.0 - m - in_h,
+                               m + in_h if fy == 0 else 1.0 - m))
+            dx0 = xlim[0] + xf0 * span_x
+            dx1 = xlim[0] + xf1 * span_x
+            dy0 = ylim[0] + yf0 * span_y
+            dy1 = ylim[0] + yf1 * span_y
+            covered = sum(
+                1 for r in rows
+                if dx0 <= float(r["PC1"]) <= dx1 and dy0 <= float(r["PC2"]) <= dy1
+            )
+            centre_dist = ((xf0 + xf1) / 2.0 - cx) ** 2 + ((yf0 + yf1) / 2.0 - cy) ** 2
+            key = (covered, -centre_dist)
+            if best is None or key < best[0]:
+                best = (key, fx, fy, covered)
+    _key, fx, fy, covered = best
+    if fx == 0:
+        left = pos.x0 + m * pos.width
+    else:
+        left = pos.x0 + (1.0 - m - in_w) * pos.width
+    if fy == 0:
+        bottom = pos.y0 + m * pos.height
+    else:
+        bottom = pos.y0 + (1.0 - m - in_h) * pos.height
+    _notify(
+        f"[layout] target_inset placed in the "
+        f"{'lower' if fy == 0 else 'upper'}-{'left' if fx == 0 else 'right'} corner; "
+        + (f"it still covers {covered} sample(s), the fewest of the four."
+           if covered else "it covers no sample at all.")
+    )
+    ax_in = fig.add_axes([left, bottom, in_w * pos.width, in_h * pos.height])
+    # Limits first: everything drawn after this is inside the panel, and
+    # adjust_text() needs the final view to keep the labels inside it.
+    ax_in.set_xlim(reg[0], reg[1])
+    ax_in.set_ylim(reg[2], reg[3])
+
+    inside = [
+        row for row in rows
+        if not row.get("is_target")
+        and reg[0] <= float(row["PC1"]) <= reg[1]
+        and reg[2] <= float(row["PC2"]) <= reg[3]
+    ]
+    point_size = float(config.get("point_size", 5.0))
+    bg_alpha = float(config.get("modern_background_alpha", 0.55))
+    for row in inside:
+        is_bg = bool(row.get("is_modern_background"))
+        color = row.get("group_color", "#B0B8C4")
+        if is_bg and is_nature:
+            color = _nature_modern_color(color)
+            alpha = bg_alpha * 0.6
+        else:
+            alpha = 0.45 if not is_nature else 0.5
+        ax_in.scatter(
+            [float(row["PC1"])], [float(row["PC2"])],
+            s=point_size * (2.2 if is_nature else 3.0),
+            c=color, alpha=alpha, marker="o", linewidths=0, zorder=2,
+        )
+
+    target_color = config.get("target_color", "#D81B60")
+    inset_target_s = (
+        point_size * 20.0 * float(config.get("target_size_multiplier", 1.8))
+    )
+    if is_nature:
+        inset_target_s *= 1.2
+    ax_in.scatter(
+        xs, ys,
+        s=inset_target_s,
+        c=target_color,
+        alpha=1.0,
+        marker=_marker_for(config.get("target_shape", "star")),
+        linewidths=0.5,
+        edgecolors=config.get("target_outline_color", "black"),
+        zorder=4,
+    )
+
+    label_font = max(5.0, fontsize_floor) if is_nature else 6.0
+    drawn_labels = 0
+    if config.get("inset_target_labels", True):
+        inset_labels = [
+            ax_in.text(
+                float(r["PC1"]), float(r["PC2"]),
+                r.get("target_label") or r["sample_id"],
+                fontsize=label_font, weight="bold",
+                color="#1a1a1a" if is_nature else "black",
+                ha="center", va="center", zorder=6, clip_on=True,
+                bbox=dict(
+                    boxstyle="round,pad=0.15,rounding_size=0.25",
+                    facecolor="white", edgecolor="none", alpha=0.6,
+                ),
+            )
+            for r in targets
+        ]
+        drawn_labels = len(inset_labels)
+        if HAS_ADJUSTTEXT:
+            # ensure_inside_axes is what keeps the panel from bleeding over the
+            # main figure: without it adjust_text flung the labels out of the
+            # small box, and text is not clipped by default, so the main view
+            # picked up a second copy of every target label.
+            _adjust_labels(
+                inset_labels, ax=ax_in, ensure_inside_axes=True,
+                arrowprops=dict(arrowstyle="-", color="#555555", lw=0.3),
+                force_text=0.8,
+            )
+
+    # Tick marks stay, the numbers do not: the panel's own scale printed beside
+    # it landed in the main axes' tick gutter and read as a second, contradictory
+    # axis. The magnification factor and the leader lines carry the context.
+    ax_in.tick_params(
+        direction="in", length=2.0, width=0.4,
+        labelbottom=False, labelleft=False,
+    )
+    for spine in ax_in.spines.values():
+        spine.set_visible(True)
+        spine.set_linewidth(0.5)
+        spine.set_color("#333333")
+    ax_in.grid(False)
+    ax_in.patch.set_facecolor("white")
+    ax_in.patch.set_alpha(1.0)
+    ax_in.set_zorder(20)
+
+    if drawn_labels:
+        # Say it out loud when the panel is asked to hold more type than it has
+        # room for: the labels stay, but the number is what the author needs to
+        # decide P2 (and it is not recoverable from the rendered figure alone).
+        box_pt = (in_w * pos.width * fig_w_in * 72.0) * (in_h * pos.height * fig_h_in * 72.0)
+        avg_chars = sum(len(str(r.get("target_label") or r["sample_id"])) for r in targets)
+        avg_chars /= max(len(targets), 1)
+        text_pt = drawn_labels * (avg_chars * 0.55 * label_font) * (label_font * 1.35)
+        if box_pt > 0 and text_pt / box_pt > 0.35:
+            _notify(
+                f"[layout] target_inset: {drawn_labels} labels need about "
+                f"{text_pt / box_pt:.0%} of the panel's area "
+                f"({avg_chars:.0f} characters at {label_font:.2f} pt). They are kept "
+                "and clamped inside the panel; set inset_target_labels: false to "
+                "magnify the points only."
+            )
+
+    from matplotlib.patches import ConnectionPatch, Rectangle
+
+    ax.add_patch(Rectangle(
+        (reg[0], reg[2]), reg[1] - reg[0], reg[3] - reg[2],
+        fill=False, edgecolor="#333333", linewidth=0.5,
+        linestyle=(0, (2.0, 1.5)), zorder=3.6,
+    ))
+    for src, dst in (
+        ((reg[0], reg[2]), (ax_in.get_xlim()[0], ax_in.get_ylim()[0])),
+        ((reg[1], reg[3]), (ax_in.get_xlim()[1], ax_in.get_ylim()[1])),
+    ):
+        ax_in.add_artist(ConnectionPatch(
+            xyA=src, xyB=dst, coordsA="data", coordsB="data",
+            axesA=ax, axesB=ax_in, color="#999999", linewidth=0.4,
+            linestyle=(0, (1.5, 1.5)), zorder=3.7,
+        ))
+
+    # How much bigger the panel is than the region it shows, in linear scale.
+    # Reported rather than drawn: the only places left for the text were inside
+    # the label pile, where "×3.4" read as one more garbled label.
+    dpi = float(fig.dpi)
+    (px0, _py0) = ax.transData.transform((reg[0], 0.0))
+    (px1, _py1) = ax.transData.transform((reg[1], 0.0))
+    region_pt = max((px1 - px0) * 72.0 / dpi, 1e-9)
+    panel_pt = in_w * pos.width * fig_w_in * 72.0
+    _notify(
+        f"[layout] target_inset: a {panel_pt:.0f} x "
+        f"{in_h * pos.height * fig_h_in * 72.0:.0f} pt panel magnifying a "
+        f"{region_pt:.0f} pt region of the main view (×{panel_pt / region_pt:.1f})."
+    )
+    return True
+
+
+# ─── Publication legend and page layout ──────────────────────────
 
 def build_publication_legend(
     rows: list[dict[str, Any]],
@@ -381,6 +812,8 @@ def generate_publication_pdf_matplotlib(
 
     style = str(config.get("pdf_style", "sci")).lower()
     is_nature = style == "nature"
+    # Nature sets a real floor below; the sci layout keeps absolute sizes.
+    label_font_floor = 0.0
 
     # Apply style-specific rcParams
     plt.rcParams.update(_NATURE_RCPARAMS if is_nature else _SCI_RCPARAMS)
@@ -441,6 +874,49 @@ def generate_publication_pdf_matplotlib(
             legend_width_pt / 72.0 + 2 * side_margin,
             2 * side_margin + y_gutter + 1.0,
         )
+
+        # Snap up to the smallest accepted width that still holds the measured
+        # legend. A 116.3 mm page is not a size an editor can place (Nature
+        # accepts 89/120/160/180 mm), and the only way to land on one is to
+        # round *up* — rounding to the nearest could drop below the width the
+        # legend text needs and overlap the columns.
+        tiers_mm = [
+            float(t)
+            for t in (config.get("pdf_nature_width_tiers") or ())
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0
+        ]
+        if tiers_mm:
+            need_mm = fig_width * 25.4
+            limit_mm = max_width * 25.4
+            fits = sorted(t for t in tiers_mm if t >= need_mm and t <= limit_mm)
+            if fits and abs(fits[0] - need_mm) > 0.05:
+                fig_width = fits[0] / 25.4
+                _notify(
+                    f"[layout] Page width snapped to {fits[0]:g} mm "
+                    f"(pdf_nature_width_tiers); the measured legend needed "
+                    f"{need_mm:.1f} mm."
+                )
+
+        # Typography floor: whatever the editor does with the page, no label
+        # may fall under 5 pt in print. A figure laid out at width W and
+        # reproduced at the requested column shrinks by W_column / W_page, so
+        # text drawn here must clear 5 pt divided by that factor. Capped at
+        # Nature's 8 pt figure-text ceiling — past that the key is telling you
+        # the width is wrong, and the notice below says so instead of setting
+        # 12 pt labels.
+        shrink = min(1.0, target_width / fig_width) if fig_width > 0 else 1.0
+        label_font_floor = min(8.0, 5.0 / shrink) if shrink > 0 else 8.0
+        for name, size in (("legend", legend_fontsize), ("tick", 7.5)):
+            if size * shrink < 5.0 - 1e-9:
+                _notify(
+                    f"[layout] {name} text is {size:g} pt on a "
+                    f"{fig_width * 25.4:.0f} mm page, i.e. "
+                    f"{size * shrink:.1f} pt once the figure is reduced to the "
+                    f"{target_width * 25.4:.0f} mm column — under the 5 pt "
+                    "floor. Keep this figure at its own width or raise "
+                    "pdf_nature_col_width."
+                )
+
         plot_side = fig_width - 2 * side_margin - y_gutter
 
         legend_height_abs = max(0.6, entries_per_col * entry_height + legend_pad)
@@ -479,6 +955,9 @@ def generate_publication_pdf_matplotlib(
             metrics.update({
                 "legend_columns": n_legend_cols,
                 "legend_entries": n_entries,
+                "figure_width_requested_mm": round(target_width * 25.4, 1),
+                "figure_width_snap_mm": round(fig_width * 25.4, 1),
+                "label_font_floor_pt": round(label_font_floor, 2),
             })
         if fig_width > max_width + 0.01:
             _notify(
@@ -535,11 +1014,31 @@ def generate_publication_pdf_matplotlib(
     if config.get("modern_background", False):
         _add_kde_to_axes(ax, rows, config)
 
+    # Group summary layer (envelope + centroid + SD bars), under the points
+    if str(config.get("group_envelope", "none") or "none").lower() != "none":
+        _add_group_envelopes(ax, rows, config)
+
     modern_rows = [row for row in rows if row["is_modern_background"] and not row["is_target"]]
     other_rows = [row for row in rows if not row["is_modern_background"] and not row["is_target"]]
     target_rows = [row for row in rows if row["is_target"]]
 
+    # One foreground marker area, resolved before the background layer is drawn
+    # so the background can be expressed as a ratio of it. matplotlib's `s` is
+    # an *area* in points squared, so a diameter ratio needs the square of the
+    # multiplier — the same thing the HTML (`_pointRadius`) and the SimplePDF
+    # draft already applied to a radius.
+    point_size_base = float(config.get("point_size", 5.0)) * 4.0
+    if is_nature:
+        point_size_base *= 0.75
+    background_size_ratio = float(config.get("modern_background_size_multiplier", 1.0))
+
     # ── Modern background ──────────────────────────────────────
+    # Background/centroid labels are collected here and de-overlapped together
+    # with the target labels in one adjust_text() call at the end of the
+    # function. Two separate calls could not see each other, which left 87
+    # measured cross-overlaps between 5 pt group names and 8 pt target names in
+    # demo_pca_plot.pdf.
+    background_label_objs: list[Any] = []
     if modern_rows:
         modern_groups_in_data = sorted(set(row["group"] for row in modern_rows))
         modern_alpha = float(config.get("modern_background_alpha", 0.55))
@@ -558,11 +1057,7 @@ def generate_publication_pdf_matplotlib(
             ax.scatter(
                 [row["PC1"] for row in mg_rows],
                 [row["PC2"] for row in mg_rows],
-                s=(
-                    float(config.get("point_size", 5.0))
-                    * 4.0
-                    * float(config.get("modern_background_size_multiplier", 0.75))
-                ),
+                s=point_size_base * background_size_ratio ** 2,
                 c=mg_color,
                 alpha=modern_alpha,
                 marker="o",
@@ -593,21 +1088,21 @@ def generate_publication_pdf_matplotlib(
                     continue
                 mean_pc1 = sum(float(r["PC1"]) for r in mg_rows) / len(mg_rows)
                 mean_pc2 = sum(float(r["PC2"]) for r in mg_rows) / len(mg_rows)
-                ax.text(
-                    mean_pc1, mean_pc2, mg,
-                    fontsize=5.5, color=label_colors.get(mg, "#555555"), alpha=0.92,
-                    weight="normal", ha="center", va="center",
-                    zorder=6,
+                background_label_objs.append(
+                    ax.text(
+                        mean_pc1, mean_pc2, mg,
+                        fontsize=max(5.5, label_font_floor),
+                        color=label_colors.get(mg, "#555555"), alpha=0.92,
+                        weight="normal", ha="center", va="center",
+                        # Below the target labels: a 5.5 pt group name must not
+                        # cover an 8 pt sample name.
+                        zorder=5,
+                    )
                 )
 
         # Modern population centroid labels (if enabled)
         label_mode = config.get("modern_label_mode", "none")
         if is_nature and label_mode == "population" and modern_rows:
-            if not HAS_ADJUSTTEXT:
-                _notify(
-                    "WARNING: modern_label_mode=population requires adjustText; "
-                    "labels may overlap. Install: pip install adjustText"
-                )
             # Compute centroids per modern population
             from collections import defaultdict as _dd
             pop_centroids: dict[str, dict[str, float]] = {}
@@ -619,29 +1114,20 @@ def generate_publication_pdf_matplotlib(
                 pop_centroids[pop]["sum_pc2"] += float(row["PC2"])
                 pop_centroids[pop]["n"] += 1
 
-            pop_label_objs = []
             for pop_name, data in sorted(pop_centroids.items()):
                 cx = data["sum_pc1"] / data["n"]
                 cy = data["sum_pc2"] / data["n"]
                 # Same reason as the group labels: the muted tint is too light
                 # to read as 5 pt text on paper.
-                pop_label_objs.append(
+                background_label_objs.append(
                     ax.text(
                         cx, cy, pop_name,
-                        fontsize=5.0, color=data["color"], alpha=0.9,
+                        fontsize=max(5.0, label_font_floor),
+                        color=data["color"], alpha=0.9,
                         weight="normal", ha="center", va="center",
-                        zorder=6,
+                        zorder=5,
                     )
                 )
-            if HAS_ADJUSTTEXT and pop_label_objs:
-                try:
-                    adjust_text(
-                        pop_label_objs, ax=ax,
-                        arrowprops=dict(arrowstyle="-", color="#888888", lw=0.25),
-                        force_text=0.8, force_points=0.3,
-                    )
-                except Exception:
-                    pass
     for pop in pop_order:
         subset = [row for row in other_rows if row["population"] == pop]
         if not subset:
@@ -653,10 +1139,11 @@ def generate_publication_pdf_matplotlib(
             else row["group_color"]
             for row in subset
         ]
-        point_size_base = float(config.get("point_size", 5.0)) * 4.0
-        # Nature: slightly smaller points, circles only (no population shapes)
-        if is_nature:
-            point_size_base *= 0.75
+        # Nature: circles only. The one exception is colour_by=population, where
+        # colour already encodes the population and shape is the only channel
+        # left to separate them — the interactive view gives those points
+        # distinct symbols, and the static figure was silently dropping them.
+        if is_nature and config.get("color_by") != "population":
             marker = "o"
         ax.scatter(
             [row["PC1"] for row in subset],
@@ -708,6 +1195,11 @@ def generate_publication_pdf_matplotlib(
                     "Nature's 8 pt figure text limit; drawing at 8 pt"
                 )
                 label_fontsize = 8.0
+            # The page may be wider than the column the figure is destined for,
+            # in which case the floor above lifts every label so it still reads
+            # at 5 pt after the editor scales the page down.
+            if is_nature and label_fontsize < label_font_floor:
+                label_fontsize = label_font_floor
             if len(target_rows) > 12:
                 _notify(
                     f"WARNING: {len(target_rows)} targets cannot be labelled legibly "
@@ -744,18 +1236,57 @@ def generate_publication_pdf_matplotlib(
                             # enough to erase them.
                             alpha=0.5,
                         ),
-                        zorder=5,
+                        zorder=6,
                     )
                 )
-            if HAS_ADJUSTTEXT:
-                arrow_lw = 0.3 if is_nature else 0.4
-                try:
-                    adjust_text(
-                        target_label_texts, ax=ax,
-                        arrowprops=dict(arrowstyle="-", color="#555555" if is_nature else "black", lw=arrow_lw),
-                    )
-                except Exception:
-                    pass  # adjust_text may fail on some inputs
+
+    # ── One de-overlap pass for every label on the figure ───────
+    # Targets come first in the list: adjust_text walks it in order, so the
+    # sample names claim their space before the 5 pt group names are pushed
+    # around them, and the zorder swap above keeps the same precedence if a
+    # pair still ends up touching.
+    all_labels = target_label_texts + background_label_objs
+    if all_labels:
+        if not HAS_ADJUSTTEXT:
+            _notify(
+                "WARNING: label de-overlap requires adjustText; labels may "
+                "overlap. Install: pip install adjustText"
+            )
+        else:
+            arrow_lw = 0.3 if is_nature else 0.4
+            _adjust_labels(
+                all_labels, ax=ax,
+                arrowprops=dict(
+                    arrowstyle="-",
+                    color="#555555" if is_nature else "black",
+                    lw=arrow_lw,
+                ),
+                force_text=0.8, force_points=0.3,
+            )
+
+    # ── Equal aspect ────────────────────────────────────────────
+    # The interactive figure has been isotropic since E14; the static one was
+    # not, so PC1:PC2 read 1.386x wider in the PDF than on screen and a cloud
+    # that is round in the browser is an ellipse on paper. `adjustable` is
+    # deliberately 'datalim': the axes box is already square and placed
+    # absolutely in the layout, so only the data limits may move — matplotlib
+    # widens the shorter axis about its centre and never crops, which is the
+    # same rule `_squareView()` applies in app.js.
+    if config.get("pdf_equal_aspect", False):
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.apply_aspect()
+
+    # ── Target magnifier ────────────────────────────────────────
+    if config.get("target_inset", False):
+        if not is_nature:
+            _notify(
+                "[layout] target_inset is only supported by the Nature layout; "
+                "the sci style places its axes with tight_layout, so no inset "
+                "was drawn."
+            )
+        elif _draw_target_inset(fig, ax, rows, config, is_nature, label_font_floor):
+            if metrics is not None:
+                metrics["target_inset"] = True
 
     # ── Axis labels ─────────────────────────────────────────────
     from smartpca_viz.parser import explained_variance_labels
@@ -859,6 +1390,22 @@ def generate_publication_pdf_matplotlib(
         metrics["figure_width_mm"] = float(round(w_in * 25.4, 1))
         metrics["figure_height_mm"] = float(round(h_in * 25.4, 1))
         metrics["raster_dpi"] = save_dpi
+        # Isotropy has to be checkable from the outside. transData returns pixel
+        # offsets at the figure's own dpi, so converting to points gives the cost
+        # of one PC unit per axis; the two are equal only when pdf_equal_aspect
+        # actually took effect.
+        try:
+            fig.canvas.draw()
+            dpi = float(fig.dpi)
+            (x0, y0) = ax.transData.transform((0.0, 0.0))
+            (x1, _y1) = ax.transData.transform((1.0, 0.0))
+            (_x2, y2) = ax.transData.transform((0.0, 1.0))
+            metrics["points_per_pc_unit"] = [
+                round((x1 - x0) * 72.0 / dpi, 4),
+                round((y2 - y0) * 72.0 / dpi, 4),
+            ]
+        except Exception:
+            pass
     if png_path is not None:
         fig.savefig(png_path, dpi=save_dpi, bbox_inches=tight,
                     facecolor="white", edgecolor="none")

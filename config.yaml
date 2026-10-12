@@ -13,7 +13,7 @@ modern_groups:
   - Tungusic
 modern_background_color: "#B0B8C4"
 modern_background_alpha: 0.45
-modern_background_size_multiplier: 2.5
+modern_background_size_multiplier: 0.9
 modern_background_show_legend: false
 color_by: group
 label_targets: false
@@ -26,3 +26,9 @@ point_size: 4.5
 target_label_fontsize: 7
 pdf_style: nature
 pdf_nature_col_width: 3.5
+group_envelope: ellipse95
+target_inset: true
+# The 47 target labels live in the inset now, at ~3.4x the main view's scale.
+# Delete this line to put them back on the main panel as well (they are drawn
+# twice otherwise); whether they should ever be drawn at all is P2, still yours.
+publication_target_label: false

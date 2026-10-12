@@ -797,3 +797,315 @@ class TestSciLegendDedup:
     def test_no_targets_means_no_target_block(self):
         texts = self._legend_texts([])
         assert "Target" not in texts
+
+
+class _LayerFixture:
+    """Shared scaffolding for the static-layer contracts (V1, V4-V7)."""
+
+    @pytest.fixture(autouse=True)
+    def _require_matplotlib(self):
+        from smartpca_viz.render_matplotlib import HAS_MATPLOTLIB
+
+        if not HAS_MATPLOTLIB:
+            pytest.skip("matplotlib is required")
+
+    @staticmethod
+    def _styles():
+        class Styles:
+            group_colors = {"Grp1": "#D81B60", "Grp2": "#4477AA", "Grp3": "#6699CC"}
+            population_symbols = {}
+        return Styles()
+
+    @staticmethod
+    def _rows():
+        # PC1 spans 1.0 and PC2 spans 1.5, so an anisotropic figure has to show
+        # it: with equal aspect both axes cost the same points per unit.
+        return [
+            {"sample_id": "S1", "population": "PopA", "group": "Grp1",
+             "PC1": 0.0, "PC2": 0.0, "is_target": True, "is_modern_background": False,
+             "group_color": "#D81B60", "target_label": "monk"},
+            {"sample_id": "S2", "population": "PopB", "group": "Grp2",
+             "PC1": 1.0, "PC2": 1.5, "is_target": False, "is_modern_background": False,
+             "group_color": "#4477AA", "target_label": ""},
+            {"sample_id": "S3", "population": "PopC", "group": "Grp3",
+             "PC1": 0.5, "PC2": -0.5, "is_target": False, "is_modern_background": True,
+             "group_color": "#6699CC", "target_label": ""},
+            {"sample_id": "S4", "population": "PopD", "group": "Grp3",
+             "PC1": 0.6, "PC2": -0.4, "is_target": False, "is_modern_background": True,
+             "group_color": "#6699CC", "target_label": ""},
+        ]
+
+    @staticmethod
+    def _render(tmp_path, name, overrides, rows=None):
+        from smartpca_viz.render_matplotlib import generate_publication_pdf_matplotlib
+
+        config = default_config()
+        config["pdf_style"] = "nature"
+        config["modern_background"] = True
+        config["modern_groups"] = ["Grp3"]
+        config["modern_label_mode"] = "none"
+        config["publication_output_svg"] = True
+        config.update(overrides)
+        metrics: dict = {}
+        path = tmp_path / f"{name}.pdf"
+        ok = generate_publication_pdf_matplotlib(
+            path, rows if rows is not None else _LayerFixture._rows(),
+            ["Grp1", "Grp2", "Grp3"], ["PopA", "PopB", "PopC", "PopD"],
+            _LayerFixture._styles(), [1.0, 0.5, 0.2], config, name,
+            metrics=metrics,
+        )
+        assert ok is True
+        return metrics, path.with_suffix(".svg").read_text()
+
+
+class TestEqualAspect(_LayerFixture):
+    """V6 / P15: one PC unit has to cost the same on both axes."""
+
+    def test_aspect_toggle_moves_the_scale(self, tmp_path):
+        metrics, _svg = self._render(tmp_path, "iso", {"pdf_equal_aspect": True})
+        sx, sy = metrics["points_per_pc_unit"]
+        assert sx == pytest.approx(sy, rel=1e-6), (sx, sy)
+
+    def test_without_the_toggle_the_axes_still_differ(self, tmp_path):
+        # The negative control: if this also came out equal, the assertion above
+        # would be measuring the layout rather than the switch.
+        metrics, _svg = self._render(tmp_path, "aniso", {"pdf_equal_aspect": False})
+        sx, sy = metrics["points_per_pc_unit"]
+        assert sx != pytest.approx(sy, rel=0.02), (sx, sy)
+
+    def test_nature_preset_turns_it_on(self):
+        from smartpca_viz.config import STYLE_PRESETS
+
+        assert STYLE_PRESETS["nature"]["pdf_equal_aspect"] is True
+        assert default_config()["pdf_equal_aspect"] is False
+
+
+class TestWidthTiers(_LayerFixture):
+    """V5 / P3: the page snaps up to a width an editor accepts, and type follows."""
+
+    def test_page_snaps_to_a_tier_and_the_floor_rises(self, tmp_path):
+        plain, _ = self._render(tmp_path, "free", {
+            "pdf_nature_width_tiers": [], "pdf_equal_aspect": True,
+        })
+        snapped, _ = self._render(tmp_path, "snap", {
+            "pdf_nature_width_tiers": [89, 120, 160, 180], "pdf_equal_aspect": True,
+        })
+        assert snapped["figure_width_mm"] in (89.0, 120.0, 160.0, 180.0), snapped
+        assert snapped["figure_width_mm"] >= plain["figure_width_mm"] - 0.05
+        assert snapped["label_font_floor_pt"] >= plain["label_font_floor_pt"]
+
+    def test_floor_stays_in_the_readable_band(self, tmp_path):
+        # A narrow requested column means a big shrink, so the floor should rise
+        # to keep 5 pt on print — but it is capped, or the labels would cover
+        # the plot.
+        metrics, _ = self._render(tmp_path, "narrow", {
+            "pdf_nature_col_width": 2.2, "pdf_equal_aspect": True,
+        })
+        assert 5.0 <= metrics["label_font_floor_pt"] <= 8.0, metrics
+
+    def test_empty_tier_list_is_not_an_error(self, tmp_path):
+        metrics, _ = self._render(tmp_path, "notier", {"pdf_nature_width_tiers": []})
+        assert metrics["figure_width_mm"] > 0
+
+
+class TestMarkerSizeSemantics(_LayerFixture):
+    """V1: the multiplier is a diameter ratio in every renderer."""
+
+    @staticmethod
+    def _radii(svg):
+        """colour -> {marker radius: how many points use it}, read from the SVG.
+
+        matplotlib scales a marker so its bounding box has area ``s``, so the
+        radius written into the ``<defs>`` path is ``sqrt(s) / 2``: a diameter,
+        not an area. That is what makes this the right place to check V1.
+        """
+        radii = {}
+        for m in re.finditer(r'<path id="(m[0-9a-f]+)"\s+d="([^"]*)"', svg):
+            nums = [abs(float(v)) for v in re.findall(r"-?\d+\.?\d*", m.group(2))]
+            radii[m.group(1)] = max(nums) if nums else 0.0
+        out: dict[str, dict[float, int]] = {}
+        for m in re.finditer(
+            r'<use xlink:href="#(m[0-9a-f]+)"[^>]*style="fill:\s*(#[0-9a-fA-F]{6})', svg
+        ):
+            colour = m.group(2).lower()
+            table = out.setdefault(colour, {})
+            key = round(radii.get(m.group(1), 0.0), 6)
+            table[key] = table.get(key, 0) + 1
+        return out
+
+    def _background_colour(self):
+        from smartpca_viz.render_matplotlib import _nature_modern_color
+
+        return _nature_modern_color("#6699CC").lower()
+
+    def test_multiplier_is_a_diameter_ratio(self, tmp_path):
+        bg = self._background_colour()
+        found = {}
+        for mult in (1.0, 2.0):
+            _metrics, svg = self._render(tmp_path, f"sz{mult}", {
+                "modern_background_size_multiplier": mult,
+                "publication_target_label": False,
+            })
+            sizes = self._radii(svg)[bg]
+            assert sum(sizes.values()) == 2, sizes  # the two background samples
+            found[mult] = next(iter(sizes))
+        ratio = found[2.0] / found[1.0]
+        # An area-ratio implementation would give sqrt(2); V1 settled on diameter.
+        assert ratio == pytest.approx(2.0, rel=0.02), ratio
+
+    def test_ratio_one_matches_the_foreground_diameter(self, tmp_path):
+        _metrics, svg = self._render(tmp_path, "sz1", {
+            "modern_background_size_multiplier": 1.0,
+            "publication_target_label": False,
+        })
+        found = self._radii(svg)
+        bg = next(iter(found[self._background_colour()]))
+        # Grp2's colour is shared by its point and its legend swatch, so the
+        # point is whichever of the two radii equals the background's.
+        assert any(abs(r - bg) <= 1e-6 for r in found["#4477aa"]), found["#4477aa"]
+
+    def test_app_js_reads_the_same_number_as_a_diameter(self):
+        """The HTML scales a radius, so the shared meaning has to be diameter."""
+        app = (Path(__file__).parent.parent / "templates" / "app.js").read_text()
+        assert "modern_background_size_multiplier" in app
+        block = app[app.index("_pointRadius"):]
+        head = block[:block.index("\n    }")]
+        assert "? ratio : 1" in head, head
+        assert "** 2" not in head and "* ratio * ratio" not in head, head
+
+
+class TestGroupEnvelopeMath:
+    """V7: the summary shapes are computed here, in pure Python."""
+
+    def test_hull_drops_interior_points(self):
+        from smartpca_viz.render_matplotlib import _convex_hull
+
+        pts = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0),
+               (1.0, 1.0), (2.0, 3.0), (3.0, 2.0)]
+        hull = _convex_hull(pts)
+        assert sorted(hull) == [(0.0, 0.0), (0.0, 4.0), (4.0, 0.0), (4.0, 4.0)]
+        # Andrew's chain returns the boundary in order, not shuffled.
+        assert hull == [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)] or \
+            hull == [(0.0, 0.0), (0.0, 4.0), (4.0, 4.0), (4.0, 0.0)]
+
+    def test_hull_needs_three_distinct_points(self):
+        from smartpca_viz.render_matplotlib import _convex_hull
+
+        assert len(_convex_hull([(0.0, 0.0), (1.0, 1.0)])) == 2
+        # Collinear: a hull would be a line segment, so nothing closed comes back.
+        assert len(_convex_hull([(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])) <= 2
+
+    def test_ellipse_of_a_collinear_cloud_is_thin(self):
+        from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
+
+        xs = [i / 10.0 for i in range(11)]
+        st = _group_stats(xs, [x * 2.0 for x in xs])
+        a, b, _theta = _ellipse_axes(st)
+        assert a > 0 and b == pytest.approx(0.0, abs=1e-9), (a, b)
+
+    def test_ellipse_of_an_isotropic_cloud_is_round(self):
+        import statistics
+
+        from smartpca_viz.render_matplotlib import (
+            CHISQ_95_TWO_DOF, _ellipse_axes, _group_stats,
+        )
+
+        xs = [1.0, -1.0, 0.0, 0.0]
+        ys = [0.0, 0.0, 1.0, -1.0]
+        st = _group_stats(xs, ys)
+        a, b, _theta = _ellipse_axes(st)
+        assert a == pytest.approx(b, rel=1e-9)
+        # 95% of a 2-D Gaussian is sqrt(chi2 with 2 dof) SDs out, not 1.96 SD,
+        # and the SD is the sample SD (n-1), not the population one.
+        sd = statistics.stdev(xs)
+        assert a == pytest.approx(sd * CHISQ_95_TWO_DOF ** 0.5, rel=1e-6), (a, sd)
+        assert CHISQ_95_TWO_DOF == pytest.approx(5.991464547107979)
+
+    def test_envelope_enum_is_validated(self):
+        config = default_config()
+        config["group_envelope"] = "circle"
+        assert any("group_envelope" in i for i in validate_config(config))
+        for good in ("none", "convex", "ellipse95"):
+            config["group_envelope"] = good
+            assert not any("group_envelope" in i for i in validate_config(config))
+
+    def test_tiers_must_be_positive_widths(self):
+        config = default_config()
+        for bad in (120, [0], [-89], ["120"]):
+            config["pdf_nature_width_tiers"] = bad
+            assert any("pdf_nature_width_tiers" in i for i in validate_config(config)), bad
+        config["pdf_nature_width_tiers"] = [89, 120]
+        assert not any("pdf_nature_width_tiers" in i for i in validate_config(config))
+
+
+class TestGroupEnvelopeLayer(_LayerFixture):
+    """V7: small groups must not produce a shape that asserts nothing."""
+
+    @staticmethod
+    def _cloud(group, color, n, spread=0.1):
+        rows = []
+        for i in range(n):
+            t = i / max(n - 1, 1)
+            rows.append({
+                "sample_id": f"{group}{i}", "population": f"{group}P{i}", "group": group,
+                "PC1": t + (spread if i % 2 else -spread),
+                "PC2": 1.0 - t,
+                "is_target": False, "is_modern_background": False,
+                "group_color": color, "target_label": "",
+            })
+        return rows
+
+    def test_groups_under_three_samples_are_skipped_loudly(self, tmp_path, capsys):
+        rows = self._cloud("Big", "#4477AA", 5) + self._cloud("Pair", "#D81B60", 2)
+        capsys.readouterr()
+        self._render(tmp_path, "env", {"group_envelope": "ellipse95"}, rows=rows)
+        err = capsys.readouterr().err
+        assert "group_envelope=ellipse95" in err, err
+        assert "1 group(s) with fewer than 3 samples were skipped" in err, err
+        assert "1 summarised" in err, err
+
+    def test_off_by_default_stays_silent(self, tmp_path, capsys):
+        rows = self._cloud("Big", "#4477AA", 5) + self._cloud("Pair", "#D81B60", 2)
+        capsys.readouterr()
+        self._render(tmp_path, "noenv", {"group_envelope": "none"}, rows=rows)
+        assert "group_envelope" not in capsys.readouterr().err
+
+
+class TestTargetInset(_LayerFixture):
+    """V4: the magnifier is opt-in, needs two targets, and never bleeds out."""
+
+    def _two_targets(self):
+        rows = self._rows()
+        rows.append({
+            "sample_id": "S5", "population": "PopA", "group": "Grp1",
+            "PC1": 0.2, "PC2": 0.3, "is_target": True, "is_modern_background": False,
+            "group_color": "#D81B60", "target_label": "brother",
+        })
+        return rows
+
+    def test_one_target_is_not_a_cluster(self, tmp_path, capsys):
+        capsys.readouterr()
+        metrics, _svg = self._render(tmp_path, "inset1", {"target_inset": True})
+        assert "target_inset" not in metrics
+        assert "target_inset" not in capsys.readouterr().err
+
+    def test_two_targets_draw_the_panel(self, tmp_path, capsys):
+        capsys.readouterr()
+        metrics, _svg = self._render(
+            tmp_path, "inset2", {"target_inset": True}, rows=self._two_targets()
+        )
+        assert metrics.get("target_inset") is True, metrics
+        err = capsys.readouterr().err
+        assert "corner" in err and "panel magnifying" in err, err
+
+    def test_inset_target_labels_switch_moves_the_labels_not_the_points(
+        self, tmp_path
+    ):
+        base = {"target_inset": True, "publication_target_label": True}
+        _m, on = self._render(tmp_path, "lab_on", base, rows=self._two_targets())
+        _m, off = self._render(
+            tmp_path, "lab_off", dict(base, inset_target_labels=False),
+            rows=self._two_targets(),
+        )
+        assert on.count(">monk<") == 2, "expected the label once per panel"
+        assert off.count(">monk<") == 1, "inset_target_labels: false still duplicated"

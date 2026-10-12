@@ -250,7 +250,7 @@ def generate_publication_pdf(
     for row in normal:
         if row["is_modern_background"]:
             c = config.get("modern_background_color", "#B8B8B8")
-            r = point_size * float(config.get("modern_background_size_multiplier", 0.75))
+            r = point_size * float(config.get("modern_background_size_multiplier", 1.0))
         else:
             c = row["group_color"]
             r = point_size

@@ -54,7 +54,11 @@ def default_config() -> dict[str, Any]:
         "ancient_groups": [],
         "modern_background_color": "#6699CC",
         "modern_background_alpha": 0.55,
-        "modern_background_size_multiplier": 3.0,
+        # Diameter ratio against the foreground points, in every renderer.
+        # It used to be a radius ratio in HTML and the SimplePDF draft but an
+        # area ratio in matplotlib, so the same number drew the background
+        # 1.73x wider in one file and 1.0x wider in another.
+        "modern_background_size_multiplier": 1.0,
         "modern_background_show_legend": False,
         "modern_background_labels": False,
         "html_use_webgl_threshold": 2000,
@@ -80,6 +84,23 @@ def default_config() -> dict[str, Any]:
         "pdf_nature_col_width": 3.5,
         "pdf_nature_max_width": 7.09,
         "pdf_nature_legend_max_rows": 8,
+        # Print one PC unit the same number of points on both axes. The
+        # interactive figure has done this since E14; off here means the static
+        # figure stretches whichever axis is shorter.
+        "pdf_equal_aspect": False,
+        # Page widths (mm) the figure snaps up to, so it can only ever be an
+        # accepted journal width. [] disables snapping.
+        "pdf_nature_width_tiers": [],
+        # Group summary layer: convex hull or 95% confidence ellipse per group,
+        # each with a centroid marker and +-1 SD bars on both axes.
+        "group_envelope": "none",
+        # Second panel magnifying the target cluster and its nearest samples.
+        "target_inset": False,
+        # Whether that panel also carries the target labels. They are never
+        # dropped from the figure, only moved: the main view keeps its own
+        # switch (publication_target_label), so with both on every label is
+        # drawn twice.
+        "inset_target_labels": True,
         # Density overlay
         "kde_shared_scale": True,
         "kde_grid_size": 400,
@@ -105,9 +126,18 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "label_targets": False,
         "modern_background_color": "#B0B8C4",
         "modern_background_alpha": 0.45,
-        "modern_background_size_multiplier": 2.5,
+        # The background cloud is meant to be read as context, not as the
+        # subject. 2.5 drew it 2.9x the area of the ancient points, so the
+        # layer that was deliberately faded was also the layer that caught the
+        # eye first. 0.9 puts the background just under the foreground diameter
+        # and leaves the separation to alpha and tint.
+        "modern_background_size_multiplier": 0.9,
         "modern_label_mode": "population",
         "publication_target_label": True,
+        # An isotropic page matches the interactive figure, and the width may
+        # only ever be one an editor accepts.
+        "pdf_equal_aspect": True,
+        "pdf_nature_width_tiers": [89, 120, 160, 180],
     },
     "sci": {},
 }
@@ -290,6 +320,7 @@ ENUMS: dict[str, set[Any]] = {
     "html_default_view": {"global", "targets"},
     "eigenvalue_source": {"auto", "eval", "evec"},
     "publication_legend": {"groups", "populations", "none"},
+    "group_envelope": {"none", "convex", "ellipse95"},
 }
 
 POSITIVE_NUMBERS = (
@@ -347,6 +378,21 @@ def validate_config(config: dict[str, Any]) -> list[str]:
             warnings.append(f"[config] {key} must be a number, got {value!r}")
         elif value <= 0:
             warnings.append(f"[config] {key} must be a positive number, got {value!r}")
+
+    tiers = config.get("pdf_nature_width_tiers")
+    if tiers is not None:
+        if not isinstance(tiers, list):
+            warnings.append(
+                "[config] pdf_nature_width_tiers should be a list of widths in mm, "
+                f"got {type(tiers).__name__}"
+            )
+        else:
+            for value in tiers:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                    warnings.append(
+                        f"[config] pdf_nature_width_tiers: {value!r} is not a "
+                        "positive width in mm"
+                    )
 
     for key in ALPHA_0_1:
         value = config.get(key)

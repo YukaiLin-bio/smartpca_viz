@@ -15,7 +15,7 @@ from smartpca_viz.parser import (
     build_grouped_population_legend,
     explained_variance_labels,
 )
-from smartpca_viz.exporter import CSV_COLUMNS
+from smartpca_viz.exporter import csv_columns
 
 # ─── Template path resolution ────────────────────────────────────
 
@@ -131,8 +131,9 @@ def generate_interactive_html(
     x_label, y_label = explained_variance_labels(eigvals)
 
     data = []
+    columns = csv_columns(rows)
     for idx, row in enumerate(rows):
-        item = {key: row[key] for key in CSV_COLUMNS}
+        item = {key: row[key] for key in columns}
         item.update(
             {
                 "idx": idx,

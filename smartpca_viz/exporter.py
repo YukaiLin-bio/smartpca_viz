@@ -25,6 +25,20 @@ CSV_COLUMNS = [
 RASTER_FORMATS = ("png", "tiff")
 
 
+def csv_columns(rows: list[dict[str, Any]]) -> list[str]:
+    """The merged-CSV columns for these rows: PC3 appears only when it travels.
+
+    ``*_merged_data.csv`` is a byte-for-byte determinism checkpoint for the
+    project, so the default eight columns must not grow unless ``view_3d`` put a
+    third axis in the rows (see ``parser._resolve_view_3d``).
+    """
+    if rows and "PC3" in rows[0]:
+        columns = list(CSV_COLUMNS)
+        columns.insert(columns.index("PC2") + 1, "PC3")
+        return columns
+    return list(CSV_COLUMNS)
+
+
 def raster_plot_paths(
     out_dir: Path, project: str, config: dict[str, Any]
 ) -> tuple[list[Path], list[str]]:
@@ -50,11 +64,12 @@ def raster_plot_paths(
 
 def write_merged_data(path: Path, rows: list[dict[str, Any]]) -> None:
     """Write merged PCA data as CSV."""
+    columns = csv_columns(rows)
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
+        writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for row in rows:
-            writer.writerow({key: row.get(key, "") for key in CSV_COLUMNS})
+            writer.writerow({key: row.get(key, "") for key in columns})
 
 
 def write_readme(

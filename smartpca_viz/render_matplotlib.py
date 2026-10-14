@@ -1597,3 +1597,144 @@ def add_population_legend_pages(
     draw_population_legend_axes(ax, rows, group_order, pop_order, styles, config)
     pdf_pages.savefig(fig)
     plt.close(fig)
+
+
+# ─── Three-view PC pair page (report PDF) ───────────────────────
+
+# Inches. The report embeds the triptych at this size, so it is a constant the
+# two modules share rather than a number written down twice.
+PC_PAIRSET_SIZE_IN = (7.2, 3.4)
+
+
+def generate_pc_pairset_png(
+    path: Path,
+    rows: list[dict[str, Any]],
+    pop_order: list[str],
+    eigvals: list[float],
+    config: dict[str, Any],
+) -> bool:
+    """Write a PC1/PC2 + PC1/PC3 + PC2/PC3 triptych as one PNG. Returns True if drawn.
+
+    The three panels are the cheap half of a 3D view: they let a reader check
+    whether a cluster that looks separated in PC1/PC2 is still separated once the
+    third axis enters, without needing the interactive page. Point styling copies
+    the main figure's rules (same colours, same alpha ladder, same Nature
+    circle-only convention) so the panels are comparable to it.
+
+    The 2D-only layers stay off here on purpose: a KDE, a convex hull, or a 95%
+    ellipse is defined in one plane, and drawing the PC1/PC2 version of them
+    under a PC2/PC3 panel would be a false statement.
+    """
+    if not HAS_MATPLOTLIB:
+        return False
+
+    from smartpca_viz.parser import explained_variance_label
+
+    style = str(config.get("pdf_style", "sci")).lower()
+    is_nature = style == "nature"
+    plt.rcParams.update(_NATURE_RCPARAMS if is_nature else _SCI_RCPARAMS)
+
+    pairs = [("PC1", "PC2"), ("PC1", "PC3"), ("PC2", "PC3")]
+    fig, panels = plt.subplots(1, 3, figsize=PC_PAIRSET_SIZE_IN, dpi=300)
+    fig.patch.set_facecolor("white")
+
+    point_size_base = float(config.get("point_size", 5.0)) * 4.0
+    if is_nature:
+        point_size_base *= 0.75
+    modern_alpha = float(config.get("modern_background_alpha", 0.55))
+    if is_nature:
+        modern_alpha *= 0.6
+    background_size = point_size_base * float(
+        config.get("modern_background_size_multiplier", 1.0)
+    ) ** 2
+    color_by_population = config.get("color_by") == "population"
+
+    modern_rows = [row for row in rows if row["is_modern_background"] and not row["is_target"]]
+    other_rows = [row for row in rows if not row["is_modern_background"] and not row["is_target"]]
+    target_rows = [row for row in rows if row["is_target"]]
+
+    for ax, (x_key, y_key) in zip(panels, pairs):
+        for group in sorted({row["group"] for row in modern_rows}):
+            subset = [row for row in modern_rows if row["group"] == group]
+            color = subset[0].get("group_color", "#B0B8C4")
+            if is_nature:
+                color = _nature_modern_color(color)
+            ax.scatter(
+                [row[x_key] for row in subset],
+                [row[y_key] for row in subset],
+                s=background_size,
+                c=color,
+                alpha=modern_alpha,
+                marker="o",
+                linewidths=0,
+                zorder=1,
+            )
+
+        for pop in pop_order:
+            subset = [row for row in other_rows if row["population"] == pop]
+            if not subset:
+                continue
+            marker = _marker_for(str(subset[0].get("symbol", "circle")))
+            if is_nature and not color_by_population:
+                # Same rule as the main figure: at print size a crowded cloud of
+                # distinct shapes reads as texture, not as identity.
+                marker = "o"
+            ax.scatter(
+                [row[x_key] for row in subset],
+                [row[y_key] for row in subset],
+                s=point_size_base,
+                c=[
+                    row.get("population_color") or row["group_color"]
+                    if color_by_population
+                    else row["group_color"]
+                    for row in subset
+                ],
+                alpha=0.85 if not is_nature else 0.82,
+                marker=marker,
+                linewidths=0.35 if not is_nature else 0.22,
+                edgecolors="white",
+                zorder=2,
+            )
+
+        if target_rows:
+            target_s = (
+                float(config.get("point_size", 5.0))
+                * 20.0
+                * float(config.get("target_size_multiplier", 1.8))
+            )
+            if is_nature:
+                target_s *= 1.2
+            ax.scatter(
+                [row[x_key] for row in target_rows],
+                [row[y_key] for row in target_rows],
+                s=target_s,
+                c=config.get("target_color", "#D81B60"),
+                alpha=1.0,
+                marker=_marker_for(str(config.get("target_shape", "star"))),
+                linewidths=0.9,
+                edgecolors=config.get("target_outline_color", "black"),
+                zorder=4,
+            )
+
+        ax.set_xlabel(
+            explained_variance_label(eigvals, int(x_key[2:]) - 1), fontsize=6.5
+        )
+        ax.set_ylabel(
+            explained_variance_label(eigvals, int(y_key[2:]) - 1), fontsize=6.5
+        )
+        ax.tick_params(labelsize=5.5)
+        # Isotropic, the same rule the main figure follows when
+        # pdf_equal_aspect is on: equal axes are what makes the three panels
+        # comparable to each other rather than three independently stretched
+        # projections.
+        ax.set_aspect("equal", adjustable="datalim")
+        for spine in ("top", "right"):
+            ax.spines[spine].set_visible(False)
+
+    fig.tight_layout(pad=0.6)
+    dpi = float(config.get("pdf_dpi", 600)) if is_nature else 300.0
+    try:
+        fig.savefig(path, dpi=dpi, bbox_inches="tight", facecolor="white", edgecolor="none")
+    finally:
+        plt.close(fig)
+    return True

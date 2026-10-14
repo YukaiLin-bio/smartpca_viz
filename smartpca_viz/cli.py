@@ -67,6 +67,11 @@ EXAMPLES
       --ancient-poplist ancient.poplist --project my_pca \\
       --config /tmp/nature.yaml
 
+  # Third axis: PC3 joins the merged CSV and the interactive payload, and the
+  # report PDF gains a PC1/PC2 + PC1/PC3 + PC2/PC3 page:
+  python3 -m smartpca_viz --evec smartpca.evec --meta poplist.txt \\
+      --project my_pca --view-3d
+
 OUTPUT
   *_pca_plot.pdf          Publication-grade PCA figure (Nature style)
   *_pca_interactive.html  Interactive SVG plot (zoom, hover, export)
@@ -120,6 +125,13 @@ AUTO-DETECTION
         type=int,
         help="Number of PC columns in evec (auto-detected from eigvals line if available)",
     )
+    parser.add_argument(
+        "--view-3d",
+        action="store_true",
+        help="Add the third axis: PC3 joins the merged CSV and the interactive payload, "
+        "and the report PDF gains a PC1/PC2 + PC1/PC3 + PC2/PC3 page. Needs an evec "
+        "with at least 3 PC columns",
+    )
     return parser.parse_args(argv)
 
 
@@ -142,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     # CLI overrides
     if args.modern_background:
         config["modern_background"] = True
+    if args.view_3d:
+        config["view_3d"] = True
     if args.modern_groups:
         config["modern_groups"] = [
             item.strip() for item in args.modern_groups.split(",") if item.strip()
@@ -345,6 +359,11 @@ def main(argv: list[str] | None = None) -> int:
         # clock, which places labels differently on a busy machine.  A number
         # here means the pass was bounded by iterations instead.
         "label_adjust_iter_budget": render_result.get("label_adjust_iter_budget"),
+        # What the figures actually got. *_config.yaml records what was asked
+        # for, so a view_3d run on a two-axis evec would read back as "true"
+        # while every figure stayed flat; this line is the one that says
+        # whether PC3 travelled.
+        "pc_axes_plotted": 3 if merged and "PC3" in merged[0] else 2,
         **eigenvalue_provenance,
     }
 

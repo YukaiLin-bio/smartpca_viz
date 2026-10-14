@@ -31,6 +31,10 @@ def default_config() -> dict[str, Any]:
         "target_outline_color": "#FF0000",
         "legend_order": "metadata",
         "html_default_view": "global",
+        # Third axis. Off means no PC3 anywhere: the merged CSV keeps its eight
+        # columns and the report keeps its page count, so a run that does not ask
+        # for 3D stays byte-for-byte what it was before this option existed.
+        "view_3d": False,
         "focus_targets_button": True,
         "enable_lasso": True,
         "enable_export_selected_csv": True,

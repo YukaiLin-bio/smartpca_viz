@@ -19,7 +19,9 @@ from smartpca_viz.parser import (
     build_grouped_population_legend,
 )
 from smartpca_viz.render_matplotlib import (
+    generate_pc_pairset_png,
     generate_publication_pdf_matplotlib,
+    PC_PAIRSET_SIZE_IN,
     HAS_MATPLOTLIB,
 )
 
@@ -453,6 +455,7 @@ def generate_report_pdf_reportlab(
         return False
 
     tmp_png = None
+    tmp_pairset = None
     tmp_pdf = path.with_name(f".{path.stem}_report_plot.tmp.pdf")
     try:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
@@ -550,6 +553,52 @@ def generate_report_pdf_reportlab(
                 )
             )
 
+        if rows and "PC3" in rows[0]:
+            # view_3d put a third axis in the data, so the report answers the
+            # question a flat figure cannot: does the separation survive PC3?
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
+                tmp_pairset = Path(handle.name)
+            pairset_ok = False
+            try:
+                pairset_ok = generate_pc_pairset_png(
+                    tmp_pairset, rows, pop_order, eigvals, config
+                )
+            except Exception as exc:  # a failed side page must not cost the report
+                print(
+                    f"WARNING: three-view PC page could not be drawn, skipped: {exc}",
+                    file=sys.stderr,
+                )
+            if pairset_ok and tmp_pairset.exists() and tmp_pairset.stat().st_size > 0:
+                story.append(PageBreak())
+                story.append(
+                    Paragraph("PC1 / PC2 / PC3 in three views", pdf_styles["Heading2"])
+                )
+                story.append(Spacer(1, 0.06 * inch))
+                pw = A4[0] - 72
+                ph = A4[1] - 72 - 1.2 * inch
+                box_w = PC_PAIRSET_SIZE_IN[0] * inch
+                box_h = PC_PAIRSET_SIZE_IN[1] * inch
+                fit = min(1.0, pw / box_w, ph / box_h)
+                story.append(
+                    Image(
+                        str(tmp_pairset),
+                        width=box_w * fit,
+                        height=box_h * fit,
+                        kind="proportional",
+                    )
+                )
+                story.append(Spacer(1, 0.06 * inch))
+                story.append(
+                    Paragraph(
+                        "Each panel keeps its own axes equal, so the panels are "
+                        "comparable to one another. The target samples are marked "
+                        "but not labelled here; the figure on the previous page "
+                        "carries the labels. Layers defined only in a plane (KDE "
+                        "density, group envelope, 95% ellipse) are not drawn.",
+                        pdf_styles["Normal"],
+                    )
+                )
+
         story.append(PageBreak())
         story.append(Paragraph("Group sample counts", pdf_styles["Heading2"]))
         group_counts = Counter(row["group"] for row in rows)
@@ -633,6 +682,11 @@ def generate_report_pdf_reportlab(
         if tmp_png and tmp_png.exists():
             try:
                 tmp_png.unlink()
+            except OSError:
+                pass
+        if tmp_pairset and tmp_pairset.exists():
+            try:
+                tmp_pairset.unlink()
             except OSError:
                 pass
         if tmp_pdf.exists():

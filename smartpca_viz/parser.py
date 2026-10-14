@@ -542,6 +542,43 @@ def parse_targets(
 # ─── Data merging ────────────────────────────────────────────────
 
 
+def _resolve_view_3d(
+    pca_rows: list[dict[str, Any]],
+    config: dict[str, Any],
+    warnings: list[str],
+) -> bool:
+    """Decide whether PC3 may travel into the outputs, appending any warning.
+
+    ``view_3d`` asks for a third axis; the evec decides whether one exists. The
+    answer is carried by the merged rows themselves (only they know), so a
+    degraded run writes the same eight columns as a default one instead of an
+    empty PC3. Non-finite PC3 values degrade too: they would place a point at
+    NaN in a WebGL scene, which is a crash rather than a warning.
+    """
+    if not config.get("view_3d", False) or not pca_rows:
+        return False
+
+    axes = max(
+        (int(key[2:]) for key in pca_rows[0] if key.startswith("PC") and key[2:].isdigit()),
+        default=0,
+    )
+    if "PC3" not in pca_rows[0]:
+        warnings.append(
+            f"[3d] view_3d is on but the evec carries {axes} PC column(s); a third "
+            "axis needs PC1-PC3, so every figure stays 2D and no PC3 column is written"
+        )
+        return False
+
+    bad = [row["sample_id"] for row in pca_rows if not math.isfinite(row["PC3"])]
+    if bad:
+        warnings.append(
+            f"[3d] view_3d is on but {len(bad)} sample(s) have a non-finite PC3 "
+            f"(first: {bad[0]!r}), so every figure stays 2D and no PC3 column is written"
+        )
+        return False
+    return True
+
+
 def merge_data(
     pca_rows: list[dict[str, Any]],
     metadata: dict[str, str] | None,
@@ -574,6 +611,7 @@ def merge_data(
     modern_background = bool(config.get("modern_background", False))
 
     merged: list[dict[str, Any]] = []
+    view_3d = _resolve_view_3d(pca_rows, config, warnings)
     for row in pca_rows:
         population = row["population"]
         group = metadata.get(population)
@@ -588,18 +626,23 @@ def merge_data(
         is_target = row["sample_id"] in target_map or metadata_target
         is_modern_background = modern_background and group in modern_groups and not is_target
 
-        merged.append(
+        out_row: dict[str, Any] = {
+            "sample_id": row["sample_id"],
+            "population": population,
+            "group": group,
+            "PC1": row["PC1"],
+            "PC2": row["PC2"],
+        }
+        if view_3d:
+            out_row["PC3"] = row["PC3"]
+        out_row.update(
             {
-                "sample_id": row["sample_id"],
-                "population": population,
-                "group": group,
-                "PC1": row["PC1"],
-                "PC2": row["PC2"],
                 "is_target": is_target,
                 "target_label": target_label,
                 "is_modern_background": is_modern_background,
             }
         )
+        merged.append(out_row)
 
     for population in sorted(missing_pops):
         warnings.append(
@@ -767,14 +810,22 @@ def bounds(rows: list[dict[str, Any]]) -> tuple[float, float, float, float]:
     return min_x - dx * 0.06, max_x + dx * 0.06, min_y - dy * 0.06, max_y + dy * 0.06
 
 
+def explained_variance_label(eigvals: list[float], index: int) -> str:
+    """Axis label for one PC (0-based), carrying the same denominator as the others.
+
+    Every axis in a figure must divide by the same total, or the percentages stop
+    being comparable — which is why this takes the set, not a single value.
+    """
+    total = sum(eigvals)
+    if index < len(eigvals) and total > 0:
+        return f"PC{index + 1} ({eigvals[index] / total * 100:.2f}%)"
+    return f"PC{index + 1}"
+
+
 def explained_variance_labels(eigvals: list[float]) -> tuple[str, str]:
     """Generate axis labels with variance percentages."""
     if len(eigvals) >= 2 and sum(eigvals) > 0:
-        total = sum(eigvals)
-        return (
-            f"PC1 ({eigvals[0] / total * 100:.2f}%)",
-            f"PC2 ({eigvals[1] / total * 100:.2f}%)",
-        )
+        return (explained_variance_label(eigvals, 0), explained_variance_label(eigvals, 1))
     return "PC1", "PC2"
 
 

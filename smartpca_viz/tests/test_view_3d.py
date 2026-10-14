@@ -4,13 +4,25 @@ The switch is the whole point of this file: a run that does not ask for 3D must
 produce what it produced before the option existed — same eight CSV columns, same
 payload keys, same report page count. So most of these tests assert absence, and
 only a few assert presence.
+
+The 3D view ships as two extra chunks (a vendored three.js and ``app3d.js``)
+appended to the page's script, so "absence" has a second meaning here: a page with
+no third axis must not carry the 3D code either. Its geometry — one scale across
+all three axes, alpha baked into the colour, the hit test under a perspective
+projection — is arithmetic, so it is extracted and run under node rather than
+scanned for strings.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -25,6 +37,9 @@ from smartpca_viz.parser import (
     parse_evec,
 )
 from smartpca_viz.render_matplotlib import HAS_MATPLOTLIB
+
+NODE = shutil.which("node")
+TEMPLATE_DIR = Path(__file__).parent.parent / "templates"
 
 
 def _rows(*pcs_per_line):
@@ -42,6 +57,33 @@ def _merged(config, pca_rows):
     metadata = {"pop0": "Ancient", "pop1": "Modern"}
     merged, warnings = merge_data(pca_rows, metadata, None, config)
     return merged, warnings
+
+
+def _interactive_page(tmp_path, name: str, want_3d: bool, axes: int = 3) -> str:
+    """The generated page for two samples with ``axes`` PCs each, as one string.
+
+    Returns the whole document, not just the payload: the claims worth making
+    about the 3D feature are about which chunks got inlined next to the data.
+    """
+    from smartpca_viz.parser import assign_styles, build_orders
+    from smartpca_viz.render_html import generate_interactive_html
+
+    config = default_config()
+    config["view_3d"] = want_3d
+    sample = [(0.1, 0.2, 0.7), (0.3, -0.4, 0.8)]
+    rows = [tuple(line[:axes]) for line in sample]
+    merged, _ = _merged(config, _rows(*rows))
+    groups, pops = build_orders(merged, ["pop0", "pop1"], ["Ancient", "Modern"])
+    styles, _ = assign_styles(merged, groups, pops, config)
+    out = tmp_path / name
+    generate_interactive_html(
+        out, merged, groups, pops, styles, [8.0, 2.0, 1.0], config, "t"
+    )
+    return out.read_text(encoding="utf-8")
+
+
+def _payload_line(doc: str) -> str:
+    return next(line for line in doc.splitlines() if line.startswith("const PAYLOAD = "))
 
 
 class TestSwitchDefaultsOff:
@@ -239,25 +281,7 @@ class TestThreeViewPage:
 
 class TestHtmlPayloadCarriesTheThirdAxis:
     def _page(self, tmp_path, name: str, want_3d: bool, axes: int = 3) -> str:
-        from smartpca_viz.parser import assign_styles, build_orders
-        from smartpca_viz.render_html import generate_interactive_html
-
-        config = default_config()
-        config["view_3d"] = want_3d
-        sample = [(0.1, 0.2, 0.7), (0.3, -0.4, 0.8)]
-        rows = [tuple(line[:axes]) for line in sample]
-        merged, _ = _merged(config, _rows(*rows))
-        groups, pops = build_orders(merged, ["pop0", "pop1"], ["Ancient", "Modern"])
-        styles, _ = assign_styles(merged, groups, pops, config)
-        out = tmp_path / name
-        generate_interactive_html(
-            out, merged, groups, pops, styles, [8.0, 2.0, 1.0], config, "t"
-        )
-        return next(
-            line
-            for line in out.read_text(encoding="utf-8").splitlines()
-            if line.startswith("const PAYLOAD = ")
-        )
+        return _payload_line(_interactive_page(tmp_path, name, want_3d, axes))
 
     def test_point_keys(self, tmp_path):
         assert '"PC3":' not in self._page(tmp_path, "off.html", False)
@@ -317,9 +341,358 @@ class TestEndToEnd:
         assert "0.7" in csv_text and "-0.2" in csv_text
         log = (out / "t_run.log").read_text(encoding="utf-8")
         assert "pc_axes_plotted: 3" in log
-        page = next(
-            line
-            for line in (out / "t_pca_interactive.html").read_text(encoding="utf-8").splitlines()
-            if line.startswith("const PAYLOAD = ")
-        )
+        page = _payload_line((out / "t_pca_interactive.html").read_text(encoding="utf-8"))
         assert '"PC3": 0.7' in page
+        # 0.9 / (1.5 + 1.2 + 0.9) from the evec header.
+        assert '"zLabel": "PC3 (25.00%)"' in page
+
+
+def _app3d_js() -> str:
+    return (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
+
+
+class TestThreeChunksShipOnlyWithPC3:
+    """Which chunks land in the page is decided by the delivered data.
+
+    A default run is byte-identical to the one from before this feature because
+    ``_script_body(False)`` is app.js and nothing else — that is what the
+    worktree comparison in the audit table claims, and this is the version of it
+    that runs on every commit.
+    """
+
+    def test_default_page_ships_no_3d_code(self, tmp_path):
+        doc = _interactive_page(tmp_path, "off.html", False)
+        for marker in ("THREE", "plot3d", "WebGLRenderer", "toggle3d", "zLabel"):
+            assert marker not in doc, f"{marker} reached a page that never asked for 3D"
+
+    def test_the_default_script_body_is_app_js_exactly(self):
+        from smartpca_viz.render_html import _script_body
+
+        assert _script_body(False) == (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+
+    def test_the_3d_page_inlines_both_chunks_after_app_js(self, tmp_path):
+        from smartpca_viz.render_html import THREE_SHA256, _script_body
+
+        body = _script_body(True)
+        app_js = (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+        three = (TEMPLATE_DIR / "three.min.js").read_text(encoding="utf-8")
+        app3d = _app3d_js()
+
+        assert body.startswith(app_js)  # the 3D scene reads rules off PCAPlot
+        assert three in body and app3d in body
+        # app3d gates on globalThis.THREE, so the library has to precede it.
+        assert body.index(three) < body.index(app3d)
+        assert body.endswith(app3d)
+        assert "/* Vendored three.js r147 (MIT). sha256 " + THREE_SHA256 + " */" in body
+        doc = _interactive_page(tmp_path, "on.html", True)
+        assert "WebGLRenderer" in doc and "plot3d" in doc
+
+    def test_a_page_without_the_axis_ships_the_page_without_the_code(self, tmp_path):
+        # Asked for 3D, got two PCs: blanking out the recorded request has to
+        # leave the document that never asked, byte for byte.  The gate is
+        # csv_columns, not config.view_3d, and this is the only place that claim
+        # is checked end to end.
+        off = _interactive_page(tmp_path, "off.html", False)
+        degraded = _interactive_page(tmp_path, "degraded.html", True, axes=2)
+        assert degraded == off.replace('"view_3d": false', '"view_3d": true')
+
+    def test_the_third_axis_label_shares_the_denominator(self, tmp_path):
+        line = _payload_line(_interactive_page(tmp_path, "on.html", True))
+        # 1 / (8 + 2 + 1): the same total the other two axes divide by.
+        assert '"xLabel": "PC1 (72.73%)"' in line
+        assert '"yLabel": "PC2 (18.18%)"' in line
+        assert '"zLabel": "PC3 (9.09%)"' in line
+
+
+class TestVendoredThreeBuild:
+    """The inlined library is a pinned, inert file, not whatever is in templates/."""
+
+    def test_the_build_on_disk_is_the_pinned_one(self):
+        from smartpca_viz.render_html import THREE_SHA256
+
+        raw = (TEMPLATE_DIR / "three.min.js").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == THREE_SHA256
+        assert len(raw) == 607_784
+        # The licence travels with the copy; a build without it is not the one
+        # that was vendored.
+        assert b"SPDX-License-Identifier: MIT" in raw[:400]
+
+    def test_it_is_safe_to_inline_in_a_script_element(self):
+        for name in ("three.min.js", "app3d.js"):
+            text = (TEMPLATE_DIR / name).read_text(encoding="utf-8")
+            assert "</script" not in text.lower(), name
+            assert "<!--" not in text, name
+            # U+2028/U+2029 terminate a string literal but not a JSON string, so
+            # one of them in a minified build would corrupt the page silently.
+            assert "\N{LINE SEPARATOR}" not in text, name
+            assert "\N{PARAGRAPH SEPARATOR}" not in text, name
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_three_chunks_stay_one_valid_script(self):
+        from smartpca_viz.render_html import _script_body
+
+        fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+        fd.write(_script_body(True))
+        fd.close()
+        try:
+            proc = subprocess.run(  # type: ignore[unused-variable]
+                [NODE, "--check", fd.name], capture_output=True, text=True, timeout=60
+            )
+            assert proc.returncode == 0, proc.stderr
+        finally:
+            Path(fd.name).unlink(missing_ok=True)
+
+
+# The corners measured on the real monk run: there PC3 (0.3859) is the widest
+# axis, so PC1 fills 47.8% of the cube.  Kept as a fixture because the narrow
+# case is the one an isotropy bug would hide in.
+_MONK_LIKE = [
+    {"PC1": -0.0785, "PC2": -0.0768, "PC3": -0.2731},
+    {"PC1": 0.106, "PC2": 0.1501, "PC3": 0.1128},
+    {"PC1": 0.0, "PC2": 0.05, "PC3": -0.1},
+]
+_PC1_WIDEST = [
+    {"PC1": -2.0, "PC2": 0.0, "PC3": 0.0},
+    {"PC1": 2.0, "PC2": 1.0, "PC3": -0.25},
+]
+
+
+def _pure_3d_chunk() -> str:
+    """The arithmetic part of app3d.js: ``AXES`` plus dataBox … pickPoint.
+
+    Sliced between two declarations instead of matched by braces: what lies
+    between them is one ``var`` and five ``function``s that touch neither the DOM
+    nor a renderer, so it runs headless as it stands.  Everything after
+    isBackgroundPoint reads the live PCAPlot instance and cannot.
+    """
+    js = _app3d_js()
+    axes = js.index("var AXES = [")
+    return (
+        js[axes: js.index(";", axes) + 1]
+        + "\n"
+        + js[js.index("function dataBox"): js.index("function isBackgroundPoint")]
+    )
+
+
+def _run_node(source: str, *argv: str) -> dict:
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(source)
+    fd.close()
+    try:
+        proc = subprocess.run(  # type: ignore[list-item]
+            [NODE, fd.name, *argv], capture_output=True, text=True, timeout=30
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+_BOX_HARNESS = "\n".join(
+    [
+        _pure_3d_chunk(),
+        "var points = JSON.parse(process.argv[2]);",
+        "var b = dataBox(points);",
+        "var wlo = worldOf({PC1: b.lo[0], PC2: b.lo[1], PC3: b.lo[2]}, b, [0, 0, 0]);",
+        "var whi = worldOf({PC1: b.hi[0], PC2: b.hi[1], PC3: b.hi[2]}, b, [0, 0, 0]);",
+        "var wmid = worldOf({PC1: b.mid[0], PC2: b.mid[1], PC3: b.mid[2]}, b, [0, 0, 0]);",
+        "process.stdout.write(JSON.stringify({",
+        "  box: b,",
+        "  wlo: wlo, whi: whi, wmid: wmid,",
+        "  extent: [whi[0] - wlo[0], whi[1] - wlo[1], whi[2] - wlo[2]],",
+        "  dataExtent: [b.hi[0] - b.lo[0], b.hi[1] - b.lo[1], b.hi[2] - b.lo[2]],",
+        "  mix: [mixToWhite('#000000', 1), mixToWhite('#000000', 0),",
+        "        mixToWhite('#000000', 0.5), mixToWhite('#3b4652', 0.12),",
+        "        mixToWhite('#ffffff', 0.4), mixToWhite('#2f7bb6', 0.92),",
+        "        mixToWhite('#000000', 3), mixToWhite('#000000', -2),",
+        "        mixToWhite('rgb(1,2,3)', 0.5)]",
+        "}));",
+    ]
+)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestThreeViewGeometryUnderNode:
+    """One scale for all three axes, and alpha baked into the colour.
+
+    ``span = max(range)`` is the 1:1 rule of the flat figure extended into the
+    third axis; a per-axis normalisation would look plausible in every screenshot
+    and would be a lie about the data, so it is checked as arithmetic.
+    """
+
+    def _box(self, points):
+        return _run_node(_BOX_HARNESS, json.dumps(points))
+
+    @pytest.mark.parametrize("points", [_MONK_LIKE, _PC1_WIDEST], ids=["PC3 widest", "PC1 widest"])
+    def test_the_widest_axis_fills_the_cube(self, points):
+        out = self._box(points)
+        span = max(out["dataExtent"])
+        assert out["box"]["span"] == pytest.approx(span, abs=1e-12)
+        assert max(out["extent"]) == pytest.approx(2.0, abs=1e-12)
+
+    @pytest.mark.parametrize("points", [_MONK_LIKE, _PC1_WIDEST], ids=["PC3 widest", "PC1 widest"])
+    def test_a_unit_of_pc3_is_as_long_as_a_unit_of_pc1(self, points):
+        out = self._box(points)
+        span = max(out["dataExtent"])
+        # The same k = 2 / span on every axis, so the world ratio is the data
+        # ratio and nothing was normalised away.
+        assert out["extent"] == pytest.approx(
+            [d * 2 / span for d in out["dataExtent"]], abs=1e-12
+        )
+        assert out["wlo"] == pytest.approx([-w for w in out["whi"]], abs=1e-12)
+        assert out["wmid"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+
+    def test_a_cloud_with_no_extent_still_has_a_scale(self):
+        # Every sample at one point: span would be 0 and k would be Infinity,
+        # which is why dataBox substitutes 1.
+        out = self._box([_MONK_LIKE[0], _MONK_LIKE[0]])
+        assert out["box"]["span"] == 1
+        assert out["extent"] == [0.0, 0.0, 0.0]
+        assert out["wmid"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+
+    def test_alpha_is_baked_into_the_colour(self):
+        """Composited against the white page, not set as material opacity.
+
+        The values are what a browser paints for ``rgba(c, alpha)`` over white;
+        the background points get the same colour they have in the 2D figure, and
+        the cloud can stay in the opaque depth queue.
+        """
+        assert self._box(_MONK_LIKE)["mix"] == [
+            "#000000",  # alpha 1 keeps the colour
+            "#ffffff",  # alpha 0 is the page
+            "#808080",  # half of black against white
+            "#e7e9ea",  # the label grey, dimmed as an isolated point
+            "#ffffff",  # white stays white at any alpha
+            "#4086bc",  # a group colour at the background alpha
+            "#000000",  # alpha clamped from 3
+            "#ffffff",  # alpha clamped from -2
+            "#999999",  # not a hex triple: a visible placeholder, not a crash
+        ]
+
+
+# three r147 Vector3, element-for-element: the matrix is column-major and the
+# perspective divide happens inside applyMatrix4, which is the whole reason the
+# hit test reads clip.x/clip.y with no w left over.
+_THREE_STUB = "\n".join(
+    [
+        "var THREE = { Vector3: function (x, y, z) {",
+        "  this.x = x || 0; this.y = y || 0; this.z = z || 0;",
+        "} };",
+        "THREE.Vector3.prototype.set = function (x, y, z) {",
+        "  this.x = x; this.y = y; this.z = z; return this;",
+        "};",
+        "THREE.Vector3.prototype.copy = function (v) {",
+        "  this.x = v.x; this.y = v.y; this.z = v.z; return this;",
+        "};",
+        "THREE.Vector3.prototype.applyMatrix4 = function (m) {",
+        "  var x = this.x, y = this.y, z = this.z, e = m.elements;",
+        "  var w = e[3] * x + e[7] * y + e[11] * z + e[15];",
+        "  this.x = (e[0] * x + e[4] * y + e[8] * z + e[12]) / w;",
+        "  this.y = (e[1] * x + e[5] * y + e[9] * z + e[13]) / w;",
+        "  this.z = (e[2] * x + e[6] * y + e[10] * z + e[14]) / w;",
+        "  return this;",
+        "};",
+    ]
+)
+
+# The scene's camera, restated: fov 50, near 0.02, far 50, dist 3.4 — and a host
+# that is not square, so a hard-coded aspect = 1 could not pass.
+_PICK_HARNESS = "\n".join(
+    [
+        _THREE_STUB,
+        _pure_3d_chunk(),
+        "var DIST = 3.4, FOV = 50, NEAR = 0.02, FAR = 50, W = 1000, H = 800;",
+        "function persp(fovDeg, aspect, near, far) {",
+        "  var f = 1 / Math.tan(fovDeg * Math.PI / 360), ni = 1 / (near - far);",
+        "  return [f / aspect, 0, 0, 0, 0, f, 0, 0,",
+        "          0, 0, (far + near) * ni, -1, 0, 0, 2 * far * near * ni, 0];",
+        "}",
+        "var viewM = { elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,",
+        "                           0, 0, -DIST, 1] };",
+        "var projM = { elements: persp(FOV, W / H, NEAR, FAR) };",
+        "function project(p) {",
+        "  var clip = new THREE.Vector3(p.x, p.y, p.z)",
+        "    .applyMatrix4(viewM).applyMatrix4(projM);",
+        "  return [(clip.x * 0.5 + 0.5) * W, (0.5 - clip.y * 0.5) * H];",
+        "}",
+        # A at the cube centre, B one unit along PC1, C behind the camera plane.
+        "var A = { idx: 0, x: 0, y: 0, z: 0, r: 6 };",
+        "var B = { idx: 1, x: 1, y: 0, z: 0, r: 6 };",
+        "var C = { idx: 2, x: 0, y: 0, z: DIST + 0.5, r: 6 };",
+        # Two points on the same ray from the eye: identical screen position,
+        # different depth. The near one is at z = 1.4, the far one at -0.6.
+        "var NEAR_T = { idx: 3, x: 0.4, y: 0, z: 1.4, r: 6 };",
+        "var FAR_T = { idx: 4, x: 0.8, y: 0, z: -0.6, r: 6 };",
+        "var bs = project(B), ts = project(NEAR_T);",
+        "process.stdout.write(JSON.stringify({",
+        "  centre: project(A), b: bs, tie: ts, farTie: project(FAR_T),",
+        "  hitCentre: pickPoint([A, B, C], viewM, projM, 500, 400, W, H),",
+        "  hitB: pickPoint([A, B, C], viewM, projM, bs[0], bs[1], W, H),",
+        "  hitBPlus8: pickPoint([A, B, C], viewM, projM, bs[0] + 8, bs[1], W, H),",
+        "  hitBPlus11: pickPoint([A, B, C], viewM, projM, bs[0] + 11, bs[1], W, H),",
+        "  hitEmpty: pickPoint([], viewM, projM, 500, 400, W, H),",
+        "  hitNowhere: pickPoint([A, B, C], viewM, projM, 5, 5, W, H),",
+        "  tieNearFirst: pickPoint([NEAR_T, FAR_T], viewM, projM, ts[0], ts[1], W, H),",
+        "  tieFarFirst: pickPoint([FAR_T, NEAR_T], viewM, projM, ts[0], ts[1], W, H)",
+        "}));",
+    ]
+)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestThreeHitTestUnderNode:
+    """The hover/click hit test, run against a projection checked by hand.
+
+    Done by projecting the drawn points instead of raycasting, so there is no
+    threshold to tune against the marker size — and, unlike a screenshot, this
+    fails on the bug it was written for: dividing by clip a second time makes
+    every screen position NaN and the cloud stops answering hovers.
+    """
+
+    def _pick(self):
+        return _run_node(_PICK_HARNESS)
+
+    def test_the_projection_matches_the_closed_form(self):
+        import math
+
+        out = self._pick()
+        # f = 1 / tan(fov / 2): a point one unit along PC1 sits at
+        # ndc.x = f / (aspect * dist), so its screen x is W * (0.5 + ndc.x / 2).
+        f = 1 / math.tan(math.radians(25))
+        expected = 1000 * (0.5 + 0.5 * f / (1.25 * 3.4))
+        assert out["b"][0] == pytest.approx(expected, abs=1e-9)
+        assert out["b"][1] == pytest.approx(400, abs=1e-12)
+        # The centre of the cube is dead centre on any camera looking at it.
+        assert out["centre"] == [500, 400]
+
+    def test_a_query_at_a_projected_point_hits_it(self):
+        out = self._pick()
+        assert out["hitCentre"] == 0
+        assert out["hitB"] == 1
+        assert out["hitNowhere"] == -1
+        assert out["hitEmpty"] == -1
+
+    def test_a_point_behind_the_camera_cannot_be_hit(self):
+        # C projects to the exact centre too (its divide flips), so without the
+        # depth guard it would tie with A and win on being nearer the eye.
+        assert self._pick()["hitCentre"] == 0
+
+    def test_the_tolerance_is_the_marker_radius_plus_three(self):
+        out = self._pick()
+        assert out["hitBPlus8"] == 1  # r = 6, so 9 px of slop
+        assert out["hitBPlus11"] == -1
+
+    def test_the_near_point_wins_a_tie_whatever_the_draw_order(self):
+        out = self._pick()
+        assert out["tie"] == pytest.approx(out["farTie"], abs=1e-12)
+        assert out["tieNearFirst"] == 0  # NEAR_T, listed first
+        assert out["tieFarFirst"] == 1  # the same point, listed second
+
+    def test_neither_projection_path_divides_by_w_twice(self):
+        js = _app3d_js()
+        # screenOf needs a live camera, so the arithmetic above cannot reach it;
+        # pickPoint is guarded by that arithmetic, and this scan covers its twin.
+        start = js.index("function screenOf(")
+        body = js[start: js.index("function hover(", start)]
+        assert "applyMatrix4(camera.projectionMatrix)" in body
+        assert "clip.w" not in js

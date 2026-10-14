@@ -13,6 +13,7 @@ from typing import Any
 from smartpca_viz.parser import (
     build_shape_legend,
     build_grouped_population_legend,
+    explained_variance_label,
     explained_variance_labels,
 )
 from smartpca_viz.exporter import csv_columns
@@ -20,6 +21,16 @@ from smartpca_viz.exporter import csv_columns
 # ─── Template path resolution ────────────────────────────────────
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
+
+# The 3D view is two extra chunks (three.min.js, app3d.js), appended only to a
+# page whose points actually carry PC3.  A default run therefore gets the
+# byte-identical document it got before this feature existed: the third axis
+# costs nothing on a page that has no third axis.
+
+# Pinned so a swapped vendored build fails a test instead of quietly shipping a
+# different library in every generated page. Checked by test_view_3d, not at
+# import time — hashing 608 KB on every run is not worth it.
+THREE_SHA256 = "f34446bf875b5fb0dcd93819ffe1d9e182d46634ee855f5d904c6c4ac7cdbc95"
 
 # ─── Try Jinja2 template engine ──────────────────────────────────
 
@@ -62,18 +73,47 @@ def _render_with_jinja2(
     )
 
 
-def _render_with_string_template(payload_json: str) -> str:
+def _render_with_string_template(payload_json: str, js_content: str) -> str:
     """Render HTML using string.Template (stdlib fallback)."""
     css = _read_template("styles.css")
-    js = _read_template("app.js")
     html = _read_template("base.html")
     html = html.replace("{{ payload_json }}", payload_json)
     html = html.replace("{{ css_content }}", css)
-    html = html.replace("{{ js_content }}", js)
+    html = html.replace("{{ js_content }}", js_content)
     return html
 
 
-def _render_html_template(payload_json: str) -> str:
+def _script_body(with_3d: bool) -> str:
+    """Build the body of the page's single <script> element from templates/.
+
+    app.js always comes first because the 3D scene reads its colours, sizes and
+    visibility rules off the live PCAPlot instance.  three.min.js is a UMD build
+    that only assigns to globalThis, so it is safe in the same execution unit;
+    its own file already carries the MIT notice, and the pin below says which
+    build was vendored.
+    """
+    js = _read_template("app.js")
+    if not with_3d:
+        return js
+    three = _read_template("three.min.js")
+    app3d = _read_template("app3d.js")
+    if "</script" in three.lower() or "<!--" in three:
+        # Would close the element early and execute the rest as markup.  Checked
+        # rather than assumed: the file is vendored, and a silent rebuild is the
+        # failure mode this guards.
+        raise ValueError("templates/three.min.js is not safe to inline in a <script> element")
+    return (
+        js
+        + "\n/* Vendored three.js r147 (MIT). sha256 "
+        + THREE_SHA256
+        + " */\n"
+        + three
+        + "\n"
+        + app3d
+    )
+
+
+def _render_html_template(payload_json: str, with_3d: bool = False) -> str:
     """Render the complete HTML document from templates/.
 
     Priority: Jinja2 when installed, otherwise the stdlib placeholder swap. Both
@@ -82,16 +122,17 @@ def _render_html_template(payload_json: str) -> str:
     is worse than failing the run.
     """
     try:
+        js = _script_body(with_3d)
         if HAS_JINJA2:
             css = _read_template("styles.css")
-            js = _read_template("app.js")
             return _render_with_jinja2(payload_json, css, js)
-        return _render_with_string_template(payload_json)
+        return _render_with_string_template(payload_json, js)
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"{exc}. The interactive HTML requires smartpca_viz/templates/"
-            " (base.html, app.js, styles.css); reinstall the package or point"
-            " TEMPLATE_DIR at a complete copy."
+            " (base.html, app.js, styles.css"
+            + (", three.min.js, app3d.js" if with_3d else "")
+            + "); reinstall the package or point TEMPLATE_DIR at a complete copy."
         ) from exc
 
 
@@ -132,6 +173,11 @@ def generate_interactive_html(
 
     data = []
     columns = csv_columns(rows)
+    # csv_columns is the single source of "did the third axis actually survive
+    # the degradation check", so the page that asks for 3D but cannot get it
+    # ships exactly the page that never asked: no PC3 key, no three.js, no 3D
+    # scene code.
+    with_3d = "PC3" in columns
     for idx, row in enumerate(rows):
         item = {key: row[key] for key in columns}
         item.update(
@@ -159,6 +205,10 @@ def generate_interactive_html(
         "config": config,
         "xLabel": x_label,
         "yLabel": y_label,
+        # The 3D scene has to name its third axis with the same Σ denominator the
+        # other two labels use, and the eigenvalues themselves do not travel in
+        # the payload.  Absent on a 2D page, which is what keeps those bytes flat.
+        **({"zLabel": explained_variance_label(eigvals, 2)} if with_3d else {}),
         "kdeImage": kde_image,
         # What the exported raster is meant to be printed at.  The Nature
         # renderer snaps the figure to a width tier, so this is almost never the
@@ -168,7 +218,7 @@ def generate_interactive_html(
     }
 
     payload_json = _json_for_script(payload)
-    doc = _render_html_template(payload_json)
+    doc = _render_html_template(payload_json, with_3d)
     path.write_text(doc, encoding="utf-8")
 
 

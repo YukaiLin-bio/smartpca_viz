@@ -462,6 +462,71 @@
     render();
   };
 
+  /* Three outlets of the flat page were written before a third axis existed, so
+     they stop at PC2. All three are patched here rather than in app.js because
+     this file is only inlined when PC3 actually travels — a 2D-only page keeps
+     its current bytes either way. */
+
+  var baseTooltip = plot._showTooltip.bind(plot);
+  plot._showTooltip = function (p, clientX, clientY) {
+    baseTooltip(p, clientX, clientY);
+    if (p.PC3 === undefined) return;
+    plot.tip.insertAdjacentHTML('beforeend',
+      '<div class="tipRow"><span>PC3</span><em>' + (+p.PC3).toFixed(5) + '</em></div>');
+    // app.js placed the chip for its own height; the extra row can push it past
+    // the bottom edge, so clamp vertically and leave the horizontal choice alone.
+    var host = plot.tip.parentNode.getBoundingClientRect();
+    var top = parseFloat(plot.tip.style.top);
+    var h = plot.tip.offsetHeight;
+    if (top + h > host.height - 4) {
+      plot.tip.style.top = Math.max(2, host.height - 4 - h) + 'px';
+    }
+  };
+
+  var baseUpdateSelected = plot._updateSelected.bind(plot);
+  plot._updateSelected = function () {
+    baseUpdateSelected();
+    if (!plot.p.points.length || plot.p.points[0].PC3 === undefined) return;
+    // The sidebar list is the same selection the export writes, in the same
+    // column order, so a reader can paste it next to the CSV.
+    var lines = [];
+    plot.state.selected.forEach(function (i) {
+      var p = plot.p.points[i];
+      lines.push(p.sample_id + '\t' + p.population + '\t' + p.group
+        + '\t' + p.PC1 + '\t' + p.PC2 + '\t' + p.PC3);
+    });
+    document.getElementById('selected').textContent = lines.join('\n');
+  };
+
+  var csvBtn = document.getElementById('exportSelected');
+  if (csvBtn && plot.p.points.length && plot.p.points[0].PC3 !== undefined) {
+    // app.js hardcodes the five-column header and its download() is private to
+    // that module, so the whole handler is replaced.  `csvBtn`, not `exportBtn`:
+    // that name already belongs to the 3D PNG button above.
+    csvBtn.onclick = plot._safe(function () {
+      var rows = [];
+      plot.state.selected.forEach(function (i) {
+        rows.push(plot.p.points[i]);
+      });
+      var csv = 'sample_id,population,group,PC1,PC2,PC3\n'
+        + rows.map(function (p) {
+            return [p.sample_id, p.population, p.group, p.PC1, p.PC2, p.PC3]
+              .map(function (v) {
+                return '"' + String(v).replaceAll('"', '""') + '"';
+              }).join(',');
+          }).join('\n');
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+      a.download = plot.p.project + '_selected.csv';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        URL.revokeObjectURL(a.href);
+        a.remove();
+      }, 400);
+    });
+  }
+
   /* ────────────────────────────────────────────────────────────────
      Mode switch
      ──────────────────────────────────────────────────────────────── */

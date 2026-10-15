@@ -78,6 +78,7 @@ def write_readme(
     command: str,
     config: dict[str, Any],
     output_files: list[Path],
+    third_axis: bool = False,
 ) -> None:
     """Write README text file documenting the run."""
     lines = [
@@ -141,6 +142,26 @@ def write_readme(
             "package is reported on stderr at the moment it would have been used.",
         ]
     )
+    if third_axis:
+        # The bundle's identity lives in render_html, which imports this module —
+        # a top-level import here would be a cycle.
+        from smartpca_viz.render_html import THREE_SHA256
+
+        lines.extend(
+            [
+                "",
+                "Third-party code in this run's interactive HTML:",
+                "- The PC1/PC2/PC3 view is drawn with three.js r147, vendored into the page",
+                "  as templates/three.min.js (607,784 bytes).",
+                "- Its own header, kept verbatim at the top of the bundle:",
+                "    Copyright 2010-2022 Three.js Authors",
+                "    SPDX-License-Identifier: MIT",
+                "- sha256 of that bundle:",
+                f"  {THREE_SHA256}",
+                "- Only the 3D layer reads it. The figures, the merged CSV and the 2D view",
+                "  of the same page do not depend on three.js.",
+            ]
+        )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

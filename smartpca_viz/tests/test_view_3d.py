@@ -36,6 +36,7 @@ from smartpca_viz.parser import (
     merge_data,
     parse_evec,
 )
+from smartpca_viz.render_html import THREE_SHA256
 from smartpca_viz.render_matplotlib import HAS_MATPLOTLIB
 
 NODE = shutil.which("node")
@@ -333,6 +334,8 @@ class TestEndToEnd:
         log = (out / "t_run.log").read_text(encoding="utf-8")
         assert "pc_axes_plotted: 2" in log
         assert "view_3d: false" in (out / "t_config.yaml").read_text(encoding="utf-8")
+        # Nothing was vendored into this run's page, so nothing is attributed.
+        assert "Third-party code" not in (out / "t_README.txt").read_text(encoding="utf-8")
 
     def test_on_run_carries_pc3_everywhere(self, tmp_path):
         out = self._run(tmp_path, True)
@@ -345,6 +348,12 @@ class TestEndToEnd:
         assert '"PC3": 0.7' in page
         # 0.9 / (1.5 + 1.2 + 0.9) from the evec header.
         assert '"zLabel": "PC3 (25.00%)"' in page
+        readme = (out / "t_README.txt").read_text(encoding="utf-8")
+        assert "Third-party code in this run's interactive HTML:" in readme
+        assert "three.js r147" in readme
+        assert "Copyright 2010-2022 Three.js Authors" in readme
+        assert "SPDX-License-Identifier: MIT" in readme
+        assert THREE_SHA256 in readme
 
 
 def _app3d_js() -> str:
@@ -441,6 +450,63 @@ class TestVendoredThreeBuild:
             assert proc.returncode == 0, proc.stderr
         finally:
             Path(fd.name).unlink(missing_ok=True)
+
+
+class TestThirdAxisOutletsAgree:
+    """A reader who asked for the third axis must not lose it at the page's exits.
+
+    The hover chip, the sidebar's selected list and the *selected* CSV export are
+    app.js's, written before a PC3 existed, so all three stopped at PC2. They are
+    re-aimed from ``app3d.js`` — never by editing ``app.js`` — because app.js is
+    inlined verbatim into every page, third axis or not: a change there would move
+    the bytes of the default document for everyone.
+    """
+
+    def test_the_flat_chip_appends_a_pc3_row(self):
+        js = _app3d_js()
+        assert "plot._showTooltip = function (p, clientX, clientY)" in js
+        assert 'tipRow"><span>PC3</span>' in js
+        # The chip is placed for app.js's own height, so the extra row needs the
+        # bottom clamp.
+        assert "host.height - 4 - h" in js
+
+    def test_the_sidebar_list_gains_the_sixth_field(self):
+        js = _app3d_js()
+        assert "plot._updateSelected = function ()" in js
+        assert "+ p.PC1 + '\\t' + p.PC2 + '\\t' + p.PC3" in js
+        assert "getElementById('selected').textContent = lines.join" in js
+
+    def test_the_selected_export_carries_pc3(self):
+        js = _app3d_js()
+        assert "var csv = 'sample_id,population,group,PC1,PC2,PC3\\n'" in js
+        assert "csvBtn.onclick = plot._safe(function ()" in js
+
+    def test_all_three_outlets_are_gated_on_the_data_not_the_switch(self):
+        js = _app3d_js()
+        assert "if (p.PC3 === undefined) return;" in js
+        assert "plot.p.points[0].PC3 !== undefined" in js
+        assert js.count("plot.p.points[0].PC3 === undefined") == 1
+
+    def test_app_js_still_knows_nothing_about_pc3(self):
+        app = (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+        assert "PC3" not in app
+        assert "var csv = 'sample_id,population,group,PC1,PC2\\n'" in app
+
+    def test_no_two_top_level_vars_share_a_name(self):
+        """``app3d.js`` is one IIFE, so a repeated ``var`` is not a new binding.
+
+        The first draft of the CSV outlet reused ``exportBtn``, which already
+        named the 3D PNG button: the re-assignment silently hijacked that
+        button's handler and its enable/disable wiring, and only the browser
+        probe noticed.  Indentation is two spaces at IIFE top level and deeper
+        everywhere else, so this catches that class without a parser.
+        """
+        import collections
+
+        js = _app3d_js()
+        names = re.findall(r"^  var ([A-Za-z0-9_$]+)\b", js, re.M)
+        dupes = [n for n, c in collections.Counter(names).items() if c > 1]
+        assert not dupes, dupes
 
 
 # The corners measured on the real monk run: there PC3 (0.3859) is the widest

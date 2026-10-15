@@ -27,6 +27,7 @@ from smartpca_viz.parser import (
     resolve_project_prefix,
 )
 from smartpca_viz.exporter import (
+    csv_columns,
     raster_plot_paths,
     write_merged_data,
     write_readme,
@@ -388,7 +389,14 @@ def main(argv: list[str] | None = None) -> int:
     # parse_args() receives the arguments without a program name, so slicing
     # argv[1:] here dropped the first flag from the command recorded in README.
     command = "python -m smartpca_viz " + " ".join(sys.argv[1:] if argv is None else argv)
-    write_readme(output_files[5], project, command, config, output_files)
+    write_readme(
+        output_files[5],
+        project,
+        command,
+        config,
+        output_files,
+        third_axis="PC3" in csv_columns(merged),
+    )
     info("Wrote README")
 
     write_log(output_files[6], input_paths, out_dir, merged, warnings.messages, output_files,

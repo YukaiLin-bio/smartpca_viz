@@ -26,6 +26,7 @@
   <button id="toggleModernPopLabels" class="toggle">Population labels</button>
   <button id="toggleDensity" class="toggle">Density heatmap</button>
   <button id="toggleTargetLabels" class="toggle">Target labels</button>
+  <button id="toggleEllipses" class="toggle" title="One 95% data ellipse per class of the current colouring. Leave one out with the small box at the right of its name.">95% ellipses</button>
 </div>
 <div class="scaleControl" id="targetScaleRow">
   <label for="targetScale">Target size</label>
@@ -65,7 +66,7 @@
 <h2>Selected samples</h2>
 <button id="exportSelected">Export selected CSV</button>
 <pre id="selected"></pre>
-<p class="muted">Drag on the plot to box-select samples; the scroll wheel zooms about the cursor, Space held down pans, +/−/0 and Esc work from the keyboard once the plot has focus. Hover points for details, and click a group or population name to isolate it — click it again, or press Esc, to bring the rest back. Each group legend block can be dragged independently; the layout is kept when you toggle options, and "Reset legend layout" re-flows it.</p>
+<p class="muted">Drag on the plot to box-select samples; the scroll wheel zooms about the cursor, Space held down pans, +/−/0 and Esc work from the keyboard once the plot has focus. Hover points for details, and click a group or population name to isolate it — click it again, or press Esc, to bring the rest back. Each group legend block can be dragged independently; the layout is kept when you toggle options, and "Reset legend layout" re-flows it. "95% ellipses" draws one covariance ellipse per class of the current colouring, the same layer the static figure gets from <code>group_envelope: ellipse95</code>; the small box at the right of a name leaves that class out.</p>
 </aside>
 <section>
 <svg id="plot" xmlns="http://www.w3.org/2000/svg"></svg>

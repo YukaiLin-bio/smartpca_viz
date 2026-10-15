@@ -363,7 +363,13 @@
       showTargetLabels: !!(PAYLOAD.config && PAYLOAD.config.label_targets),
       targetScale: 1,
       modernLabelByPop: false,
-      showPopLabels: false
+      showPopLabels: false,
+      // 95% data ellipses, one per class of the dimension currently coloured
+      // (see _classEllipses).  Off by default: it is an interpretation layer,
+      // not a decoration, and the page must open as it did before.
+      showEllipses: false,
+      ellipseOffGroups: new Set(),
+      ellipseOffPops: new Set()
     };
 
     // Init UI
@@ -377,6 +383,7 @@
     setToggleState('toggleModernPopLabels', this.state.showPopLabels);
     setToggleState('toggleDensity', this.state.showDensity);
     setToggleState('toggleTargetLabels', this.state.showTargetLabels);
+    setToggleState('toggleEllipses', this.state.showEllipses);
     setToggleState('toggleZoom', this.state.zoomMode);
 
     // Show alpha slider if modern background is on by default
@@ -915,6 +922,178 @@
   };
 
   /* ---------------------------------------------------------------
+     95% data ellipses
+     --------------------------------------------------------------- */
+
+  /* The same layer the static figure draws with group_envelope: ellipse95 —
+     render_matplotlib.py's _group_stats / _ellipse_axes, ported.  The payload
+     carries no statistics, so the browser computes them; it is one O(n) pass
+     per class and it is cached, keyed on the colouring dimension.
+
+     scipy.stats.chi2.ppf(0.95, 2): the radius factor that turns a covariance
+     ellipse of two PC coordinates into the region holding 95% of the class. */
+  var CHISQ_95_TWO_DOF = 5.991464547107979;
+  var ELLIPSE_SCALE = Math.sqrt(CHISQ_95_TWO_DOF);
+  /* The static figure's print weights (0.5 pt at 600 dpi) are too faint on
+     screen, so the interactive layer uses its own; the opacities are the ones
+     _add_group_envelopes uses. */
+  var ELLIPSE_FILL_OPACITY = 0.06;
+  var ELLIPSE_STROKE_OPACITY = 0.50;
+  var ELLIPSE_STROKE_WIDTH = 1;
+  var ELLIPSE_DIM_OPACITY = 0.15;
+
+  /* One ellipse per class of the dimension currently coloured by, built over
+     every member of the class — samples the user has hidden still define the
+     spread, exactly as in the static figure, which knows nothing about the
+     browser's visibility state.  Targets and the modern background are left
+     out for the same reason as there: they are not groups of samples in this
+     sense, and a background cloud of 100k points would draw one huge ellipse
+     over the whole plot. */
+  PCAPlot.prototype._buildClassEllipses = function (dim) {
+    var names = {};
+    var order = [];
+    var pts = this.p.points;
+    for (var i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      if (p.is_target || p.is_modern_background) continue;
+      var name = p[dim];
+      if (name === undefined || name === null) continue;
+      var bucket = names[name];
+      if (!bucket) {
+        bucket = names[name] = { xs: [], ys: [], color: p[dim + '_color'] || '#666666' };
+        order.push(name);
+      }
+      bucket.xs.push(+p.PC1);
+      bucket.ys.push(+p.PC2);
+    }
+
+    var byName = {};
+    order.forEach(function (name) {
+      var bucket = names[name];
+      var xs = bucket.xs, ys = bucket.ys;
+      var n = xs.length;
+      if (n < 3) return;   // a hull of 2 is a line and of 1 a dot: same rule here
+      // Two passes, in payload order, because that is what the Python does: the
+      // contract test compares the two float-for-float and a one-pass sum of
+      // squares would not agree bit for bit.
+      var meanX = 0, meanY = 0;
+      for (var k = 0; k < n; k++) { meanX += xs[k]; meanY += ys[k]; }
+      meanX /= n; meanY /= n;
+      var vx = 0, vy = 0, cov = 0;
+      for (var m = 0; m < n; m++) {
+        var dx = xs[m] - meanX, dy = ys[m] - meanY;
+        vx += dx * dx; vy += dy * dy; cov += dx * dy;
+      }
+      vx /= (n - 1); vy /= (n - 1); cov /= (n - 1);
+
+      var trace = vx + vy;
+      var dd = Math.sqrt(Math.max((vx - vy) * (vx - vy) + 4.0 * cov * cov, 0.0));
+      var lam1 = Math.max((trace + dd) / 2.0, 0.0);
+      var lam2 = Math.max((trace - dd) / 2.0, 0.0);
+      byName[name] = {
+        n: n,
+        meanX: meanX, meanY: meanY,
+        a: Math.sqrt(lam1) * ELLIPSE_SCALE,
+        b: Math.sqrt(lam2) * ELLIPSE_SCALE,
+        // degrees, counter-clockwise from +x in data space, as matplotlib's
+        // Ellipse(angle=) takes it.  The multiply order mirrors math.degrees()
+        // in _ellipse_axes: half the angle first, then the conversion factor,
+        // so the two agree bit for bit rather than merely closely.
+        theta: Math.atan2(2.0 * cov, vx - vy) * 0.5 * (180.0 / Math.PI),
+        color: bucket.color
+      };
+    });
+    return { dim: dim, order: order, byName: byName };
+  };
+
+  PCAPlot.prototype._classEllipses = function () {
+    var dim = this.state.colorBy === 'population' ? 'population' : 'group';
+    if (!this._ellipseCache || this._ellipseCache.dim !== dim) {
+      this._ellipseCache = this._buildClassEllipses(dim);
+    }
+    return this._ellipseCache;
+  };
+
+  /* Pixels per PC unit.  The view is squared by _squareView and _plotFrame
+     forces a square axes box, so the x and y scales are equal and a data-space
+     ellipse reaches the screen as a similarity transform — semi-axes scale by
+     one factor, and the only other change is the sign of the rotation, because
+     screen y grows downwards. */
+  PCAPlot.prototype._ellipsePixelScale = function () {
+    var f = this._frame();
+    var v = this.state.view;
+    return (f.right - f.left) / (v.maxX - v.minX);
+  };
+
+  /* Whether one class's ellipse is drawn, and how faintly.  Shared by the SVG
+     and the canvas path so the two cannot drift apart: a class the samples of
+     which are hidden gets no outline (it would assert a spread for points that
+     are not on the page), and isolation dims the rest instead of deleting them. */
+  PCAPlot.prototype._ellipseStyle = function (name) {
+    var byPop = this.state.colorBy === 'population';
+    var hidden = byPop ? this.state.ellipseOffPops : this.state.ellipseOffGroups;
+    if (hidden.has(name)) return null;
+    var invisible = byPop ? this.state.hiddenPops : this.state.hiddenGroups;
+    if (invisible.has(name)) return null;
+    var highlight = byPop ? this.state.highlightPop : this.state.highlightGroup;
+    if (highlight && highlight !== name) return { opacity: ELLIPSE_DIM_OPACITY };
+    return { opacity: 1 };
+  };
+
+  PCAPlot.prototype._drawClassEllipses = function (layer) {
+    if (!this.state.showEllipses) return;
+    var cache = this._classEllipses();
+    var k = this._ellipsePixelScale();
+    var self = this;
+    cache.order.forEach(function (name) {
+      var e = cache.byName[name];
+      if (!e) return;
+      var style = self._ellipseStyle(name);
+      if (!style) return;
+      layer.appendChild(self._el('ellipse', {
+        // Which class this outline is: the exported SVG stays self-describing,
+        // and a test or a probe can address one ellipse by name.
+        'data-class': name,
+        cx: self._sx(e.meanX), cy: self._sy(e.meanY),
+        rx: e.a * k, ry: e.b * k,
+        transform: 'rotate(' + (-e.theta) + ' ' + self._sx(e.meanX)
+          + ' ' + self._sy(e.meanY) + ')',
+        fill: e.color, 'fill-opacity': ELLIPSE_FILL_OPACITY,
+        stroke: e.color, 'stroke-opacity': ELLIPSE_STROKE_OPACITY,
+        'stroke-width': ELLIPSE_STROKE_WIDTH,
+        opacity: style.opacity,
+        'pointer-events': 'none'
+      }));
+    });
+  };
+
+  PCAPlot.prototype._drawClassEllipsesOnCanvas = function (ctx) {
+    if (!this.state.showEllipses) return;
+    var cache = this._classEllipses();
+    var k = this._ellipsePixelScale();
+    var self = this;
+    cache.order.forEach(function (name) {
+      var e = cache.byName[name];
+      if (!e) return;
+      var style = self._ellipseStyle(name);
+      if (!style) return;
+      var cx = self._sx(e.meanX), cy = self._sy(e.meanY);
+      ctx.save();
+      ctx.globalAlpha = style.opacity;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, e.a * k, e.b * k, -e.theta * Math.PI / 180, 0, 2 * Math.PI);
+      ctx.fillStyle = e.color;
+      ctx.globalAlpha = style.opacity * ELLIPSE_FILL_OPACITY;
+      ctx.fill();
+      ctx.strokeStyle = e.color;
+      ctx.lineWidth = ELLIPSE_STROKE_WIDTH;
+      ctx.globalAlpha = style.opacity * ELLIPSE_STROKE_OPACITY;
+      ctx.stroke();
+      ctx.restore();
+    });
+  };
+
+  /* ---------------------------------------------------------------
      Main draw
      --------------------------------------------------------------- */
 
@@ -966,6 +1145,10 @@
         preserveAspectRatio: 'none'
       }));
     }
+
+    // 95% data ellipses for the classes being coloured, under the points: the
+    // outline describes a cloud, it must not replace it.
+    this._drawClassEllipses(layer);
 
     // Plot border
     this.svg.appendChild(this._el('rect', {
@@ -1550,12 +1733,19 @@
     if (s.showTargetLabels) flags += 'T';
     if (s.zoomMode) flags += 'Z';
     if (s.showPopLabels) flags += 'P';
+    if (s.showEllipses) flags += 'E';
     if (flags) q.push('f=' + flags);
     if (s.hiddenGroups.size) {
       q.push('hg=' + Array.from(s.hiddenGroups).map(encodeURIComponent).join(','));
     }
     if (s.hiddenPops.size) {
       q.push('ho=' + Array.from(s.hiddenPops).map(encodeURIComponent).join(','));
+    }
+    if (s.ellipseOffGroups.size) {
+      q.push('eg=' + Array.from(s.ellipseOffGroups).map(encodeURIComponent).join(','));
+    }
+    if (s.ellipseOffPops.size) {
+      q.push('ep=' + Array.from(s.ellipseOffPops).map(encodeURIComponent).join(','));
     }
     if (s.highlightGroup) q.push('gi=' + encodeURIComponent(s.highlightGroup));
     if (s.highlightPop) q.push('po=' + encodeURIComponent(s.highlightPop));
@@ -1628,11 +1818,13 @@
       s.showTargetLabels = flags.indexOf('T') >= 0;
       s.zoomMode = flags.indexOf('Z') >= 0;
       s.showPopLabels = flags.indexOf('P') >= 0;
+      s.showEllipses = flags.indexOf('E') >= 0;
       setToggleState('toggleModern', s.modernBackground);
       setToggleState('toggleDensity', s.showDensity);
       setToggleState('toggleTargetLabels', s.showTargetLabels);
       setToggleState('toggleZoom', s.zoomMode);
       setToggleState('toggleModernPopLabels', s.showPopLabels);
+      this._syncEllipseUi();
       var row = document.getElementById('modernAlphaRow');
       if (row) row.style.display = s.modernBackground ? 'grid' : 'none';
     }
@@ -1648,6 +1840,12 @@
     };
     if (q.hg !== undefined) s.hiddenGroups = new Set(names(q.hg, this.p.groups));
     if (q.ho !== undefined) s.hiddenPops = new Set(names(q.ho, this.p.populations));
+    if (q.eg !== undefined) {
+      s.ellipseOffGroups = new Set(names(q.eg, this.p.groups));
+    }
+    if (q.ep !== undefined) {
+      s.ellipseOffPops = new Set(names(q.ep, this.p.populations));
+    }
     if (q.gi !== undefined) {
       s.highlightGroup = names(q.gi, this.p.groups)[0] || null;
     }
@@ -1722,10 +1920,21 @@
         + ' data-group="' + esc(g) + '">'
         + '<span class="swatch" style="background:'
         + (self.p.groupColors[g] || '#999') + '"></span>'
+        + '<input type="checkbox" class="ellip"'
+        + (self.state.ellipseOffGroups.has(g) ? '' : ' checked')
+        + ' data-ellip-group="' + esc(g) + '"'
+        + ' title="95% ellipse for ' + esc(g) + '">'
         + '<span>' + esc(g) + '</span>';
       d.querySelector('input').onchange = function (e) {
         if (e.target.checked) self.state.hiddenGroups.delete(g);
         else self.state.hiddenGroups.add(g);
+        self.draw();
+      };
+      // The second box is the per-class ellipse switch (see .item input.ellip:
+      // it is kept out of the last-child position on purpose).
+      d.querySelectorAll('input')[1].onchange = function (e) {
+        if (e.target.checked) self.state.ellipseOffGroups.delete(g);
+        else self.state.ellipseOffGroups.add(g);
         self.draw();
       };
       makeHighlightToggle(d.querySelector('span:last-child'), 'group', g, function () {
@@ -1747,10 +1956,19 @@
         + ' data-pop="' + esc(p) + '">'
         + '<span class="swatch" style="background:'
         + (self.p.populationColors[p] || '#999') + '"></span>'
+        + '<input type="checkbox" class="ellip"'
+        + (self.state.ellipseOffPops.has(p) ? '' : ' checked')
+        + ' data-ellip-pop="' + esc(p) + '"'
+        + ' title="95% ellipse for ' + esc(p) + '">'
         + '<span>' + esc(p) + '</span>';
       d.querySelector('input').onchange = function (e) {
         if (e.target.checked) self.state.hiddenPops.delete(p);
         else self.state.hiddenPops.add(p);
+        self.draw();
+      };
+      d.querySelectorAll('input')[1].onchange = function (e) {
+        if (e.target.checked) self.state.ellipseOffPops.delete(p);
+        else self.state.ellipseOffPops.add(p);
         self.draw();
       };
       makeHighlightToggle(d.querySelector('span:last-child'), 'pop', p, function () {
@@ -1760,6 +1978,21 @@
       });
       pd.appendChild(d);
     });
+
+    this._syncEllipseUi();
+  };
+
+  /* The per-row boxes mean nothing while the layer itself is off, so they are
+     marked inactive.  The button handler and a restored fragment both come
+     through here, so the two cannot disagree about what the sidebar looks like.
+     They stay clickable: ticking one records the preference, and the ellipses
+     appear as soon as the layer is switched on. */
+  PCAPlot.prototype._syncEllipseUi = function () {
+    setToggleState('toggleEllipses', this.state.showEllipses);
+    ['groups', 'populations'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.classList.toggle('ellipses-off', !this.state.showEllipses);
+    }.bind(this));
   };
 
   /* Frame a set of samples.  One sample has no extent at all: the 6 % padding
@@ -1921,6 +2154,13 @@
     document.getElementById('toggleDensity').onclick = self._safe(function () {
       self.state.showDensity = !self.state.showDensity;
       setToggleState('toggleDensity', self.state.showDensity);
+      self.draw();
+    });
+
+    // ── 95% ellipse layer ──
+    document.getElementById('toggleEllipses').onclick = self._safe(function () {
+      self.state.showEllipses = !self.state.showEllipses;
+      self._syncEllipseUi();
       self.draw();
     });
 
@@ -2676,6 +2916,9 @@
         ctx.drawImage(this._kdeCanvasImg, kx0, ky0, kx1 - kx0, ky1 - ky0);
       } catch (e) {}
     }
+
+    // 95% data ellipses, same place in the stack as the SVG layer
+    this._drawClassEllipsesOnCanvas(ctx);
 
     // Modern background as points (not text)
     if (this.state.modernBackground) {

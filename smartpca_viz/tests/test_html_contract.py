@@ -1294,7 +1294,7 @@ class TestViewStateSurvivesAReload:
     def test_every_piece_of_state_has_a_key(self):
         enc = _function_body(_js(), "PCAPlot.prototype._encodeState")
         for key in ("v=", "cg=", "lm=", "ps=", "ts=", "ls=", "ma=", "f=",
-                    "hg=", "ho=", "gi=", "po=", "lg="):
+                    "hg=", "ho=", "eg=", "ep=", "gi=", "po=", "lg="):
             assert f"'{key}" in enc, f"_encodeState drops {key}"
         assert "legendUserPos" in enc, (
             "the dragged legend arrangement is the state he asked to keep"
@@ -1333,6 +1333,10 @@ class TestViewStateSurvivesAReload:
         controls = _function_body(js, "PCAPlot.prototype._controls")
         assert "self.state.hiddenGroups.has(g) ? '' : ' checked'" in controls
         assert "self.state.hiddenPops.has(p) ? '' : ' checked'" in controls
+        # ... and so does the per-class ellipse box, seeded from its off-list.
+        assert "self.state.ellipseOffGroups.has(g) ? '' : ' checked'" in controls
+        assert "self.state.ellipseOffPops.has(p) ? '' : ' checked'" in controls
+        assert "_syncEllipseUi()" in controls
         # A legend drag does not redraw, so it has to ask for the write itself.
         drag = _function_body(js, "function makeDraggable(elm)")
         assert "_scheduleHashWrite()" in drag
@@ -1355,7 +1359,8 @@ def _run_state_round_trip(fragment: str) -> dict:
             " if (!document._s) document._s = {};"
             " if (!document._s[id]) {"
             "   var el = { value: '', textContent: '', style: {},"
-            "     classList: { add: function () {}, remove: function () {} },"
+            "     classList: { add: function () {}, remove: function () {},"
+            "       toggle: function (n, force) { this._last = [n, !!force]; } },"
             "     setAttribute: function () {} };"
             "   if (OPTIONS[id]) { var allowed = OPTIONS[id];"
             "     Object.defineProperty(el, 'value', {"
@@ -1371,6 +1376,7 @@ def _run_state_round_trip(fragment: str) -> dict:
             "var window = { __legendScale: 1 };",
             "var PCAPlot = function () {};",
             _js_method("_squareView") + ";",
+            _js_method("_syncEllipseUi") + ";",
             _js_method("_encodeState") + ";",
             _js_method("_applyState") + ";",
             "var c = new PCAPlot();",
@@ -1386,7 +1392,10 @@ def _run_state_round_trip(fragment: str) -> dict:
             " hiddenPops: new Set(['P2']), highlightGroup: null, highlightPop: 'P1',"
             " modernBackground: true, showDensity: true, showTargetLabels: false,"
             " zoomMode: true, showPopLabels: true, pointScale: 1.4, targetScale: 0.8,"
-            " legendScale: 1.2, selected: new Set([1, 2]) };",
+            " legendScale: 1.2, selected: new Set([1, 2]),"
+            " showEllipses: true,"
+            " ellipseOffGroups: new Set(['Modern', 'With, comma']),"
+            " ellipseOffPops: new Set(['P2']) };",
             "legendUserPos['Target'] = { left: '120px', top: '44px' };",
             "legendUserPos['Ancient'] = { left: '8px', top: '300.5px' };",
             "var encoded = c._encodeState();",
@@ -1399,7 +1408,8 @@ def _run_state_round_trip(fragment: str) -> dict:
             " highlightGroup: null, highlightPop: null, modernBackground: false,"
             " showDensity: false, showTargetLabels: true, zoomMode: false,"
             " showPopLabels: false, pointScale: 1, targetScale: 1, legendScale: 1,"
-            " selected: new Set() };",
+            " selected: new Set(), showEllipses: false,"
+            " ellipseOffGroups: new Set(), ellipseOffPops: new Set() };",
             "var applied = d._applyState(JSON.parse(process.argv[2]));",
             # A stale or hand-edited fragment must not be able to wreck the view.
             "var bad = new PCAPlot();",
@@ -1420,7 +1430,11 @@ def _run_state_round_trip(fragment: str) -> dict:
             "  legend: legendUserPos['Target'],",
             "  legendScale: window.__legendScale,",
             "  flags: [d.state.modernBackground, d.state.showDensity,"
-            "          d.state.showTargetLabels, d.state.zoomMode],",
+            "          d.state.showTargetLabels, d.state.zoomMode,"
+            "          d.state.showEllipses],",
+            "  ellipseOff: Array.from(d.state.ellipseOffGroups).concat("
+            "                Array.from(d.state.ellipseOffPops)),",
+            "  ellipseUi: (document._s['groups'] || { classList: {} }).classList._last,",
             "  badView: [bad.state.view.maxX - bad.state.view.minX,"
             "            bad.state.view.maxY - bad.state.view.minY],",
             "  badColor: bad.state.colorBy,",
@@ -1481,6 +1495,347 @@ class TestFragmentRoundTrip:
         assert out["badColor"] == "group", "an unknown colorBy must be ignored"
         assert out["badHidden"] == 0, "an unknown group name must be dropped"
         assert out["badScale"] == 1, "a non-numeric size must leave the control alone"
+
+    def test_the_ellipse_layer_and_its_exceptions_survive_a_reload(self):
+        first = _run_state_round_trip("")
+        assert "f=MDZPE" in first["encoded"], first["encoded"]
+        assert "eg=Modern,With%2C%20comma" in first["encoded"], first["encoded"]
+        out = _run_state_round_trip(first["encoded"])
+        assert out["flags"][4] is True, out["flags"]
+        assert sorted(out["ellipseOff"]) == ["Modern", "P2", "With, comma"], out
+        # The master switch was on, so the per-row boxes must not be greyed out.
+        assert out["ellipseUi"] == ["ellipses-off", False], out["ellipseUi"]
+
+
+# A tilted cloud, because a circle proves nothing about the rotation term.
+_ELLIPSE_GROUPS = {
+    "Ancient": [(0.02, 0.31), (0.44, 0.72), (-0.31, -0.24), (0.19, 0.05),
+                (0.55, 0.93)],
+    "Modern": [(0.01, -0.9), (-0.05, -0.62), (0.07, -0.7), (0.02, -0.85)],
+    "Pair": [(0.3, 0.3), (-0.3, -0.3)],
+    "Single": [(-0.8, 0.66)],
+}
+_ELLIPSE_POP = {"Ancient": "P1", "Modern": "P2", "Pair": "P2", "Single": "P1"}
+# Rows the layer must keep out of every class: two far-flung targets and two
+# far-flung background samples, so a leak would show up as a wrong mean.
+_ELLIPSE_EXTRA = [
+    {"sample_id": "T1", "group": "Ancient", "population": "P1",
+     "PC1": 9.0, "PC2": 9.0, "is_target": True, "is_modern_background": False},
+    {"sample_id": "T2", "group": "Modern", "population": "P2",
+     "PC1": -9.0, "PC2": -9.0, "is_target": True, "is_modern_background": False},
+    {"sample_id": "B1", "group": "Single", "population": "P1",
+     "PC1": 5.0, "PC2": 5.0, "is_target": False, "is_modern_background": True},
+    {"sample_id": "B2", "group": "Ghost", "population": "P3",
+     "PC1": -5.0, "PC2": 5.0, "is_target": False, "is_modern_background": True},
+]
+
+
+def _ellipse_payload() -> list[dict]:
+    rows = []
+    for group, pts in _ELLIPSE_GROUPS.items():
+        for i, (pc1, pc2) in enumerate(pts):
+            rows.append({
+                "sample_id": f"{group}{i}",
+                "group": group,
+                "population": _ELLIPSE_POP[group],
+                "PC1": pc1, "PC2": pc2,
+                "group_color": "#1f77b4", "population_color": "#d62728",
+                "is_target": False, "is_modern_background": False,
+            })
+    rows.extend(_ELLIPSE_EXTRA)
+    return rows
+
+
+def _js_constant(name: str) -> str:
+    """A module-level ``var NAME = ...;`` line, verbatim from app.js.
+
+    The chi-square factor and the opacities are read out of the page rather than
+    re-typed here, so the numbers a test passes on are the numbers it draws with.
+    """
+    line = re.search(r"^  var " + name + r" = .*;$", _js(), re.M)
+    assert line, f"app.js no longer defines {name}"
+    return line.group(0)
+
+
+def _js_number(name: str) -> float:
+    return float(_js_constant(name).split("=", 1)[1].rstrip(";").strip())
+
+
+def _rotation_of(transform: str) -> float:
+    """The angle out of ``rotate(a cx cy)``, as the page wrote it."""
+    return float(re.match(r"rotate\(([-+0-9.eE]+) ", transform).group(1))
+
+
+def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
+                      off: list | None = None, **state) -> dict:
+    """Build and draw the page's ellipses under node, with the SVG stubbed out.
+
+    ``drawn`` is what the page handed the clipped layer; ``proj`` is the same
+    samples put through the page's own ``_sx``/``_sy``.  That pair lets the test
+    ask a real geometric question — is the ellipse on the screen the 95% ellipse
+    of the pixels the class occupies — instead of re-deriving the arithmetic in
+    Python and calling agreement between two copies of it a proof.
+    """
+    harness = "\n".join(
+        [
+            _js_constant("CHISQ_95_TWO_DOF"),
+            _js_constant("ELLIPSE_SCALE"),
+            _js_constant("ELLIPSE_FILL_OPACITY"),
+            _js_constant("ELLIPSE_STROKE_OPACITY"),
+            _js_constant("ELLIPSE_STROKE_WIDTH"),
+            _js_constant("ELLIPSE_DIM_OPACITY"),
+            "var PCAPlot = function () {};",
+            _js_method("_buildClassEllipses") + ";",
+            _js_method("_classEllipses") + ";",
+            _js_method("_ellipsePixelScale") + ";",
+            _js_method("_ellipseStyle") + ";",
+            _js_method("_drawClassEllipses") + ";",
+            _js_method("_frame") + ";",
+            _js_method("_plotFrame") + ";",
+            _js_method("_sx") + ";",
+            _js_method("_sy") + ";",
+            "var drawn = [];",
+            "var c = new PCAPlot();",
+            "c.p = { points: JSON.parse(process.argv[2]) };",
+            "c.svg = { clientWidth: 1000, clientHeight: 800 };",
+            # The page's own frame, not a hand-picked box: _plotFrame squares the
+            # axes box, and the single-scale-factor projection below depends on it.
+            "c._f = c._plotFrame();",
+            # An isotropic view, which is what the app keeps the figure at.
+            "c.state = { colorBy: JSON.parse(process.argv[3]),"
+            " showEllipses: true,"
+            " view: { minX: -1, maxX: 1, minY: -1, maxY: 1 },"
+            " hiddenGroups: new Set(JSON.parse(process.argv[4])),"
+            " hiddenPops: new Set(JSON.parse(process.argv[4])),"
+            " ellipseOffGroups: new Set(JSON.parse(process.argv[5])),"
+            " ellipseOffPops: new Set(JSON.parse(process.argv[5])),"
+            " highlightGroup: null, highlightPop: null };",
+            "var extra = JSON.parse(process.argv[6]);",
+            "for (var key in extra) { c.state[key] = extra[key]; }",
+            "c._el = function (name, attrs) {"
+            "  var a = { tag: name }; for (var k in attrs) a[k] = attrs[k];"
+            "  drawn.push(a); return a; };",
+            "var cache = c._classEllipses();",
+            "c._drawClassEllipses({ appendChild: function (e) {} });",
+            "var proj = {};",
+            "c.p.points.forEach(function (p) {"
+            "  if (p.is_target || p.is_modern_background) return;"
+            "  var n = p[c.state.colorBy];"
+            "  (proj[n] = proj[n] || []).push([c._sx(p.PC1), c._sy(p.PC2)]);"
+            "});",
+            "process.stdout.write(JSON.stringify({",
+            "  classes: Object.keys(cache.byName),",
+            "  ellipses: cache.byName,",
+            "  drawn: drawn,",
+            "  proj: proj,",
+            "  scale: c._ellipsePixelScale(),",
+            "  pxY: c._sy(0) - c._sy(1)",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(_ellipse_payload()), json.dumps(dim),
+             json.dumps(hidden or []), json.dumps(off or []),
+             json.dumps(state)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestNinetyFiveEllipseLayer:
+    """G23: the static figure's ``group_envelope: ellipse95``, ported to the page.
+
+    The payload carries no statistics, so the browser computes them — which makes
+    these numbers a two-implementation problem.  They are compared here against
+    ``render_matplotlib`` itself, float for float.
+    """
+
+    def test_the_numbers_match_the_static_renderer(self):
+        from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
+
+        out = _run_ellipse_math("group")
+        gap = 0.0
+        for group, pts in _ELLIPSE_GROUPS.items():
+            if group not in out["ellipses"]:
+                continue
+            xs = [x for x, _ in pts]
+            ys = [y for _, y in pts]
+            st = _group_stats(xs, ys)
+            a, b, theta = _ellipse_axes(st)
+            got = out["ellipses"][group]
+            # Not bit-for-bit: CPython 3.12 turned builtin sum() into compensated
+            # (Neumaier) addition, so the renderer's mean and its sums of squared
+            # deviations are a hair more accurate than a plain JS loop's.  The
+            # gap is measured below and asserted to stay at that scale.
+            for value, want in ((got["a"], a), (got["b"], b),
+                                (got["theta"], theta),
+                                (got["meanX"], st["mean_x"]),
+                                (got["meanY"], st["mean_y"])):
+                assert value == pytest.approx(want, rel=1e-15), (group, value, want)
+                if want:
+                    gap = max(gap, abs(value - want) / abs(want))
+        assert gap < 1e-14, gap
+
+    def test_a_class_needs_three_samples_and_excludes_the_other_rows(self):
+        out = _run_ellipse_math("group")
+        # n < 3: an envelope of 2 points is a line and of 1 a dot — the same
+        # skip the static figure makes, for the same reason.
+        assert "Pair" not in out["ellipses"], out["classes"]
+        assert "Single" not in out["ellipses"], out["classes"]
+        assert sorted(out["classes"]) == ["Ancient", "Modern"], out["classes"]
+        # Targets and the modern background are not classes of samples, and the
+        # ±9 / ±5 rows would have wrecked any mean they leaked into.
+        assert "Ghost" not in out["classes"], out["classes"]
+        assert out["ellipses"]["Ancient"]["n"] == 5, out["ellipses"]["Ancient"]
+
+    def test_the_layer_follows_the_colour_dimension(self):
+        by_group = _run_ellipse_math("group")
+        by_pop = _run_ellipse_math("population")
+        assert sorted(by_group["classes"]) == ["Ancient", "Modern"]
+        assert sorted(by_pop["classes"]) == ["P1", "P2"], by_pop["classes"]
+        # P2 is Modern plus Pair: six samples, wider than either group alone.
+        assert by_pop["ellipses"]["P2"]["n"] == 6, by_pop["ellipses"]["P2"]
+        assert by_group["ellipses"]["Ancient"]["n"] == 5
+
+    def test_the_ellipse_on_screen_is_the_ellipse_of_the_screen_points(self):
+        from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
+
+        out = _run_ellipse_math("group")
+        drawn = {d["data-class"]: d for d in out["drawn"]}
+        assert sorted(drawn) == ["Ancient", "Modern"], out["drawn"]
+        for group in ("Ancient", "Modern"):
+            pts = out["proj"][group]
+            a, b, theta = _ellipse_axes(
+                _group_stats([p[0] for p in pts], [p[1] for p in pts]))
+            e = drawn[group]
+            assert e["rx"] == pytest.approx(a, rel=1e-12), (group, e["rx"], a)
+            assert e["ry"] == pytest.approx(b, rel=1e-12), (group, e["ry"], b)
+            # Screen y grows downwards, so the data-space angle has to flip for
+            # the outline to sit on its samples rather than mirror across them.
+            assert _rotation_of(e["transform"]) == pytest.approx(theta, rel=1e-12), (
+                group, e["transform"], theta)
+            assert e["cx"] == pytest.approx(sum(p[0] for p in pts) / len(pts),
+                                            rel=1e-12)
+            assert e["opacity"] == 1
+            assert e["fill-opacity"] == _js_number("ELLIPSE_FILL_OPACITY")
+            assert e["stroke-opacity"] == _js_number("ELLIPSE_STROKE_OPACITY")
+
+    def test_one_scale_factor_holds_because_the_view_is_isotropic(self):
+        out = _run_ellipse_math("group")
+        drawn = {d["data-class"]: d for d in out["drawn"]}
+        e = drawn["Ancient"]
+        st = out["ellipses"]["Ancient"]
+        # The claim the whole projection rests on: one PC unit is as long on the
+        # y axis as on the x axis, so a single factor is legitimate here.
+        assert out["scale"] == pytest.approx(out["pxY"], rel=1e-12), out
+        assert e["rx"] / e["ry"] == pytest.approx(st["a"] / st["b"], rel=1e-12), (
+            "an ellipse whose axes were scaled separately would be a lie")
+
+    def test_hiding_a_class_takes_its_outline_away(self):
+        out = _run_ellipse_math("group", hidden=["Modern"])
+        assert [d["data-class"] for d in out["drawn"]] == ["Ancient"], out["drawn"]
+        # Fading instead would still be drawing a spread for samples that are
+        # not on the page.
+
+    def test_isolating_a_name_fades_the_other_outlines(self):
+        out = _run_ellipse_math("group", highlightGroup="Ancient")
+        drawn = {d["data-class"]: d for d in out["drawn"]}
+        assert drawn["Ancient"]["opacity"] == 1
+        assert drawn["Modern"]["opacity"] == _js_number("ELLIPSE_DIM_OPACITY"), (
+            "the isolated class stays solid, the rest fade with the points")
+
+    def test_the_per_class_box_leaves_one_class_out(self):
+        out = _run_ellipse_math("group", off=["Ancient"])
+        assert [d["data-class"] for d in out["drawn"]] == ["Modern"], out["drawn"]
+        # The statistics are untouched — the class is still a class, the user
+        # just does not want its outline.
+        assert "Ancient" in out["classes"], out["classes"]
+
+
+class TestEllipseWiring:
+    """The layer is a projection-space construct: 2D page, 2D export, off by default."""
+
+    def test_the_layer_is_off_when_the_page_opens(self):
+        js = _js()
+        state = _block(js, js.index("this.state = {"))
+        assert "showEllipses: false" in state, (
+            "an interpretation layer must not appear on its own")
+        assert "ellipseOffGroups: new Set()" in state
+        assert "ellipseOffPops: new Set()" in state
+
+    def test_the_master_switch_is_in_the_layers_block(self):
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        layers = html[html.index("<h2>Layers</h2>"):html.index("targetScaleRow")]
+        assert 'id="toggleEllipses"' in layers, "the layer belongs with the others"
+        assert "95% ellipses" in layers
+
+    def test_the_layer_is_clipped_and_sits_under_the_points(self):
+        body = _function_body(_js(), "PCAPlot.prototype.draw = function")
+        kde = body.index("preserveAspectRatio: 'none'")
+        ell = body.index("this._drawClassEllipses(layer)")
+        border = body.index("// Plot border")
+        assert kde < ell < border, (
+            "inside the clipped layer, above the density, below the samples")
+
+    def test_the_canvas_export_draws_the_same_layer(self):
+        body = _function_body(_js(), "PCAPlot.prototype._drawPlotOnCanvas")
+        assert "_drawClassEllipsesOnCanvas(ctx)" in body
+        assert body.index("drawImage(this._kdeCanvasImg") < \
+            body.index("_drawClassEllipsesOnCanvas"), "same stack order as the SVG"
+
+    def test_both_paths_ask_one_question(self):
+        # The enable/fade rule lives in one method, so the screen and the export
+        # cannot drift into two pictures of the same class.
+        assert "self._ellipseStyle(name)" in _js_method("_drawClassEllipses")
+        assert "self._ellipseStyle(name)" in _js_method("_drawClassEllipsesOnCanvas")
+        assert "_visible(p)" not in _js_method("_buildClassEllipses"), (
+            "the ellipse describes the class, not the current filter")
+
+    def test_the_row_box_does_not_move_the_name_span(self):
+        """`.item span:last-child` is both the style hook and the click target.
+
+        The per-class box is pushed to the right of its row by flex ``order``,
+        not by putting it last in the DOM: the moment it becomes the last child,
+        the name span stops matching ``:last-child``, ``makeHighlightToggle`` is
+        handed null, and clicking a name to isolate it dies silently.
+        """
+        js = _js()
+        controls = _function_body(js, "PCAPlot.prototype._controls")
+        for name, var in (("data-ellip-group", "g"), ("data-ellip-pop", "p")):
+            box = controls.index(name)
+            # This row's own name span, and find rather than index: a box that
+            # has been moved past it leaves nothing to find, and that is the
+            # failure worth reading.  Matching on the variable is what keeps the
+            # group row from being satisfied by the population row's span.
+            label = controls.find("+ '<span>' + esc(%s)" % var, box)
+            assert label != -1, f"{name} was moved past its own name span"
+        assert controls.count("querySelectorAll('input')[1]") == 2
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        assert ".item input.ellip" in css and "order: 3" in css
+
+    def test_the_style_constants_are_the_static_ones(self):
+        from smartpca_viz import render_matplotlib as rm
+
+        assert _js_constant("CHISQ_95_TWO_DOF") == \
+            f"  var CHISQ_95_TWO_DOF = {rm.CHISQ_95_TWO_DOF!r};"
+        assert _js_number("ELLIPSE_FILL_OPACITY") == 0.06
+        assert _js_number("ELLIPSE_STROKE_OPACITY") == 0.50
+
+    def test_the_3d_page_says_the_layer_stays_two_dimensional(self):
+        js3d = (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
+        assert "ellipse" in js3d, (
+            "the 3D note has to tell the reader that a plane-defined layer "
+            "stays with the 2D figure")
 
 
 def _run_export_math(dpi: object, print_width_mm: float | None,

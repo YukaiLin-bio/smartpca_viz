@@ -219,6 +219,25 @@ button.toggle.on::before {
   flex-shrink: 0;
 }
 
+/* The per-class 95% ellipse switch, one at the right of every sidebar row.  It
+   is last in the row visually but deliberately not in the DOM: the name span is
+   both styled and looked up as `span:last-child` (that is how clicking a name
+   isolates it), and putting the box after it would silently take that away.
+   `order` moves it without changing the tree. */
+.item input.ellip {
+  order: 3;
+  margin-left: auto;
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+/* While the master switch is off these boxes change nothing on screen, so they
+   must not look live. */
+.list.ellipses-off input.ellip {
+  opacity: .3;
+}
+
 /* ── Scale controls ── */
 
 .scaleControl {

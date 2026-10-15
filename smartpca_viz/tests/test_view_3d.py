@@ -762,3 +762,188 @@ class TestThreeHitTestUnderNode:
         body = js[start: js.index("function hover(", start)]
         assert "applyMatrix4(camera.projectionMatrix)" in body
         assert "clip.w" not in js
+
+
+class TestMarkerShapeComesFromTheFlatFigure:
+    """A 3D point must draw its population's symbol, not a disc.
+
+    The legend and the flat figure already spend one channel on shape, so the
+    scene asks ``PCAPlot`` which symbol a point has and what that symbol looks
+    like, and rasterises the node the page draws.  Nothing here re-derives a
+    polygon: a second copy of the geometry would drift the first time the flat
+    figure's marker changed.
+    """
+
+    def test_the_symbol_and_its_geometry_are_both_read_from_the_plot(self):
+        js = _app3d_js()
+        assert "if (plot._shapeForPoint(points[i]) === symbol) return points[i];" in js
+        assert "paintMarker(ctx, plot._marker(p, 0, 0, r));" in js
+        # A marker is rasterised white: the colour is the vertex attribute, so one
+        # texture per symbol serves every population.
+        assert "ctx.fillStyle = '#ffffff';" in js
+        assert "ctx.strokeStyle = '#ffffff';" in js
+
+    def test_the_extent_table_agrees_with_app_js_geometry(self):
+        """``EXTENT`` is read off app.js, so pin it to app.js's own literals."""
+        js = _app3d_js()
+        app = (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+        assert "starPoints(x, y, r * 1.35, r * 0.55)" in app
+        assert "Math.cos(ang) * r * 1.15" in app
+        for sym, factor in [("star", "1.35"), ("pentagon", "1.15"), ("hexagon", "1.15")]:
+            assert factor in js.split("var EXTENT = {")[1].split("};")[0]
+        # x's corners sit at (r, r), so its reach is r*sqrt(2); the table rounds up.
+        assert "x: 1.42" in js
+
+    def test_one_points_object_per_class_and_symbol(self):
+        """A Points material has one map and one size, so a symbol needs its own."""
+        js = _app3d_js()
+        assert "clouds[key] = { meshes: {}, hits: [] };" in js
+        assert "dotMaterial(key === 'sel' ? ringTex : symbolTexture(symbol))" in js
+        # An empty symbol stays allocated and merely hides, so refiltering a
+        # population does not rebuild the scene.
+        assert "mesh.visible = list.length > 0;" in js
+        assert "if (!buckets[key][sym]) clouds[key].meshes[sym].visible = false;" in js
+
+    def test_an_unsampled_symbol_falls_back_to_the_disc(self):
+        js = _app3d_js()
+        start = js.index("function symbolTexture(symbol)")
+        body = js[start: js.index("function dotMaterial(", start)]
+        assert "symbolTex[symbol] = dotTex;" in body
+        assert "return dotTex;" in body
+
+
+class TestEveryBucketIsCreatedBeforeItIsFilled:
+    """Turning the four arrays of ``rebuild()`` into a dict per class left one
+    write path reading the old shape.
+
+    ``buckets.sel`` became a dict, but the selection ring still pushed onto it as
+    if it were an array, so selecting any point threw ``TypeError: Cannot read
+    properties of undefined (reading 'push')`` — from a ``requestAnimationFrame``
+    callback, where the page's own error reporting does not surface it, so the 3D
+    view simply stopped updating.  Reproduced in the browser on the 20k page
+    (修改对照表 §1.10, 2026-10-15) and again fixed by these strings.
+    """
+
+    def _rebuild_body(self, js: str) -> str:
+        start = js.index("function rebuild()")
+        return js[start: js.index("function eachCloud(", start)]
+
+    def test_every_bucket_that_is_filled_is_also_created(self):
+        js = _app3d_js()
+        body = self._rebuild_body(js)
+        filled = re.findall(r"(buckets\S*?)\.push\(", body)
+        created = re.findall(r"(buckets\S*?) = \[\];", body)
+        # ``order`` is a sibling list, not a bucket; only the four class dicts are.
+        assert "order[key].push(sym)" in body and "order" not in "".join(filled)
+        assert sorted(filled) == sorted(created), (filled, created)
+        assert len(created) == 2, created
+
+    def test_the_ring_bucket_is_created_by_the_same_guard_that_opens_it(self):
+        js = _app3d_js()
+        assert ("if (!buckets.sel.ring) { buckets.sel.ring = []; "
+                "order.sel.push('ring'); }") in js
+        # The half-converted line that produced the TypeError.
+        assert "if (!buckets.sel.ring) order.sel.push('ring');" not in js
+
+    def test_the_selection_count_comes_from_the_ring_bucket(self):
+        """``totals.sel`` is what the sidebar and the readout report."""
+        js = _app3d_js()
+        body = self._rebuild_body(js)
+        assert "totals.sel++;" in body
+        assert "counts = totals;" in body
+
+
+class TestMarkerSizeIsTheFlatFigureSize:
+    """``PointsMaterial.size`` is in CSS pixels; three scales it by the pixel ratio.
+
+    ``WebGLMaterials.refreshMaterialUniforms`` sets the shader uniform to
+    ``material.size * renderer.getPixelRatio()``, so the first version here —
+    which multiplied by the pixel ratio itself as well — drew every marker twice
+    the flat figure's size at DPR 2.  The browser measurements behind that claim
+    are recorded in 修改对照表 §1.10 (2026-10-15): a foreground square measured 18
+    device pixels across after the fix, which is exactly its 9 CSS-pixel diameter
+    at DPR 2, and 36 before it.
+    """
+
+    def test_the_pixel_ratio_is_only_applied_once(self):
+        js = _app3d_js()
+        assert "pixelRatio" not in js
+        # The renderer still needs it for the drawing buffer; that is the one and
+        # only place it belongs.
+        assert "renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2))" in js
+
+    def test_one_reach_constant_drives_every_texture(self):
+        js = _app3d_js()
+        assert "var REACH = 27;" in js
+        assert "ctx.arc(32, 32, REACH, 0, Math.PI * 2);" in js
+        assert "ctx.arc(32, 32, REACH - 3.5, 0, Math.PI * 2);" in js
+        assert "var s = REACH / (r * (EXTENT[symbol] || 1.42));" in js
+        assert "var pad = 32 / REACH;" in js
+        # The literals the constant replaced: an ink radius of 29 or 26 texels
+        # would put the marker at a different fraction of its quad than the
+        # symbol textures use, and the size formula would be wrong for it.
+        assert "ctx.arc(32, 32, 29" not in js
+        assert "ctx.arc(32, 32, 26" not in js
+
+    def test_the_quad_widens_for_symbols_that_reach_past_their_radius(self):
+        js = _app3d_js()
+        start = js.index("function updateSizes()")
+        body = js[start: js.index("/* ─", start)]
+        assert "mesh.material.size = diameter[key] * reach * pad;" in body
+        # The selection ring already stores its own outer radius.
+        assert "var reach = key === 'sel' ? 1 : (EXTENT[sym] || 1.42);" in body
+        assert "sel: selRadius * 2" in body
+
+
+class TestFramesCoalesceUnderDrag:
+    """One draw per animation frame, whatever the mouse does.
+
+    A 1000 Hz pointer fires about sixteen moves per frame, and every one of them
+    used to resize, rebuild-if-dirty and draw synchronously inside the event.  The
+    defect is structural, and it is what these strings pin: a queued frame can be
+    dropped by the compositor, a draw inside an event handler cannot.  How much a
+    synchronous draw costs is machine- and load-dependent, so it is not part of the
+    contract; measured here at 5.03 megapixels the frame itself was 0.10 ms median.
+    """
+
+    def _handler(self, js: str, opener: str, closer: str) -> str:
+        start = js.index(opener)
+        return js[start: js.index(closer, start)]
+
+    def test_the_input_paths_queue_instead_of_drawing(self):
+        js = _app3d_js()
+        cases = [
+            ("canvas.addEventListener('pointermove'", "function endDrag("),
+            ("canvas.addEventListener('wheel'", "canvas.addEventListener('dblclick'"),
+            ("canvas.addEventListener('keydown'", "function hitUnder("),
+        ]
+        for opener, closer in cases:
+            body = self._handler(js, opener, closer)
+            assert "scheduleRender();" in body, opener
+            bare = re.findall(r"(?<!schedule)(?<!flush)(?<!\.)\brender\(\)", body)
+            assert not bare, (opener, bare)
+        assert "window.addEventListener('resize', scheduleRender)" in js
+
+    def test_the_queue_collapses_to_one_draw(self):
+        js = _app3d_js()
+        start = js.index("function scheduleRender()")
+        body = js[start: js.index("function flushRender(", start)]
+        assert "if (pendingFrame) return;" in body
+        assert "pendingFrame = requestAnimationFrame" in body
+        # rAF never runs in a background tab, and a hidden tab must not end up
+        # with a stale picture either.
+        assert "if (document.hidden) { render(); return; }" in body
+
+    def test_the_export_draws_before_reading_the_buffer(self):
+        js = _app3d_js()
+        start = js.index("exportBtn.onclick = function ()")
+        body = js[start: js.index("window.addEventListener('resize'", start)]
+        assert "flushRender();" in body
+        assert body.index("flushRender();") < body.index("canvas.toDataURL")
+
+    def test_an_external_view_change_still_paints_immediately(self):
+        """``pca3d.setView`` is what tests and the hash restore drive."""
+        js = _app3d_js()
+        start = js.index("setView: function (y, p, d)")
+        body = js[start: js.index("setMode: setMode", start)]
+        assert "render();" in body

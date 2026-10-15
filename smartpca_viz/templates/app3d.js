@@ -31,13 +31,16 @@
   var DIM_ALPHA = 0.12;              // the 2D figure's "isolated away" opacity
   var RING_COLOR = '#0f1d2b';        // the 2D selection ring colour
   var LABEL_HEX = '#3b4652';
+  /* Every marker texture puts its outermost ink this many texels from the centre
+     of a 64-px canvas, so one factor turns a texture's reach into the point size
+     that draws it at the flat figure's size. */
+  var REACH = 27;
 
   var AXES = ['PC1', 'PC2', 'PC3'];
   var box = dataBox(points);
   var yaw = DEF_YAW, pitch = DEF_PITCH, dist = DEF_DIST;
   var mode = '2d';
   var dirty = true;
-  var pixelRatio = 1;
   var selRadius = 7;
 
   /* ────────────────────────────────────────────────────────────────
@@ -277,12 +280,12 @@
     ctx.beginPath();
     if (kind === 'dot') {
       ctx.fillStyle = '#ffffff';
-      ctx.arc(32, 32, 29, 0, Math.PI * 2);
+      ctx.arc(32, 32, REACH, 0, Math.PI * 2);
       ctx.fill();
     } else {
       ctx.lineWidth = 7;
       ctx.strokeStyle = '#ffffff';
-      ctx.arc(32, 32, 26, 0, Math.PI * 2);
+      ctx.arc(32, 32, REACH - 3.5, 0, Math.PI * 2);
       ctx.stroke();
     }
     var tex = new THREE.CanvasTexture(c);
@@ -294,6 +297,92 @@
 
   var dotTex = dotTexture('dot');
   var ringTex = dotTexture('ring');
+
+  /* The 2D figure draws each population with a symbol — square, triangle, cross,
+     star — and the legend shows the same one, so a 3D view that drew every point
+     as a disc was throwing away a whole channel the reader already uses.
+
+     The shapes are not re-derived here.  `plot._shapeForPoint()` decides which
+     symbol a point gets (targets, modern background, per-population), and
+     `plot._marker()` builds that symbol's geometry, so the texture is the very
+     node the flat figure draws, rasterised white on transparent.  A symbol's
+     stroke width is absolute in the 2D page, so the marker is drawn at its real
+     radius and scaled up with the canvas transform, which thickens strokes and
+     polygons together and keeps the proportions the page already has. */
+  var EXTENT = {          // how far each symbol reaches, in multiples of its radius
+    square: 1, triangle: 1, diamond: 1, circle: 1, cross: 1,
+    pentagon: 1.15, hexagon: 1.15, x: 1.42, star: 1.35
+  };
+
+  var symbolTex = {};
+
+  function samplePointFor(symbol) {
+    for (var i = 0; i < points.length; i++) {
+      if (plot._shapeForPoint(points[i]) === symbol) return points[i];
+    }
+    return null;
+  }
+
+  function paintMarker(ctx, g) {
+    var kids = g.children;
+    for (var j = 0; j < kids.length; j++) {
+      var el = kids[j];
+      var tag = el.tagName;
+      if (tag === 'polygon') {
+        var pts = el.getAttribute('points').trim().split(/\s+/);
+        ctx.beginPath();
+        for (var k = 0; k < pts.length; k++) {
+          var xy = pts[k].split(',');
+          if (k === 0) ctx.moveTo(+xy[0], +xy[1]); else ctx.lineTo(+xy[0], +xy[1]);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else if (tag === 'rect') {
+        ctx.fillRect(+el.getAttribute('x'), +el.getAttribute('y'),
+          +el.getAttribute('width'), +el.getAttribute('height'));
+      } else if (tag === 'circle') {
+        ctx.beginPath();
+        ctx.arc(+el.getAttribute('cx'), +el.getAttribute('cy'),
+          +el.getAttribute('r'), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (tag === 'path') {
+        // app.js's cross and x are plain M/L paths; Path2D reads that string, so
+        // the stroke stays app.js's geometry rather than a copy of it.
+        ctx.lineWidth = parseFloat(el.getAttribute('stroke-width')) || 0.7;
+        ctx.stroke(new Path2D(el.getAttribute('d')));
+      }
+    }
+  }
+
+  function symbolTexture(symbol) {
+    if (symbolTex[symbol]) return symbolTex[symbol];
+    var p = samplePointFor(symbol);
+    if (!p || typeof plot._marker !== 'function') {
+      symbolTex[symbol] = dotTex;
+      return dotTex;
+    }
+    var r = radiusOf(p) || 4;
+    var c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    var ctx = c.getContext('2d');
+    var s = REACH / (r * (EXTENT[symbol] || 1.42));
+    ctx.save();
+    ctx.translate(32, 32);
+    ctx.scale(s, s);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    paintMarker(ctx, plot._marker(p, 0, 0, r));
+    ctx.restore();
+    var tex = new THREE.CanvasTexture(c);
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    symbolTex[symbol] = tex;
+    return tex;
+  }
 
   function dotMaterial(map) {
     return new THREE.PointsMaterial({
@@ -307,27 +396,41 @@
     });
   }
 
-  // Four classes, mirroring how the 2D figure layers background, standard,
-  // target and selection — one material each, because a Points material has a
-  // single size.
+  /* Four classes, mirroring how the 2D figure layers background, standard,
+     target and selection — and one Points object per (class, symbol) inside each,
+     because a Points material has a single map and a single size.  A class with
+     eight symbols costs eight draw calls, not eight times the points. */
   var clouds = {};
   ['bg', 'fg', 'tg', 'sel'].forEach(function (key) {
+    clouds[key] = { meshes: {}, hits: [] };
+  });
+
+  function cloudFor(key, symbol) {
+    var mesh = clouds[key].meshes[symbol];
+    if (mesh) return mesh;
     var geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
     geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
-    var mesh = new THREE.Points(geo, dotMaterial(key === 'sel' ? ringTex : dotTex));
+    mesh = new THREE.Points(geo,
+      dotMaterial(key === 'sel' ? ringTex : symbolTexture(symbol)));
     mesh.frustumCulled = false;
+    mesh.visible = false;
     scene.add(mesh);
-    clouds[key] = { mesh: mesh, hits: [] };
-  });
+    clouds[key].meshes[symbol] = mesh;
+    return mesh;
+  }
 
   var hitsAll = [];
   var scratch = [0, 0, 0];
   var tmpColor = new THREE.Color();
   var counts = { bg: 0, fg: 0, tg: 0, sel: 0 };
+  var symbolCounts = {};
 
   function rebuild() {
-    var buckets = { bg: [], fg: [], tg: [], sel: [] };
+    var buckets = { bg: {}, fg: {}, tg: {}, sel: {} };
+    var totals = { bg: 0, fg: 0, tg: 0, sel: 0 };
+    var order = { bg: [], fg: [], tg: [], sel: [] };
+    var bySymbol = {};
     var widest = 0;
     for (var i = 0; i < points.length; i++) {
       var p = points[i];
@@ -337,48 +440,85 @@
       var r = radiusOf(p);
       var hit = { x: scratch[0], y: scratch[1], z: scratch[2], r: r, c: rgb, idx: p.idx };
       var key = p.is_target ? 'tg' : (isBackgroundPoint(p) ? 'bg' : 'fg');
-      buckets[key].push(hit);
+      var sym = plot._shapeForPoint(p);
+      if (!buckets[key][sym]) { buckets[key][sym] = []; order[key].push(sym); }
+      buckets[key][sym].push(hit);
+      totals[key]++;
+      bySymbol[sym] = (bySymbol[sym] || 0) + 1;
       if (plot.state.selected.has(p.idx)) {
         var ring = { x: hit.x, y: hit.y, z: hit.z, r: r + 2.5, idx: p.idx };
         widest = Math.max(widest, ring.r);
-        buckets.sel.push(ring);
+        if (!buckets.sel.ring) { buckets.sel.ring = []; order.sel.push('ring'); }
+        buckets.sel.ring.push(ring);
+        totals.sel++;
       }
     }
     // One ring size for the whole selection object; a selected target has to stay
     // inside its ring, so the widest selected point wins.
     selRadius = widest || (plot._pointRadius({ is_target: false }) + 2.5);
+    var drawn = [];
     Object.keys(buckets).forEach(function (key) {
-      var list = buckets[key];
-      var pos = new Float32Array(list.length * 3);
-      var col = new Float32Array(list.length * 3);
-      for (var j = 0; j < list.length; j++) {
-        pos[j * 3] = list[j].x;
-        pos[j * 3 + 1] = list[j].y;
-        pos[j * 3 + 2] = list[j].z;
-        tmpColor.set(key === 'sel' ? RING_COLOR : list[j].c);
-        col[j * 3] = tmpColor.r;
-        col[j * 3 + 1] = tmpColor.g;
-        col[j * 3 + 2] = tmpColor.b;
-      }
-      clouds[key].mesh.geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      clouds[key].mesh.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
-      clouds[key].hits = list;
+      order[key].forEach(function (sym) {
+        var list = buckets[key][sym];
+        var pos = new Float32Array(list.length * 3);
+        var col = new Float32Array(list.length * 3);
+        for (var j = 0; j < list.length; j++) {
+          pos[j * 3] = list[j].x;
+          pos[j * 3 + 1] = list[j].y;
+          pos[j * 3 + 2] = list[j].z;
+          tmpColor.set(key === 'sel' ? RING_COLOR : list[j].c);
+          col[j * 3] = tmpColor.r;
+          col[j * 3 + 1] = tmpColor.g;
+          col[j * 3 + 2] = tmpColor.b;
+        }
+        var mesh = cloudFor(key, sym);
+        mesh.geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        mesh.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        mesh.visible = list.length > 0;
+        if (key !== 'sel') drawn.push.apply(drawn, list);
+      });
+      // A symbol can empty out when its population is filtered away; the object
+      // stays allocated so toggling the filter back does not rebuild the scene.
+      Object.keys(clouds[key].meshes).forEach(function (sym) {
+        if (!buckets[key][sym]) clouds[key].meshes[sym].visible = false;
+      });
+      clouds[key].hits = [].concat.apply([], order[key].map(function (sym) {
+        return buckets[key][sym];
+      }));
     });
-    hitsAll = buckets.bg.concat(buckets.fg, buckets.tg);
-    counts = { bg: buckets.bg.length, fg: buckets.fg.length,
-      tg: buckets.tg.length, sel: buckets.sel.length };
+    hitsAll = clouds.bg.hits.concat(clouds.fg.hits, clouds.tg.hits);
+    counts = totals;
+    symbolCounts = bySymbol;
+  }
+
+  function eachCloud(fn) {
+    ['bg', 'fg', 'tg', 'sel'].forEach(function (key) {
+      Object.keys(clouds[key].meshes).forEach(function (sym) {
+        fn(clouds[key].meshes[sym], key, sym);
+      });
+    });
   }
 
   function updateSizes() {
-    // gl_PointSize is in device pixels: a CSS radius becomes a diameter times the
-    // pixel ratio. Sizes track the 2D sliders because they read the same helpers.
-    var k = 2 * pixelRatio;
-    clouds.bg.mesh.material.size
-      = plot._pointRadius({ is_modern_background: true }) * k;
-    clouds.fg.mesh.material.size
-      = plot._pointRadius({ is_modern_background: false }) * k;
-    clouds.tg.mesh.material.size = plot._targetRadius() * k;
-    clouds.sel.mesh.material.size = selRadius * k;
+    /* Sizes track the 2D sliders because they read the same helpers, and the
+       marker ends up the same physical size as in the flat figure. `size` is in
+       CSS pixels: WebGLMaterials.refreshMaterialUniforms sets the shader uniform
+       to material.size * renderer.getPixelRatio(), so multiplying by the pixel
+       ratio here as well drew every point twice as large. A texture only fills
+       REACH/32 of its quad, so the quad carries the matching 32/REACH headroom,
+       and a symbol that reaches past its radius (star 1.35 r, x 1.42 r) needs a
+       quad that wide. */
+    var diameter = {
+      bg: plot._pointRadius({ is_modern_background: true }) * 2,
+      fg: plot._pointRadius({ is_modern_background: false }) * 2,
+      tg: plot._targetRadius() * 2,
+      sel: selRadius * 2
+    };
+    var pad = 32 / REACH;
+    eachCloud(function (mesh, key, sym) {
+      var reach = key === 'sel' ? 1 : (EXTENT[sym] || 1.42);
+      mesh.material.size = diameter[key] * reach * pad;
+    });
   }
 
   /* ────────────────────────────────────────────────────────────────
@@ -406,13 +546,13 @@
     if (w === lastSize.w && h === lastSize.h) return;
     lastSize.w = w;
     lastSize.h = h;
-    if (renderer) {
-      pixelRatio = renderer.getPixelRatio() || 1;
-      renderer.setSize(w, h, false);
-    }
+    if (renderer) renderer.setSize(w, h, false);
     camera.aspect = w / Math.max(1, h);
     camera.updateProjectionMatrix();
   }
+
+  var pendingFrame = 0;
+  var draws = 0;
 
   function render() {
     if (mode !== '3d') return;
@@ -420,7 +560,32 @@
     placeCamera();
     if (dirty) { rebuild(); dirty = false; }
     updateSizes();
-    if (renderer) renderer.render(scene, camera);
+    if (renderer) { renderer.render(scene, camera); draws++; }
+  }
+
+  /* Input arrives far faster than the screen repaints — a 1000 Hz mouse fires
+     about sixteen pointermove events per frame — so the draws are coalesced into
+     one per animation frame, the same way app.js coalesces the 2D redraw. The
+     camera still turns immediately: hover and click read its matrices, and a chip
+     one frame behind the cursor is worse than a picture one frame behind. */
+  function scheduleRender() {
+    placeCamera();
+    if (document.hidden) { render(); return; }   // rAF does not run in a hidden tab
+    if (pendingFrame) return;
+    pendingFrame = requestAnimationFrame(function () {
+      pendingFrame = 0;
+      render();
+    });
+  }
+
+  /* Drop a queued frame and draw now — what the PNG export needs, because
+     toDataURL reads whatever is in the buffer at that instant. */
+  function flushRender() {
+    if (pendingFrame) {
+      cancelAnimationFrame(pendingFrame);
+      pendingFrame = 0;
+    }
+    render();
   }
 
   /* ────────────────────────────────────────────────────────────────
@@ -585,7 +750,7 @@
       drag.moved += Math.abs(dx) + Math.abs(dy);
       yaw += dx * ROTATE_PER_PX;
       pitch = clamp(pitch + dy * ROTATE_PER_PX, -PITCH_LIMIT, PITCH_LIMIT);
-      render();
+      scheduleRender();
       plot._scheduleHashWrite();
       return;
     }
@@ -613,7 +778,7 @@
     if (mode !== '3d') return;
     ev.preventDefault();
     dist = clamp(dist * Math.exp(ev.deltaY * 0.0012), MIN_DIST, MAX_DIST);
-    render();
+    scheduleRender();
     plot._scheduleHashWrite();
   }, { passive: false });
 
@@ -643,7 +808,7 @@
     } else used = false;
     if (used) {
       ev.preventDefault();
-      render();
+      scheduleRender();
       plot._scheduleHashWrite();
     }
   });
@@ -721,7 +886,7 @@
 
   exportBtn.onclick = function () {
     if (mode !== '3d' || !renderer) return;
-    render();
+    flushRender();
     try {
       var a = document.createElement('a');
       a.href = canvas.toDataURL('image/png');
@@ -734,7 +899,8 @@
     }
   };
 
-  window.addEventListener('resize', function () { render(); });
+  // Dragging a window edge fires this continuously; one draw per frame is enough.
+  window.addEventListener('resize', scheduleRender);
 
   /* ────────────────────────────────────────────────────────────────
      Boot
@@ -755,6 +921,29 @@
     renderer: renderer,
     box: box,
     counts: function () { return counts; },
+    // Which symbol drew how many points, and which objects the scene holds — the
+    // readout that proves the 3D shapes come from the 2D figure rather than a
+    // copy of it.
+    symbols: function () { return symbolCounts; },
+    clouds: function () {
+      var out = {};
+      eachCloud(function (mesh, key, sym) {
+        var img = mesh.material.map && mesh.material.map.image;
+        var ink = -1;
+        if (img && img.getContext) {
+          // Non-transparent pixels of this symbol's texture: the readout that
+          // distinguishes a disc from a cross without anyone eyeballing a
+          // screenshot.
+          var d = img.getContext('2d').getImageData(0, 0, img.width, img.height).data;
+          ink = 0;
+          for (var i = 3; i < d.length; i += 4) if (d[i] > 127) ink++;
+        }
+        out[key + '/' + sym] = { visible: mesh.visible, size: mesh.material.size,
+          points: mesh.geometry.getAttribute('position').count, ink: ink };
+      });
+      return out;
+    },
+    stats: function () { return { draws: draws, queued: pendingFrame > 0 }; },
     view: function () { return { yaw: yaw, pitch: pitch, dist: dist, mode: mode }; },
     setView: function (y, p, d) {
       yaw = y;

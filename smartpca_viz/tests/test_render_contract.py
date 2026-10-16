@@ -1236,3 +1236,86 @@ class TestLabelDeOverlapPass(_LayerFixture):
         })
         assert calls == [], calls
         assert "label_adjust_iter_budget" not in metrics, metrics
+
+
+class TestLeaderLinePaintOrder(_LayerFixture):
+    """G28–G30: the hairline from a label to its point paints below the points.
+
+    Every label adjust_text moves comes with a leader line, and those lines were
+    being drawn over the cloud — a 0.3 pt grey rule across 500 semi-transparent
+    samples reads as scratched-out data.  Two things keep them underneath now,
+    and each needs its own lock because adjustText hides the failure:
+
+    * adjust_text forwards whatever keyword it does not consume to the arrow
+      patch.  One that the patch also rejects raises AttributeError *inside* the
+      constructor, which adjust_text catches and answers by switching to
+      ax.annotate — a carrier at zorder 3, i.e. above the scatter at 2.  So a
+      stale keyword is not a no-op, it is a silent repaint of every leader.
+    * the returned leaders are repainted explicitly instead of being trusted to
+      a branch default, because the two branches disagree (patch 1, annotate 3).
+    """
+
+    CONFIG = {"publication_target_label": True, "modern_label_mode": "population"}
+
+    def _spy(self, monkeypatch, tmp_path, name, carrier):
+        """Install an adjust_text stand-in that leaves leaders the way 1.3.0 does."""
+        import smartpca_viz.render_matplotlib as rm
+
+        captured: dict = {}
+
+        def fake_adjust(texts, **kwargs):
+            from matplotlib.patches import FancyArrowPatch
+
+            ax = kwargs["ax"]
+            made = []
+            for _t in texts:
+                if carrier == "patch":
+                    artist = FancyArrowPatch(posA=(0, 0), posB=(1, 1), arrowstyle="-")
+                    ax.add_patch(artist)
+                else:
+                    artist = ax.annotate(
+                        "", xy=(0, 0), xytext=(1, 1), arrowprops=kwargs["arrowprops"]
+                    )
+                made.append(artist)
+            captured["as_created"] = [round(a.get_zorder(), 3) for a in made]
+            captured["leaders"] = made
+            captured["collection_zorders"] = sorted({c.get_zorder() for c in ax.collections})
+            captured["kwargs"] = sorted(kwargs)
+            return texts, made
+
+        monkeypatch.setattr(rm, "adjust_text", fake_adjust)
+        self._render(tmp_path, name, self.CONFIG)
+        return captured
+
+    def test_only_the_arrowprops_keyword_is_stray(self, monkeypatch, tmp_path):
+        import inspect
+
+        from smartpca_viz.render_matplotlib import adjust_text
+
+        captured = self._spy(monkeypatch, tmp_path, "kw", "patch")
+        known = set(inspect.signature(adjust_text).parameters)
+        stray = set(captured["kwargs"]) - known
+        assert stray == {"arrowprops"}, (
+            f"every one of these is forwarded to the arrow patch, and one the "
+            f"patch rejects moves every leader above the points: {sorted(stray)}"
+        )
+
+    def test_leaders_paint_below_the_sample_points(self, monkeypatch, tmp_path):
+        captured = self._spy(monkeypatch, tmp_path, "below", "patch")
+        # 1 is what the FancyArrowPatch branch starts with, which is also the
+        # modern background cloud's z-order — tied means painted last, so that
+        # default already put a hairline over the dots he complained about.
+        # 2 is the sample scatter, 4 the target markers, 0 the KDE layer.
+        assert captured["as_created"] == [1, 1, 1], captured["as_created"]
+        assert captured["collection_zorders"] == [1, 2, 4], captured["collection_zorders"]
+        after = {round(a.get_zorder(), 3) for a in captured["leaders"]}
+        assert after == {0.9}, after
+        assert max(after) < min(captured["collection_zorders"])
+        assert max(after) > 0
+
+    def test_the_annotate_carrier_is_repainted_too(self, monkeypatch, tmp_path):
+        captured = self._spy(monkeypatch, tmp_path, "fallback", "annotate")
+        # The fallback carrier is what sat on top of the cloud: 3 > 2.
+        assert captured["as_created"] == [3.0, 3.0, 3.0], captured["as_created"]
+        assert {round(a.get_zorder(), 3) for a in captured["leaders"]} == {0.9}
+

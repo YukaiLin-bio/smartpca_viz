@@ -267,6 +267,15 @@ _notified: set[str] = set()
 # See `_adjust_labels` for why the library's own default is not usable here.
 _LABEL_ITER_LIMIT = 200
 
+# Paint order for the leader lines adjust_text leaves behind.  The measured
+# layer map in this figure is: KDE density 0, modern background points 1, class
+# envelopes 1.5, background sample points 2, centroids and group names 3,
+# targets 4, target names 5-6.  0.9 puts a leader above the density and below
+# every point, which is what "the line must not cut across the cloud" means —
+# neither branch default does it (FancyArrowPatch is 1, i.e. painted after the
+# equally-1 background scatter, and the ax.annotate fallback is 3).
+_LEADER_ZORDER = 0.9
+
 
 def _notify(message: str) -> None:
     """Print a warning once per process.
@@ -281,9 +290,10 @@ def _notify(message: str) -> None:
 
 
 def _adjust_labels(texts: list[Any], **kwargs: Any) -> None:
-    """adjust_text() with a deterministic budget and the library's noise muted.
+    """adjust_text() with a deterministic budget, leaders under the points, and
+    the library's noise muted.
 
-    Two things are wrapped here, both because the defaults lie:
+    Three things are wrapped here, two because the defaults lie:
 
     * adjustText 1.3.0 ends its signature with "if both are None, time_lim is
       set to 1 seconds".  A wall-clock cap makes the placed labels a function of
@@ -301,6 +311,14 @@ def _adjust_labels(texts: list[Any], **kwargs: Any) -> None:
       our output.  The call is wrapped rather than the library patched, so the
       suppression is visible at every site, and anything adjust_text writes to
       stderr (its logger, its warnings) still reaches the user.
+    * the leader lines it returns carry no z-order of their own that we can rely
+      on: the ``FancyArrowPatch`` branch defaults to 1, which is the modern
+      background scatter's own z-order and therefore paints after it, and the
+      ``ax.annotate`` fallback it takes whenever the constructor raises
+      ``AttributeError`` — which any keyword this adjustText build does not
+      recognize triggers, because the leftovers are forwarded to the patch —
+      lands at 3, i.e. above every point on the figure.  Every leader is
+      therefore repainted explicitly to ``_LEADER_ZORDER``.
     """
     if not texts:
         return
@@ -311,9 +329,14 @@ def _adjust_labels(texts: list[Any], **kwargs: Any) -> None:
 
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            adjust_text(texts, **kwargs)
+            placed = adjust_text(texts, **kwargs)
     except Exception:
-        pass  # adjust_text may fail on some inputs
+        return  # adjust_text may fail on some inputs
+    # 1.3.0 returns (texts, patches); the patches are the leaders, and are
+    # either FancyArrowPatch or, in the fallback, empty Annotation carriers.
+    if isinstance(placed, tuple) and len(placed) == 2:
+        for leader in placed[1]:
+            leader.set_zorder(_LEADER_ZORDER)
 
 
 # ─── Publication PDF ─────────────────────────────────────────────
@@ -1297,6 +1320,13 @@ def generate_publication_pdf_matplotlib(
                     "label placement falls back to its one-second time budget and "
                     "may differ between runs and machines (pip install -U adjustText)"
                 )
+            # No force_points here: adjustText 1.3.0 has no such keyword (its
+            # equivalent is force_static), so it used to be forwarded to the
+            # arrow patch, raise AttributeError inside the constructor, and push
+            # every leader into the ax.annotate fallback that paints at zorder 3
+            # — over the background points.  Point-repulsion strength is left at
+            # this adjustText build's default, which is what the placed labels
+            # were computed with all along.
             _adjust_labels(
                 all_labels, ax=ax,
                 arrowprops=dict(
@@ -1304,7 +1334,7 @@ def generate_publication_pdf_matplotlib(
                     color="#555555" if is_nature else "black",
                     lw=arrow_lw,
                 ),
-                force_text=0.8, force_points=0.3,
+                force_text=0.8,
             )
 
     # ── Equal aspect ────────────────────────────────────────────

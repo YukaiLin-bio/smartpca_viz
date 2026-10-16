@@ -1507,38 +1507,46 @@ class TestFragmentRoundTrip:
         assert out["ellipseUi"] == ["ellipses-off", False], out["ellipseUi"]
 
 
-# A tilted cloud, because a circle proves nothing about the rotation term.
+# A tilted cloud, because a circle proves nothing about the rotation term.  The
+# third coordinate is deliberately neither a copy of nor a clean multiple of the
+# first two: the 3D view draws the same statistic on the other two pairs of
+# columns, and a planar fixture would let a wrong pair pass unseen.
 _ELLIPSE_GROUPS = {
-    "Ancient": [(0.02, 0.31), (0.44, 0.72), (-0.31, -0.24), (0.19, 0.05),
-                (0.55, 0.93)],
-    "Modern": [(0.01, -0.9), (-0.05, -0.62), (0.07, -0.7), (0.02, -0.85)],
-    "Pair": [(0.3, 0.3), (-0.3, -0.3)],
-    "Single": [(-0.8, 0.66)],
+    "Ancient": [(0.02, 0.31, 0.10), (0.44, 0.72, -0.28), (-0.31, -0.24, 0.55),
+                (0.19, 0.05, 0.02), (0.55, 0.93, -0.61)],
+    "Modern": [(0.01, -0.9, 0.22), (-0.05, -0.62, -0.35), (0.07, -0.7, 0.41),
+               (0.02, -0.85, -0.08)],
+    "Pair": [(0.3, 0.3, 0.9), (-0.3, -0.3, -0.9)],
+    "Single": [(-0.8, 0.66, 0.15)],
 }
 _ELLIPSE_POP = {"Ancient": "P1", "Modern": "P2", "Pair": "P2", "Single": "P1"}
 # Rows the layer must keep out of every class: two far-flung targets and two
 # far-flung background samples, so a leak would show up as a wrong mean.
 _ELLIPSE_EXTRA = [
     {"sample_id": "T1", "group": "Ancient", "population": "P1",
-     "PC1": 9.0, "PC2": 9.0, "is_target": True, "is_modern_background": False},
+     "PC1": 9.0, "PC2": 9.0, "PC3": 9.0,
+     "is_target": True, "is_modern_background": False},
     {"sample_id": "T2", "group": "Modern", "population": "P2",
-     "PC1": -9.0, "PC2": -9.0, "is_target": True, "is_modern_background": False},
+     "PC1": -9.0, "PC2": -9.0, "PC3": -9.0,
+     "is_target": True, "is_modern_background": False},
     {"sample_id": "B1", "group": "Single", "population": "P1",
-     "PC1": 5.0, "PC2": 5.0, "is_target": False, "is_modern_background": True},
+     "PC1": 5.0, "PC2": 5.0, "PC3": -5.0,
+     "is_target": False, "is_modern_background": True},
     {"sample_id": "B2", "group": "Ghost", "population": "P3",
-     "PC1": -5.0, "PC2": 5.0, "is_target": False, "is_modern_background": True},
+     "PC1": -5.0, "PC2": 5.0, "PC3": 5.0,
+     "is_target": False, "is_modern_background": True},
 ]
 
 
 def _ellipse_payload() -> list[dict]:
     rows = []
     for group, pts in _ELLIPSE_GROUPS.items():
-        for i, (pc1, pc2) in enumerate(pts):
+        for i, (pc1, pc2, pc3) in enumerate(pts):
             rows.append({
                 "sample_id": f"{group}{i}",
                 "group": group,
                 "population": _ELLIPSE_POP[group],
-                "PC1": pc1, "PC2": pc2,
+                "PC1": pc1, "PC2": pc2, "PC3": pc3,
                 "group_color": "#1f77b4", "population_color": "#d62728",
                 "is_target": False, "is_modern_background": False,
             })
@@ -1585,10 +1593,12 @@ def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
             _js_constant("ELLIPSE_STROKE_WIDTH"),
             _js_constant("ELLIPSE_DIM_OPACITY"),
             "var PCAPlot = function () {};",
+            _js_method("_pairEllipse") + ";",
             _js_method("_buildClassEllipses") + ";",
             _js_method("_classEllipses") + ";",
             _js_method("_ellipsePixelScale") + ";",
             _js_method("_ellipseStyle") + ";",
+            _js_method("_ellipseInk") + ";",
             _js_method("_drawClassEllipses") + ";",
             _js_method("_frame") + ";",
             _js_method("_plotFrame") + ";",
@@ -1617,6 +1627,20 @@ def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
             "  drawn.push(a); return a; };",
             "var cache = c._classEllipses();",
             "c._drawClassEllipses({ appendChild: function (e) {} });",
+            # The three principal planes, taken the way the 3D view takes them:
+            # the class's own members from the cache, then one _pairEllipse call
+            # per pair of columns.
+            "var pairs = {};",
+            "cache.order.forEach(function (name) {",
+            "  if (!cache.byName[name]) return;",
+            "  var m = cache.members[name];",
+            "  var zs = m.rows.map(function (r) { return +r.PC3; });",
+            "  pairs[name] = { xy: c._pairEllipse(m.xs, m.ys),",
+            "    xz: c._pairEllipse(m.xs, zs), yz: c._pairEllipse(m.ys, zs),",
+            "    means: [c._pairEllipse(m.xs, zs).meanY,",
+            "            c._pairEllipse(m.ys, zs).meanY],",
+            "    n: m.rows.length };",
+            "});",
             "var proj = {};",
             "c.p.points.forEach(function (p) {"
             "  if (p.is_target || p.is_modern_background) return;"
@@ -1626,9 +1650,12 @@ def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
             "process.stdout.write(JSON.stringify({",
             "  classes: Object.keys(cache.byName),",
             "  ellipses: cache.byName,",
+            "  members: Object.keys(cache.members),",
+            "  pairs: pairs,",
             "  drawn: drawn,",
             "  proj: proj,",
             "  scale: c._ellipsePixelScale(),",
+            "  ink: c._ellipseInk(),",
             "  pxY: c._sy(0) - c._sy(1)",
             "}));",
         ]
@@ -1668,8 +1695,8 @@ class TestNinetyFiveEllipseLayer:
         for group, pts in _ELLIPSE_GROUPS.items():
             if group not in out["ellipses"]:
                 continue
-            xs = [x for x, _ in pts]
-            ys = [y for _, y in pts]
+            xs = [t[0] for t in pts]
+            ys = [t[1] for t in pts]
             st = _group_stats(xs, ys)
             a, b, theta = _ellipse_axes(st)
             got = out["ellipses"][group]
@@ -1685,6 +1712,45 @@ class TestNinetyFiveEllipseLayer:
                 if want:
                     gap = max(gap, abs(value - want) / abs(want))
         assert gap < 1e-14, gap
+
+    def test_the_two_planes_only_the_3d_view_uses_come_from_the_same_helper(self):
+        """G33: PC1/PC3 and PC2/PC3 exist nowhere in the flat figure.
+
+        The 3D view takes them out of the cache's own member rows with one
+        ``_pairEllipse`` call per pair of columns, which is why the fixture below
+        carries a third coordinate: nothing else in this file would notice a
+        wrong column pair, so all three planes are compared here against the
+        same ``_group_stats`` / ``_ellipse_axes`` the paper's figure uses.
+        """
+        from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
+
+        out = _run_ellipse_math("group")
+        # The rows travel with the cache, including the classes too small to draw.
+        assert sorted(out["members"]) == ["Ancient", "Modern", "Pair", "Single"]
+        assert sorted(out["pairs"]) == sorted(out["classes"])
+        for group, pts in _ELLIPSE_GROUPS.items():
+            planes = out["pairs"].get(group)
+            if not planes:
+                continue
+            cols = [[t[i] for t in pts] for i in (0, 1, 2)]
+            for key, pair in (("xy", (0, 1)), ("xz", (0, 2)), ("yz", (1, 2))):
+                st = _group_stats(cols[pair[0]], cols[pair[1]])
+                a, b, theta = _ellipse_axes(st)
+                got = planes[key]
+                assert got["n"] == len(pts), (group, key)
+                assert got["meanX"] == pytest.approx(st["mean_x"], rel=1e-15)
+                assert got["meanY"] == pytest.approx(st["mean_y"], rel=1e-15)
+                assert got["a"] == pytest.approx(a, rel=1e-15), (group, key)
+                assert got["b"] == pytest.approx(b, rel=1e-15), (group, key)
+                assert got["theta"] == pytest.approx(theta, rel=1e-15), (group, key)
+            # The first plane is not a second computation: it is the cached object.
+            for field in ("n", "meanX", "meanY", "a", "b", "theta"):
+                assert planes["xy"][field] == out["ellipses"][group][field], group
+        # And the inking the 3D view borrows is these four numbers, not new ones.
+        assert out["ink"] == {"fill": _js_number("ELLIPSE_FILL_OPACITY"),
+                              "stroke": _js_number("ELLIPSE_STROKE_OPACITY"),
+                              "width": _js_number("ELLIPSE_STROKE_WIDTH"),
+                              "dim": _js_number("ELLIPSE_DIM_OPACITY")}
 
     def test_a_class_needs_three_samples_and_excludes_the_other_rows(self):
         out = _run_ellipse_math("group")
@@ -1831,11 +1897,19 @@ class TestEllipseWiring:
         assert _js_number("ELLIPSE_FILL_OPACITY") == 0.06
         assert _js_number("ELLIPSE_STROKE_OPACITY") == 0.50
 
-    def test_the_3d_page_says_the_layer_stays_two_dimensional(self):
+    def test_the_3d_page_says_which_layers_stayed_two_dimensional(self):
+        """G33: the note used to promise this layer never left the flat figure.
+
+        The 3D view now draws the 95% ellipse as three rings, so the sentence has
+        to name what really is still behind — density and the convex hull — and
+        must not keep the old claim, which is what a reader would otherwise trust.
+        """
         js3d = (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
-        assert "ellipse" in js3d, (
-            "the 3D note has to tell the reader that a plane-defined layer "
-            "stays with the 2D figure")
+        assert "The 95% ellipses become rings in the three coordinate planes" in js3d
+        assert "convex hull stay with the flat figure" in js3d
+        assert "stay with the 2D figure" not in js3d, (
+            "the ellipse layer no longer stays in 2D; the note is a claim, "
+            "not a comment")
 
 
 def _run_export_math(dpi: object, print_width_mm: float | None,

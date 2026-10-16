@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -37,7 +38,11 @@ from smartpca_viz.parser import (
     parse_evec,
 )
 from smartpca_viz.render_html import THREE_SHA256
-from smartpca_viz.render_matplotlib import HAS_MATPLOTLIB
+from smartpca_viz.render_matplotlib import (
+    HAS_MATPLOTLIB,
+    _ellipse_axes,
+    _group_stats,
+)
 
 NODE = shutil.which("node")
 TEMPLATE_DIR = Path(__file__).parent.parent / "templates"
@@ -947,3 +952,248 @@ class TestFramesCoalesceUnderDrag:
         start = js.index("setView: function (y, p, d)")
         body = js[start: js.index("setMode: setMode", start)]
         assert "render();" in body
+
+
+# ── the two layers the 3D view adds on top of the points ─────────────────
+
+# A class with real spread on all three axes.  A flat fixture would let a ring be
+# built from the wrong pair of columns and still look like an ellipse: two of the
+# three rings are statistics the 2D page never computes.
+_RING_CLASS = [
+    {"PC1": 0.02, "PC2": 0.31, "PC3": 0.10},
+    {"PC1": 0.44, "PC2": 0.72, "PC3": -0.28},
+    {"PC1": -0.31, "PC2": -0.24, "PC3": 0.55},
+    {"PC1": 0.19, "PC2": 0.05, "PC3": 0.02},
+    {"PC1": 0.55, "PC2": 0.93, "PC3": -0.61},
+]
+# Which two columns each ring spans, and which column its plane is pinned to.
+_RING_PLANES = [((0, 1), 2), ((0, 2), 1), ((1, 2), 0)]
+
+
+def _ring_segments() -> int:
+    line = re.search(r"^  var RING_SEGMENTS = (\d+);$", _app3d_js(), re.M)
+    assert line, "app3d.js no longer states how many segments a ring has"
+    return int(line.group(1))
+
+
+def _python_ellipse(xs: list[float], ys: list[float]) -> dict[str, float]:
+    """The static figure's own 95% ellipse for one pair of columns."""
+    stats = _group_stats(xs, ys)
+    a, b, theta = _ellipse_axes(stats)
+    return {"a": a, "b": b, "theta": theta,
+            "meanX": stats["mean_x"], "meanY": stats["mean_y"]}
+
+
+_RING_HARNESS = "\n".join(
+    [
+        _pure_3d_chunk(),
+        "var points = JSON.parse(process.argv[2]);",
+        "var b = dataBox(points);",
+        "var ell = JSON.parse(process.argv[3]);",
+        "var SEG = +process.argv[4];",
+        "var PLANES = [[0, 1, 2], [0, 2, 1], [1, 2, 0]];",
+        "var rings = [];",
+        "for (var pl = 0; pl < 3; pl++) {",
+        "  var pair = [PLANES[pl][0], PLANES[pl][1]], fixed = PLANES[pl][2];",
+        "  var e = ell[pl], pc = [0, 0, 0], pt = [0, 0], w = [0, 0, 0];",
+        "  var verts = [];",
+        "  for (var s = 0; s < SEG; s++) {",
+        "    for (var step = 0; step < 2; step++) {",
+        "      var t = ((s + step) % SEG) / SEG * Math.PI * 2;",
+        "      ellipseAt(e, t, pt);",
+        "      pc[pair[0]] = pt[0]; pc[pair[1]] = pt[1]; pc[fixed] = e.pin;",
+        "      dataToWorld(pc, b, w);",
+        "      verts.push([w[0], w[1], w[2]]);",
+        "    }",
+        "  }",
+        "  rings.push(verts);",
+        "}",
+        "process.stdout.write(JSON.stringify({ box: b, rings: rings }));",
+    ]
+)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestEnvelopeRingsAreTheFlatEllipseInSpace:
+    """G33: the 3D envelope is the 2D ellipse, three times, at one scale.
+
+    ``_pairEllipse`` agreeing with ``_ellipse_axes`` is already pinned by the
+    2D contract, and the browser probe showed the page reading its rings out of
+    that one cache.  What is checked here is the rest of the chain — that
+    ``ellipseAt`` un-rotates the way matplotlib's ``Ellipse(angle=)`` does, that a
+    plane is pinned at the class mean of the axis it skips, and that the world
+    mapping puts a PC3 length and a PC1 length on the same scale.
+    """
+
+    def _rings(self):
+        seg = _ring_segments()
+        cols = [[p[a] for p in _RING_CLASS] for a in ("PC1", "PC2", "PC3")]
+        means = [sum(c) / len(c) for c in cols]
+        ellipses = []
+        for pair, fixed in _RING_PLANES:
+            e = _python_ellipse(cols[pair[0]], cols[pair[1]])
+            e["pin"] = means[fixed]
+            ellipses.append(e)
+        out = _run_node(_RING_HARNESS, json.dumps(_RING_CLASS),
+                        json.dumps(ellipses), str(seg))
+        return out["box"], out["rings"], cols, means, ellipses, seg
+
+    def _expected(self, box, e, pair, fixed, means, seg):
+        k = 2 / box["span"]
+        rad = math.radians(e["theta"])
+        verts = []
+        for s in range(seg):
+            for step in (0, 1):
+                t = ((s + step) % seg) / seg * 2 * math.pi
+                gx, gy = e["a"] * math.cos(t), e["b"] * math.sin(t)
+                pc = [0.0, 0.0, 0.0]
+                pc[pair[0]] = e["meanX"] + gx * math.cos(rad) - gy * math.sin(rad)
+                pc[pair[1]] = e["meanY"] + gx * math.sin(rad) + gy * math.cos(rad)
+                pc[fixed] = means[fixed]
+                verts.append([(pc[i] - box["mid"][i]) * k for i in range(3)])
+        return verts
+
+    def test_every_ring_is_the_static_figures_ellipse_of_its_pair(self):
+        box, rings, cols, means, ellipses, seg = self._rings()
+        for (pair, fixed), e, got in zip(_RING_PLANES, ellipses, rings):
+            want = self._expected(box, e, pair, fixed, means, seg)
+            # Flat, because pytest.approx refuses nested structures.
+            assert [v for p in got for v in p] == pytest.approx(
+                [v for p in want for v in p], rel=1e-12, abs=1e-15), pair
+
+    def test_a_plane_is_pinned_at_the_class_mean_of_the_axis_it_skips(self):
+        box, rings, cols, means, ellipses, seg = self._rings()
+        k = 2 / box["span"]
+        for (pair, fixed), got in zip(_RING_PLANES, rings):
+            held = [v[fixed] for v in got]
+            assert max(held) == pytest.approx(min(held), abs=1e-15), (
+                "the ring is supposed to lie in one plane")
+            assert held[0] == pytest.approx((means[fixed] - box["mid"][fixed]) * k,
+                                            rel=1e-12, abs=1e-15)
+
+    def test_a_ring_closes_and_holds_exactly_one_turn(self):
+        _, rings, _, _, _, seg = self._rings()
+        for got in rings:
+            assert len(got) == seg * 2
+            assert got[-1] == got[0], "the last segment has to come back to t = 0"
+            assert len({tuple(v) for v in got}) == seg
+
+
+class TestEnvelopeRingsReadTheFlatFigure:
+    """The 3D layer borrows the page's statistics; it never restates them."""
+
+    def test_the_three_planes_are_the_three_pairs_of_columns(self):
+        js = _app3d_js()
+        assert "var PLANES = [{ pair: [0, 1], third: 2 }," in js
+        assert "{ pair: [0, 2], third: 1 }," in js and "{ pair: [1, 2], third: 0 }]" in js
+
+    def test_the_shared_ring_is_the_very_object_the_2d_layer_drew(self):
+        js = _app3d_js()
+        start = js.index("function ringShape(name, cache)")
+        body = js[start: js.index("function ringMesh(name)", start)]
+        assert "var e = pl === 0 ? cache.byName[name]" in body
+        assert ": plot._pairEllipse(cols[pair[0]], cols[pair[1]]);" in body
+        # Membership comes from the cache's own rows, so app.js never has to
+        # learn that a third axis exists to hand the 3D view its classes.
+        assert "members.rows[r].PC3" in body
+        assert "cov" not in body, "the ring builder must not compute covariance itself"
+
+    def test_the_layer_and_each_class_are_gated_the_way_2d_gates_them(self):
+        js = _app3d_js()
+        start = js.index("function drawEnvelope()")
+        body = js[start: js.index("Target nameplates", start)]
+        assert "plot.state.showEllipses ? plot._classEllipses() : null" in body
+        assert "var style = plot._ellipseStyle(name);" in body
+        assert "var ink = cache ? plot._ellipseInk() : null;" in body
+        assert "mixToWhite(shape.color, ink.stroke * style.opacity)" in body
+
+    def test_a_ring_is_under_the_points_and_bakes_its_alpha_into_the_colour(self):
+        """A transparent material would be queued after the opaque clouds.
+
+        renderOrder cannot save it — three paints every transparent object after
+        every opaque one — so the only way to sit under a sample is to be opaque
+        with the white already mixed in, exactly as the point colours do it.
+        """
+        js = _app3d_js()
+        assert "var RING_ORDER = -1;" in js and "var LEADER_ORDER = -2;" in js
+        start = js.index("function ringMesh(name)")
+        body = js[start: js.index("function drawEnvelope()", start)]
+        assert "transparent: false, depthTest: false, depthWrite: false" in body
+        assert "mesh.renderOrder = RING_ORDER;" in body
+        assert "new THREE.LineSegments(" in body
+
+    def test_one_mesh_carries_all_three_rings_of_a_class(self):
+        js = _app3d_js()
+        assert "var pos = new Float32Array(PLANES.length * RING_SEGMENTS * 6);" in js
+        assert js.count("new THREE.BufferAttribute(shape.pos, 3)") == 1
+
+
+class TestTargetNameplatesInThe3dScene:
+    """G34: the targets keep their names in the depth view, and stay legible."""
+
+    def test_only_visible_targets_get_a_plate(self):
+        js = _app3d_js()
+        start = js.index("function buildNames()")
+        body = js[start: js.index("function viewPx(", start)]
+        assert "if (!p.is_target || !plot._visible(p)) continue;" in body
+        assert "if (labelsOn) {" in body
+        # The plates are chosen with the clouds, so a filter change has to go
+        # through a rebuild rather than a repaint.
+        click = js[js.index("labelBtn.onclick = function ()"):
+                   js.index("Interaction", js.index("labelBtn.onclick = function ()"))]
+        assert "dirty = true;" in click
+        assert "labelsOn = !labelsOn;" in click
+
+    def test_a_plate_is_measured_in_pixels_not_in_depth(self):
+        js = _app3d_js()
+        assert "sizeAttenuation: !screenFixed" in js
+        start = js.index("function layoutNames()")
+        body = js[start: js.index("Camera, sizing, the frame", start)]
+        assert "var perPx = 2 * Math.tan(camera.fov * (Math.PI / 360)) / vh;" in body
+        assert "var plate = NAME_PLATE_PX * perPx;" in body
+        assert "tag.hPx = NAME_PLATE_PX;" in body
+
+    def test_a_plate_that_would_land_on_another_moves_out_or_gives_up(self):
+        """The pile this replaces was real: 47 targets, 640 overlapping pairs.
+
+        Nearest wins, then the four quadrants, then one plate-height farther out
+        per ring — at the default view one fixed leader puts all forty-seven in
+        that same 640-pair pile and, taken nearest first, fits two of them,
+        while the fan fits sixteen without one overlap.
+        """
+        js = _app3d_js()
+        assert "var NAME_RINGS = 6;" in js
+        assert "var NAME_STEP_PX = NAME_PLATE_PX;" in js
+        start = js.index("function layoutNames()")
+        body = js[start: js.index("Camera, sizing, the frame", start)]
+        assert "return nameTags[a].depth - nameTags[b].depth;" in body
+        assert "for (var q = 0; q < NAME_RINGS && !placed; q++) {" in body
+        assert "for (var d = 0; d < 4 && !placed; d++) {" in body
+        assert "if (x0 < 0 || y0 < 0 || x1 > vw || y1 > vh) continue;" in body
+        assert "if (rectBusy(x0, y0, x1, y1, NAME_PLATE_PX)) continue;" in body
+        assert "rectMark(x0, y0, x1, y1, NAME_PLATE_PX);" in body
+        assert body.index("rectBusy") < body.index("rectMark")
+
+    def test_the_leader_is_under_everything_it_points_at(self):
+        js = _app3d_js()
+        assert "leaderObj.renderOrder = LEADER_ORDER;" in js
+        assert "color: LABEL_HEX, transparent: false, depthTest: false" in js
+        start = js.index("function collapseLeader(tag)")
+        body = js[start: js.index("function layoutNames()", start)]
+        assert "leaderPos[s + 3] = tag.wx;" in body, (
+            "an unplaced plate collapses its leader to a point, which draws nothing")
+
+    def test_the_switch_is_3d_only_and_persists_as_a_fourth_field(self):
+        js = _app3d_js()
+        assert "labelBtn.id = 'toggleNames3d';" in js
+        assert "labelBtn.disabled = true;" in js
+        assert "labelBtn.disabled = !on;" in js
+        assert "return s + '&d3=' + [round6(yaw), round6(pitch), round6(dist)," in js
+        assert "labelsOn ? 1 : 0].join(',');" in js
+        assert "if (n.length < 3 || n.length > 4 || !n.slice(0, 3).every(isFinite)) return;" in js
+        assert "if (isFinite(n[3])) labelsOn = n[3] !== 0;" in js
+
+    def test_the_note_tells_the_reader_what_stayed_behind(self):
+        js = _app3d_js()
+        assert "The 95% ellipses become rings in the three coordinate planes; density and " in js
+        assert "convex hull stay with the flat figure.'" in js

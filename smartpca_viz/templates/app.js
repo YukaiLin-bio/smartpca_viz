@@ -942,6 +942,44 @@
   var ELLIPSE_STROKE_WIDTH = 1;
   var ELLIPSE_DIM_OPACITY = 0.15;
 
+  /* The statistics of one class in the plane spanned by two coordinate arrays:
+     the mean, the sample covariance, its two eigenvalues and the angle of the
+     major axis.  Axis-agnostic on purpose — the 3D view asks for the same
+     statistic on other pairs of columns, and a helper that took column names
+     would force this file to know which axes exist. */
+  PCAPlot.prototype._pairEllipse = function (xs, ys) {
+    var n = xs.length;
+    if (n < 3) return null;   // a hull of 2 is a line and of 1 a dot: same rule here
+    // Two passes, in payload order, because that is what the Python does: the
+    // contract test compares the two float-for-float and a one-pass sum of
+    // squares would not agree bit for bit.
+    var meanX = 0, meanY = 0;
+    for (var k = 0; k < n; k++) { meanX += xs[k]; meanY += ys[k]; }
+    meanX /= n; meanY /= n;
+    var vx = 0, vy = 0, cov = 0;
+    for (var m = 0; m < n; m++) {
+      var dx = xs[m] - meanX, dy = ys[m] - meanY;
+      vx += dx * dx; vy += dy * dy; cov += dx * dy;
+    }
+    vx /= (n - 1); vy /= (n - 1); cov /= (n - 1);
+
+    var trace = vx + vy;
+    var dd = Math.sqrt(Math.max((vx - vy) * (vx - vy) + 4.0 * cov * cov, 0.0));
+    var lam1 = Math.max((trace + dd) / 2.0, 0.0);
+    var lam2 = Math.max((trace - dd) / 2.0, 0.0);
+    return {
+      n: n,
+      meanX: meanX, meanY: meanY,
+      a: Math.sqrt(lam1) * ELLIPSE_SCALE,
+      b: Math.sqrt(lam2) * ELLIPSE_SCALE,
+      // degrees, counter-clockwise from +x in data space, as matplotlib's
+      // Ellipse(angle=) takes it.  The multiply order mirrors math.degrees()
+      // in _ellipse_axes: half the angle first, then the conversion factor,
+      // so the two agree bit for bit rather than merely closely.
+      theta: Math.atan2(2.0 * cov, vx - vy) * 0.5 * (180.0 / Math.PI)
+    };
+  };
+
   /* One ellipse per class of the dimension currently coloured by, built over
      every member of the class — samples the user has hidden still define the
      spread, exactly as in the static figure, which knows nothing about the
@@ -960,50 +998,27 @@
       if (name === undefined || name === null) continue;
       var bucket = names[name];
       if (!bucket) {
-        bucket = names[name] = { xs: [], ys: [], color: p[dim + '_color'] || '#666666' };
+        bucket = names[name] = { xs: [], ys: [], rows: [],
+          color: p[dim + '_color'] || '#666666' };
         order.push(name);
       }
       bucket.xs.push(+p.PC1);
       bucket.ys.push(+p.PC2);
+      // The members themselves, so another view can take the same class over a
+      // different pair of columns without re-deciding who belongs to it.
+      bucket.rows.push(p);
     }
 
+    var self = this;
     var byName = {};
     order.forEach(function (name) {
       var bucket = names[name];
-      var xs = bucket.xs, ys = bucket.ys;
-      var n = xs.length;
-      if (n < 3) return;   // a hull of 2 is a line and of 1 a dot: same rule here
-      // Two passes, in payload order, because that is what the Python does: the
-      // contract test compares the two float-for-float and a one-pass sum of
-      // squares would not agree bit for bit.
-      var meanX = 0, meanY = 0;
-      for (var k = 0; k < n; k++) { meanX += xs[k]; meanY += ys[k]; }
-      meanX /= n; meanY /= n;
-      var vx = 0, vy = 0, cov = 0;
-      for (var m = 0; m < n; m++) {
-        var dx = xs[m] - meanX, dy = ys[m] - meanY;
-        vx += dx * dx; vy += dy * dy; cov += dx * dy;
-      }
-      vx /= (n - 1); vy /= (n - 1); cov /= (n - 1);
-
-      var trace = vx + vy;
-      var dd = Math.sqrt(Math.max((vx - vy) * (vx - vy) + 4.0 * cov * cov, 0.0));
-      var lam1 = Math.max((trace + dd) / 2.0, 0.0);
-      var lam2 = Math.max((trace - dd) / 2.0, 0.0);
-      byName[name] = {
-        n: n,
-        meanX: meanX, meanY: meanY,
-        a: Math.sqrt(lam1) * ELLIPSE_SCALE,
-        b: Math.sqrt(lam2) * ELLIPSE_SCALE,
-        // degrees, counter-clockwise from +x in data space, as matplotlib's
-        // Ellipse(angle=) takes it.  The multiply order mirrors math.degrees()
-        // in _ellipse_axes: half the angle first, then the conversion factor,
-        // so the two agree bit for bit rather than merely closely.
-        theta: Math.atan2(2.0 * cov, vx - vy) * 0.5 * (180.0 / Math.PI),
-        color: bucket.color
-      };
+      var e = self._pairEllipse(bucket.xs, bucket.ys);
+      if (!e) return;
+      e.color = bucket.color;
+      byName[name] = e;
     });
-    return { dim: dim, order: order, byName: byName };
+    return { dim: dim, order: order, byName: byName, members: names };
   };
 
   PCAPlot.prototype._classEllipses = function () {
@@ -1040,10 +1055,23 @@
     return { opacity: 1 };
   };
 
+  /* How the layer is inked: the three weights the flat figure's envelope uses,
+     handed out as one object so the SVG path, the canvas export and the 3D view
+     cannot each carry their own copy of a number. */
+  PCAPlot.prototype._ellipseInk = function () {
+    return {
+      fill: ELLIPSE_FILL_OPACITY,
+      stroke: ELLIPSE_STROKE_OPACITY,
+      width: ELLIPSE_STROKE_WIDTH,
+      dim: ELLIPSE_DIM_OPACITY
+    };
+  };
+
   PCAPlot.prototype._drawClassEllipses = function (layer) {
     if (!this.state.showEllipses) return;
     var cache = this._classEllipses();
     var k = this._ellipsePixelScale();
+    var ink = this._ellipseInk();
     var self = this;
     cache.order.forEach(function (name) {
       var e = cache.byName[name];
@@ -1058,9 +1086,9 @@
         rx: e.a * k, ry: e.b * k,
         transform: 'rotate(' + (-e.theta) + ' ' + self._sx(e.meanX)
           + ' ' + self._sy(e.meanY) + ')',
-        fill: e.color, 'fill-opacity': ELLIPSE_FILL_OPACITY,
-        stroke: e.color, 'stroke-opacity': ELLIPSE_STROKE_OPACITY,
-        'stroke-width': ELLIPSE_STROKE_WIDTH,
+        fill: e.color, 'fill-opacity': ink.fill,
+        stroke: e.color, 'stroke-opacity': ink.stroke,
+        'stroke-width': ink.width,
         opacity: style.opacity,
         'pointer-events': 'none'
       }));
@@ -1071,6 +1099,7 @@
     if (!this.state.showEllipses) return;
     var cache = this._classEllipses();
     var k = this._ellipsePixelScale();
+    var ink = this._ellipseInk();
     var self = this;
     cache.order.forEach(function (name) {
       var e = cache.byName[name];
@@ -1083,11 +1112,11 @@
       ctx.beginPath();
       ctx.ellipse(cx, cy, e.a * k, e.b * k, -e.theta * Math.PI / 180, 0, 2 * Math.PI);
       ctx.fillStyle = e.color;
-      ctx.globalAlpha = style.opacity * ELLIPSE_FILL_OPACITY;
+      ctx.globalAlpha = style.opacity * ink.fill;
       ctx.fill();
       ctx.strokeStyle = e.color;
-      ctx.lineWidth = ELLIPSE_STROKE_WIDTH;
-      ctx.globalAlpha = style.opacity * ELLIPSE_STROKE_OPACITY;
+      ctx.lineWidth = ink.width;
+      ctx.globalAlpha = style.opacity * ink.stroke;
       ctx.stroke();
       ctx.restore();
     });

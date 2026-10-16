@@ -35,6 +35,26 @@
      of a 64-px canvas, so one factor turns a texture's reach into the point size
      that draws it at the flat figure's size. */
   var REACH = 27;
+  /* The flat figure's 95% ellipse is one of three coordinate-plane rings here,
+     so a class reads as an envelope in space rather than as a shape pasted on
+     the front of the cloud.  96 segments keeps the largest ring smooth at the
+     closest allowed zoom. */
+  var RING_SEGMENTS = 96;
+  /* Nameplates keep a constant size on screen, like the markers do.  The canvas
+     is drawn at NAME_CANVAS_PX so the letterforms stay crisp, and the sprite is
+     then scaled so the glyphs land at NAME_GLYPH_PX — the flat figure's label
+     size — whatever the zoom. */
+  var NAME_GLYPH_PX = 10;
+  var NAME_CANVAS_PX = 26;
+  var NAME_PLATE_PX = NAME_GLYPH_PX * (NAME_CANVAS_PX + 8) / NAME_CANVAS_PX;
+  var NAME_LEAD_PX = 9;          // the leader's screen run, past the marker radius
+  var NAME_GAP_PX = 3;           // between the leader's end and the plate's left edge
+  /* A cluster of targets has one patch of sky over it, so a fixed leader length
+     would fit three names and hide forty.  Each candidate throws the plate one
+     plate-height farther out, in the four quadrants, until it finds free pixels:
+     short leaders first, and the fan only as wide as the crowding forces it. */
+  var NAME_STEP_PX = NAME_PLATE_PX;
+  var NAME_RINGS = 6;
 
   var AXES = ['PC1', 'PC2', 'PC3'];
   var box = dataBox(points);
@@ -73,12 +93,37 @@
   }
 
   /* The data cube maps onto a cube of side 2 centred on the origin, so camera
-     distance is a pure zoom and never depends on the units of the PCs. */
-  function worldOf(p, b, out) {
+     distance is a pure zoom and never depends on the units of the PCs.  Written
+     as three data coordinates rather than a payload row because the envelope
+     rings are not payload rows: they are points of a plane the class defines. */
+  var pcScratch = [0, 0, 0];
+
+  function dataToWorld(pc, b, out) {
     var k = 2 / b.span;
-    out[0] = (Number(p.PC1) - b.mid[0]) * k;
-    out[1] = (Number(p.PC2) - b.mid[1]) * k;
-    out[2] = (Number(p.PC3) - b.mid[2]) * k;
+    out[0] = (pc[0] - b.mid[0]) * k;
+    out[1] = (pc[1] - b.mid[1]) * k;
+    out[2] = (pc[2] - b.mid[2]) * k;
+    return out;
+  }
+
+  function worldOf(p, b, out) {
+    pcScratch[0] = Number(p.PC1);
+    pcScratch[1] = Number(p.PC2);
+    pcScratch[2] = Number(p.PC3);
+    return dataToWorld(pcScratch, b, out);
+  }
+
+  /* One point of an ellipse outline, in the two coordinates the outline lives
+     in.  theta is the angle _pairEllipse reports — degrees from +x, the way
+     matplotlib's Ellipse(angle=) and the page's own rotate() take it — and the
+     rotation is applied in the same order as there, so the ring drawn in space
+     is the outline the flat figure drew rather than a second opinion on it. */
+  function ellipseAt(e, t, out) {
+    var rad = e.theta * (Math.PI / 180.0);
+    var ca = Math.cos(rad), sa = Math.sin(rad);
+    var gx = e.a * Math.cos(t), gy = e.b * Math.sin(t);
+    out[0] = e.meanX + gx * ca - gy * sa;
+    out[1] = e.meanY + gx * sa + gy * ca;
     return out;
   }
 
@@ -178,8 +223,8 @@
   note.className = 'plot3d-note';
   note.textContent = '3D view — PC1, PC2 and PC3 share one scale. Drag to rotate, '
     + 'scroll to zoom, double-click or 0 to reset, click a point to select it. '
-    + 'Density, envelope and ellipse layers are defined in a plane and stay with '
-    + 'the 2D figure.';
+    + 'The 95% ellipses become rings in the three coordinate planes; density and '
+    + 'convex hull stay with the flat figure.';
   plot.svg.parentNode.appendChild(note);
 
   var toggle = document.createElement('button');
@@ -194,6 +239,16 @@
   exportBtn.textContent = '3D PNG';
   exportBtn.disabled = true;
   document.getElementById('exportPng').parentNode.appendChild(exportBtn);
+
+  // In the control row next to the view switch, not in base.html: like the rest
+  // of the 3D UI this option only exists on a page that carries a third axis.
+  var labelBtn = document.createElement('button');
+  labelBtn.id = 'toggleNames3d';
+  labelBtn.className = 'toggle on';
+  labelBtn.textContent = 'Target names';
+  labelBtn.setAttribute('aria-pressed', 'true');
+  labelBtn.disabled = true;
+  toggle.parentNode.appendChild(labelBtn);
 
   /* ────────────────────────────────────────────────────────────────
      Renderer, scene, cage and axis labels
@@ -230,7 +285,12 @@
     ));
   }
 
-  function textSprite(text, weight, px, scale) {
+  /* `screenFixed` marks the text that has to stay the same size on screen however
+     far the cloud is zoomed — the target nameplates.  The axis and tick labels
+     are part of the cube and scale with it, so they keep the default behaviour
+     and their `scale` stays a world length.  For a screen-fixed sprite, `scale`
+     is only a starting value: layoutNames() rewrites it every frame. */
+  function textSprite(text, weight, px, scale, screenFixed) {
     var c = document.createElement('canvas');
     var probe = c.getContext('2d');
     var font = weight + ' ' + px + 'px system-ui, -apple-system, "Segoe UI", sans-serif';
@@ -248,10 +308,14 @@
     tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
     var sprite = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex, depthTest: false, transparent: true
+      map: tex, depthTest: false, transparent: true,
+      sizeAttenuation: !screenFixed
     }));
     sprite.scale.set(scale * (w / (px + 8)), scale, 1);
     sprite.renderOrder = 2;
+    // The canvas's own proportions: what a screen-fixed plate has to keep so a
+    // name does not squarish up at one zoom and stretch out at another.
+    sprite.userData.aspect = w / (px + 8);
     return sprite;
   }
 
@@ -489,6 +553,10 @@
     hitsAll = clouds.bg.hits.concat(clouds.fg.hits, clouds.tg.hits);
     counts = totals;
     symbolCounts = bySymbol;
+    // The two layers that ride along with the points rather than being points:
+    // both read state that this function has just walked over.
+    drawEnvelope();
+    buildNames();
   }
 
   function eachCloud(fn) {
@@ -519,6 +587,328 @@
       var reach = key === 'sel' ? 1 : (EXTENT[sym] || 1.42);
       mesh.material.size = diameter[key] * reach * pad;
     });
+  }
+
+  /* ────────────────────────────────────────────────────────────────
+     The 95% envelope: three coordinate-plane rings per class
+     ──────────────────────────────────────────────────────────────── */
+
+  /* Which two data columns a ring spans, and which column its plane is pinned
+     to: the first entry is the flat figure's own ellipse, the other two carry the
+     same statistic into the depth a 2D page cannot show. */
+  var PLANES = [{ pair: [0, 1], third: 2 },
+    { pair: [0, 2], third: 1 },
+    { pair: [1, 2], third: 0 }];
+
+  /* The point clouds draw at three.js's default order, so anything negative here
+     is painted before them and covered by them. */
+  var RING_ORDER = -1;
+  var LEADER_ORDER = -2;
+
+  var ringMeshes = {};                      // class name -> LineSegments, once
+  var ringShapes = { src: null, byName: {} };  // vertices, per ellipse cache
+  var envClasses = 0;
+  var envVertices = 0;
+
+  function meanOf(list) {
+    var s = 0;
+    for (var i = 0; i < list.length; i++) s += list[i];
+    return s / list.length;
+  }
+
+  /* One class's three outlines, in world coordinates.  Built once per class and
+     kept until app.js hands back a different ellipse cache — which is exactly
+     when the colouring dimension changed and the classes are someone else's. */
+  function ringShape(name, cache) {
+    if (ringShapes.byName[name]) return ringShapes.byName[name];
+    var members = cache.members[name];
+    var zs = [];
+    for (var r = 0; r < members.rows.length; r++) zs.push(+members.rows[r].PC3);
+    var cols = [members.xs, members.ys, zs];
+    var means = [meanOf(members.xs), meanOf(members.ys), meanOf(zs)];
+    var pos = new Float32Array(PLANES.length * RING_SEGMENTS * 6);
+    var pt = [0, 0];
+    var pc = [0, 0, 0];
+    var w = [0, 0, 0];
+    var planes = [];
+    var used = 0;
+    for (var pl = 0; pl < PLANES.length; pl++) {
+      var pair = PLANES[pl].pair, fixed = PLANES[pl].third;
+      // The PC1/PC2 ring is drawn out of the very object the 2D layer drew from,
+      // so the two views cannot disagree about the one ellipse they share.
+      var e = pl === 0 ? cache.byName[name]
+        : plot._pairEllipse(cols[pair[0]], cols[pair[1]]);
+      if (!e) continue;                     // degenerate in this plane: draw nothing
+      for (var s = 0; s < RING_SEGMENTS; s++) {
+        // Closed as segments rather than as a loop: one LineSegments per class is
+        // one draw call for all three rings of that class.
+        for (var step = 0; step < 2; step++) {
+          var t = ((s + step) % RING_SEGMENTS) / RING_SEGMENTS * Math.PI * 2;
+          ellipseAt(e, t, pt);
+          pc[pair[0]] = pt[0];
+          pc[pair[1]] = pt[1];
+          pc[fixed] = means[fixed];
+          dataToWorld(pc, box, w);
+          pos[used++] = w[0]; pos[used++] = w[1]; pos[used++] = w[2];
+        }
+      }
+      planes.push({ plane: AXES[pair[0]] + '/' + AXES[pair[1]], n: e.n,
+        meanX: e.meanX, meanY: e.meanY, a: e.a, b: e.b, theta: e.theta });
+    }
+    ringShapes.byName[name] = { pos: pos.slice(0, used), planes: planes,
+      color: cache.byName[name].color };
+    return ringShapes.byName[name];
+  }
+
+  function ringMesh(name) {
+    var mesh = ringMeshes[name];
+    if (mesh) return mesh;
+    var geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    mesh = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
+      transparent: false, depthTest: false, depthWrite: false
+    }));
+    /* Under every sample, which is where the flat figure puts its envelopes: an
+       outline that replaces the cloud it describes is wrong in either view.
+       That needs the opacity baked into the colour, because a transparent
+       material would be queued after the opaque points and would paint over them
+       whatever its depth. */
+    mesh.renderOrder = RING_ORDER;
+    mesh.frustumCulled = false;
+    mesh.visible = false;
+    scene.add(mesh);
+    ringMeshes[name] = mesh;
+    return mesh;
+  }
+
+  function drawEnvelope() {
+    var cache = plot.state.showEllipses ? plot._classEllipses() : null;
+    if (cache && ringShapes.src !== cache) {
+      ringShapes.src = cache;
+      ringShapes.byName = {};
+    }
+    var seen = {};
+    var ink = cache ? plot._ellipseInk() : null;
+    envClasses = 0;
+    envVertices = 0;
+    if (cache) {
+      cache.order.forEach(function (name) {
+        // Which classes are drawn, and how faintly: the same question the 2D page
+        // asks, so the per-row boxes, the hidden rows and the isolated name carry
+        // over to the rings without a second copy of any of those rules.
+        var style = plot._ellipseStyle(name);
+        if (!style || !cache.byName[name]) return;
+        var shape = ringShape(name, cache);
+        var mesh = ringMesh(name);
+        if (mesh.userData.shape !== shape) {
+          mesh.geometry.setAttribute('position',
+            new THREE.BufferAttribute(shape.pos, 3));
+          mesh.userData.shape = shape;
+        }
+        mesh.material.color.set(mixToWhite(shape.color, ink.stroke * style.opacity));
+        mesh.visible = true;
+        seen[name] = true;
+        envClasses++;
+        envVertices += shape.pos.length / 3;
+      });
+    }
+    Object.keys(ringMeshes).forEach(function (name) {
+      if (!seen[name]) ringMeshes[name].visible = false;
+    });
+  }
+
+  /* ────────────────────────────────────────────────────────────────
+     Target nameplates, and the leader that joins each to its sample
+     ──────────────────────────────────────────────────────────────── */
+
+  var labelsOn = true;
+  var nameTags = {};        // point idx -> { sprite, aspect, wx, wy, wz, r }
+  var nameOrder = [];       // idx of every plate this frame has to place
+  var nameView = new THREE.Vector3();
+  var nameElbow = new THREE.Vector3();
+  var namePlate = new THREE.Vector3();
+  var leaderPos = null;
+
+  var leaderObj = new THREE.LineSegments(new THREE.BufferGeometry(),
+    new THREE.LineBasicMaterial({
+      color: LABEL_HEX, transparent: false, depthTest: false, depthWrite: false
+    }));
+  // Below the rings, and below every point: a leader that blacks out a sample is
+  // the mistake the paper figure just made, in a new place.
+  leaderObj.renderOrder = LEADER_ORDER;
+  leaderObj.frustumCulled = false;
+  leaderObj.visible = false;
+  leaderObj.geometry.setAttribute('position',
+    new THREE.BufferAttribute(new Float32Array(0), 3));
+  scene.add(leaderObj);
+
+  function nameTagFor(p) {
+    var tag = nameTags[p.idx];
+    if (tag) return tag;
+    // One canvas per target, kept for the life of the page: a name does not
+    // change when the view turns, and re-rasterising 47 of them per frame is how
+    // a label layer starts to stutter.
+    var text = String(p.sample_id);
+    var sprite = textSprite(text, '600', NAME_CANVAS_PX, NAME_PLATE_PX, true);
+    scene.add(sprite);
+    tag = nameTags[p.idx] = { sprite: sprite, aspect: sprite.userData.aspect,
+      text: text };
+    return tag;
+  }
+
+  function buildNames() {
+    nameOrder.length = 0;
+    var seen = {};
+    if (labelsOn) {
+      for (var i = 0; i < points.length; i++) {
+        var p = points[i];
+        if (!p.is_target || !plot._visible(p)) continue;
+        worldOf(p, box, scratch);
+        var tag = nameTagFor(p);
+        tag.wx = scratch[0]; tag.wy = scratch[1]; tag.wz = scratch[2];
+        tag.r = radiusOf(p);
+        tag.sprite.visible = true;
+        seen[p.idx] = true;
+        nameOrder.push(p.idx);
+      }
+    }
+    Object.keys(nameTags).forEach(function (idx) {
+      if (!seen[idx]) nameTags[idx].sprite.visible = false;
+    });
+    var need = nameOrder.length * 6;
+    if (!leaderPos || leaderPos.length !== need) {
+      leaderPos = new Float32Array(need);
+      leaderObj.geometry.setAttribute('position',
+        new THREE.BufferAttribute(leaderPos, 3));
+    }
+    leaderObj.visible = nameOrder.length > 0;
+  }
+
+  /* Where each plate sits and how wide it is both depend on the camera, so this
+     runs every frame while buildNames() only runs when the data changes.  A
+     screen-fixed sprite keeps its pixel size at any depth: three multiplies the
+     sprite scale by the view depth for exactly this case, so the world length
+     that buys H pixels is H times the field-of-view factor over the viewport. */
+  var nameClip = new THREE.Vector3();
+
+  /* A point in view space to CSS pixels inside the canvas — the same mapping
+     screenOf() reaches, kept so the plate and its leader can be measured in the
+     units they are specified in. */
+  function viewPx(x, y, z, vw, vh) {
+    nameClip.set(x, y, z).applyMatrix4(camera.projectionMatrix);
+    return { x: (nameClip.x * 0.5 + 0.5) * vw, y: (0.5 - nameClip.y * 0.5) * vh };
+  }
+
+  /* Which quadrant a plate is thrown into, tried in this order.  Four candidates
+     buy far more readable names than one fixed direction does: in a cluster of
+     forty targets a single elbow stacks every plate on the same pixels. */
+  var LEAD_DX = [1, 1, -1, -1];
+  var LEAD_DY = [-1, 1, 1, -1];      // view space, where +y is up the screen
+  var layoutOrder = [];
+  var declutter = {};                // cell key -> 1, rebuilt every frame
+  var nameShown = 0, nameHidden = 0;
+
+  /* Occupancy in a grid one plate tall: a name is a handful of cells wide, so
+     placing it costs the same whether forty or four hundred are on screen. */
+  function rectBusy(x0, y0, x1, y1, cell) {
+    var r0 = Math.floor(y0 / cell), r1 = Math.floor(y1 / cell);
+    var c0 = Math.floor(x0 / cell), c1 = Math.floor(x1 / cell);
+    for (var r = r0; r <= r1; r++) {
+      for (var c = c0; c <= c1; c++) if (declutter[c + ':' + r]) return true;
+    }
+    return false;
+  }
+
+  function rectMark(x0, y0, x1, y1, cell) {
+    var r0 = Math.floor(y0 / cell), r1 = Math.floor(y1 / cell);
+    var c0 = Math.floor(x0 / cell), c1 = Math.floor(x1 / cell);
+    for (var r = r0; r <= r1; r++) {
+      for (var c = c0; c <= c1; c++) declutter[c + ':' + r] = 1;
+    }
+  }
+
+  function collapseLeader(tag) {
+    var s = tag.slot * 6;
+    leaderPos[s] = tag.wx; leaderPos[s + 1] = tag.wy; leaderPos[s + 2] = tag.wz;
+    leaderPos[s + 3] = tag.wx; leaderPos[s + 4] = tag.wy; leaderPos[s + 5] = tag.wz;
+    tag.sprite.visible = false;
+    tag.elbowPx = tag.samplePx;
+    tag.platePx = tag.samplePx;
+    tag.placed = false;
+    nameHidden++;
+  }
+
+  function layoutNames() {
+    nameShown = 0; nameHidden = 0;
+    if (!nameOrder.length) { leaderObj.visible = false; return; }
+    var vh = canvas.clientHeight || 1;
+    var vw = canvas.clientWidth || 1;
+    var perPx = 2 * Math.tan(camera.fov * (Math.PI / 360)) / vh;
+    var plate = NAME_PLATE_PX * perPx;
+    declutter = {};
+    layoutOrder.length = 0;
+    for (var i = 0; i < nameOrder.length; i++) {
+      var tag = nameTags[nameOrder[i]];
+      tag.slot = i;
+      nameView.set(tag.wx, tag.wy, tag.wz).applyMatrix4(camera.matrixWorldInverse);
+      tag.depth = -nameView.z;
+      tag.vx = nameView.x; tag.vy = nameView.y; tag.vz = nameView.z;
+      // three multiplies an off-attenuation sprite's scale by the view depth, so
+      // the depth cancels: this is the pixel size the plate will paint at.
+      tag.wPx = plate * tag.aspect / perPx;
+      tag.hPx = NAME_PLATE_PX;
+      tag.sprite.scale.set(plate * tag.aspect, plate, 1);
+      tag.samplePx = viewPx(tag.vx, tag.vy, tag.vz, vw, vh);
+      // At the closest allowed zoom a cube corner is behind the camera; a plate
+      // for it would mirror across the eye, so it and its leader are dropped.
+      if (tag.depth > 0) layoutOrder.push(nameOrder[i]);
+      else collapseLeader(tag);
+    }
+    // The front of the cloud owns the pixels it covers, so nearer names win a
+    // collision and turning the view hands the floor to whoever came forward.
+    layoutOrder.sort(function (a, b) {
+      return nameTags[a].depth - nameTags[b].depth;
+    });
+    for (var k = 0; k < layoutOrder.length; k++) {
+      var t = nameTags[layoutOrder[k]];
+      var up = perPx * t.depth;                  // world units per CSS px, here
+      var wide = plate * t.aspect;
+      var placed = false;
+      for (var q = 0; q < NAME_RINGS && !placed; q++) {
+        var run = (t.r + NAME_LEAD_PX + q * NAME_STEP_PX) * up;
+        for (var d = 0; d < 4 && !placed; d++) {
+          var ex = t.vx + LEAD_DX[d] * run;
+          var ey = t.vy + LEAD_DY[d] * run;
+          var cx = ex + LEAD_DX[d] * (NAME_GAP_PX * up + wide / 2);
+          var pc = viewPx(cx, ey, t.vz, vw, vh);
+          var x0 = pc.x - t.wPx / 2, x1 = pc.x + t.wPx / 2;
+          var y0 = pc.y - t.hPx / 2, y1 = pc.y + t.hPx / 2;
+          // A plate hanging off the edge paints nothing, so it must not be
+          // allowed to spend the cell it would have claimed.
+          if (x0 < 0 || y0 < 0 || x1 > vw || y1 > vh) continue;
+          if (rectBusy(x0, y0, x1, y1, NAME_PLATE_PX)) continue;
+          rectMark(x0, y0, x1, y1, NAME_PLATE_PX);
+          nameElbow.set(ex, ey, t.vz).applyMatrix4(camera.matrixWorld);
+          var s = t.slot * 6;
+          leaderPos[s] = t.wx; leaderPos[s + 1] = t.wy; leaderPos[s + 2] = t.wz;
+          leaderPos[s + 3] = nameElbow.x; leaderPos[s + 4] = nameElbow.y;
+          leaderPos[s + 5] = nameElbow.z;
+          namePlate.set(cx, ey, t.vz).applyMatrix4(camera.matrixWorld);
+          t.sprite.position.copy(namePlate);
+          t.sprite.visible = true;
+          t.elbowPx = viewPx(ex, ey, t.vz, vw, vh);
+          t.platePx = pc;
+          t.dir = d;
+          t.ring = q;
+          t.placed = true;
+          placed = true;
+          nameShown++;
+        }
+      }
+      if (!placed) collapseLeader(t);
+    }
+    leaderObj.geometry.attributes.position.needsUpdate = true;
+    leaderObj.visible = nameShown > 0;
   }
 
   /* ────────────────────────────────────────────────────────────────
@@ -560,6 +950,7 @@
     placeCamera();
     if (dirty) { rebuild(); dirty = false; }
     updateSizes();
+    layoutNames();
     if (renderer) { renderer.render(scene, camera); draws++; }
   }
 
@@ -591,7 +982,8 @@
   /* ────────────────────────────────────────────────────────────────
      Address bar.  app.js owns the fragment, so the 3D view rides along as one
      extra key that only appears while the scene is showing:
-     #d3=yaw,pitch,dist — its presence is what asks for the 3D view.
+     #d3=yaw,pitch,dist,names — its presence is what asks for the 3D view, and
+     the last field is the nameplate switch (1 on, 0 off).
      ──────────────────────────────────────────────────────────────── */
 
   function round6(v) { return String(Math.round(v * 1e6) / 1e6); }
@@ -600,7 +992,8 @@
   plot._encodeState = function () {
     var s = baseEncode();
     if (mode !== '3d') return s;
-    return s + '&d3=' + [round6(yaw), round6(pitch), round6(dist)].join(',');
+    return s + '&d3=' + [round6(yaw), round6(pitch), round6(dist),
+      labelsOn ? 1 : 0].join(',');
   };
 
   function readD3(raw) {
@@ -608,10 +1001,14 @@
     for (var i = 0; i < parts.length; i++) {
       if (parts[i].indexOf('d3=') !== 0) continue;
       var n = parts[i].slice(3).split(',').map(parseFloat);
-      if (n.length !== 3 || !n.every(isFinite)) return;
+      // Three numbers are the whole of the older form; a fourth is accepted only
+      // when it is a number at all, so a damaged address keeps the view.
+      if (n.length < 3 || n.length > 4 || !n.slice(0, 3).every(isFinite)) return;
       yaw = clamp(n[0], -Math.PI * 2, Math.PI * 2);
       pitch = clamp(n[1], -PITCH_LIMIT, PITCH_LIMIT);
       dist = clamp(n[2], MIN_DIST, MAX_DIST);
+      if (isFinite(n[3])) labelsOn = n[3] !== 0;
+      paintLabelButton();
       setMode('3d', true);
       return;
     }
@@ -710,6 +1107,7 @@
     canvas.style.display = on ? 'block' : 'none';
     note.style.display = on ? 'block' : 'none';
     exportBtn.disabled = !on;
+    labelBtn.disabled = !on;
     toggle.classList[on ? 'add' : 'remove']('on');
     toggle.setAttribute('aria-pressed', on ? 'true' : 'false');
     toggle.textContent = on ? '2D view' : '3D view';
@@ -728,6 +1126,22 @@
   }
 
   toggle.onclick = function () { setMode(mode === '3d' ? '2d' : '3d'); };
+
+  function paintLabelButton() {
+    labelBtn.classList[labelsOn ? 'add' : 'remove']('on');
+    labelBtn.setAttribute('aria-pressed', labelsOn ? 'true' : 'false');
+  }
+
+  labelBtn.onclick = function () {
+    labelsOn = !labelsOn;
+    paintLabelButton();
+    // The plates are chosen with the clouds, so this has to go through a rebuild
+    // rather than just a redraw — and a rebuild is what empties the scene when
+    // the switch turns them off.
+    dirty = true;
+    render();
+    plot._scheduleHashWrite();
+  };
 
   /* ────────────────────────────────────────────────────────────────
      Interaction
@@ -944,6 +1358,63 @@
       return out;
     },
     stats: function () { return { draws: draws, queued: pendingFrame > 0 }; },
+    // Which classes the envelope layer is inked for, and the data-space numbers
+    // every ring was built from.  Each class's first plane is the very object the
+    // 2D page drew, so these figures can be laid next to its <ellipse> attributes.
+    envelopes: function () {
+      var out = { requested: !!plot.state.showEllipses, classes: envClasses,
+        vertices: envVertices, dim: plot._classEllipses().dim, byName: {} };
+      Object.keys(ringMeshes).forEach(function (name) {
+        var mesh = ringMeshes[name];
+        if (!mesh.visible) return;
+        var shape = ringShapes.byName[name];
+        out.byName[name] = { planes: shape.planes, vertices: shape.pos.length / 3,
+          color: shape.color, ink: '#' + mesh.material.color.getHexString(),
+          order: mesh.renderOrder, depthTest: mesh.material.depthTest,
+          transparent: mesh.material.transparent,
+          drawn: mesh.geometry.getAttribute('position').count };
+      });
+      return out;
+    },
+    names: function () {
+      var out = { on: labelsOn, count: nameOrder.length, shown: nameShown,
+        hidden: nameHidden, leaderVisible: leaderObj.visible,
+        // Every target has a leader slot, placed or not: an unplaced one is
+        // collapsed to a point, which is what draws nothing.
+        leaderVertices: leaderPos ? leaderPos.length / 3 : 0, tags: [] };
+      for (var i = 0; i < nameOrder.length; i++) {
+        var t = nameTags[nameOrder[i]];
+        out.tags.push({ idx: nameOrder[i], text: t.text, visible: t.sprite.visible,
+          placed: !!t.placed, dir: t.dir, ring: t.ring,
+          samplePx: t.samplePx, elbowPx: t.elbowPx, platePx: t.platePx,
+          wPx: t.wPx, hPx: t.hPx, world: [t.wx, t.wy, t.wz],
+          order: t.sprite.renderOrder,
+          screenFixed: t.sprite.material.sizeAttenuation === false });
+      }
+      return out;
+    },
+    // Who paints under whom.  The point clouds sit at the default order, so a
+    // negative number here is a layer the samples are drawn over — which is how
+    // the flat figure puts an envelope or a leader under what it describes.
+    layers: function () {
+      var pointOrder = null;
+      eachCloud(function (mesh) {
+        if (pointOrder === null) pointOrder = mesh.renderOrder;
+      });
+      var plateOrder = nameOrder.length
+        ? nameTags[nameOrder[0]].sprite.renderOrder : null;
+      return { points: pointOrder, rings: RING_ORDER, leaders: LEADER_ORDER,
+        plates: plateOrder, ink: plot._ellipseInk() };
+    },
+    labelsOn: function () { return labelsOn; },
+    setLabelsOn: function (v) {
+      labelsOn = !!v;
+      paintLabelButton();
+      dirty = true;
+      render();
+      plot._scheduleHashWrite();
+      return labelsOn;
+    },
     view: function () { return { yaw: yaw, pitch: pitch, dist: dist, mode: mode }; },
     setView: function (y, p, d) {
       yaw = y;
@@ -964,10 +1435,16 @@
     constants: {
       DEF_YAW: DEF_YAW, DEF_PITCH: DEF_PITCH, DEF_DIST: DEF_DIST,
       MIN_DIST: MIN_DIST, MAX_DIST: MAX_DIST, PITCH_LIMIT: PITCH_LIMIT,
-      DIM_ALPHA: DIM_ALPHA, RING_COLOR: RING_COLOR
+      DIM_ALPHA: DIM_ALPHA, RING_COLOR: RING_COLOR, REACH: REACH,
+      RING_SEGMENTS: RING_SEGMENTS, RING_ORDER: RING_ORDER,
+      LEADER_ORDER: LEADER_ORDER, NAME_GLYPH_PX: NAME_GLYPH_PX,
+      NAME_CANVAS_PX: NAME_CANVAS_PX, NAME_PLATE_PX: NAME_PLATE_PX,
+      NAME_LEAD_PX: NAME_LEAD_PX, NAME_GAP_PX: NAME_GAP_PX
     },
     mixToWhite: mixToWhite,
     worldOf: function (p) { return worldOf(p, box, [0, 0, 0]); },
+    dataToWorld: function (pc) { return dataToWorld(pc, box, [0, 0, 0]); },
+    ellipseAt: ellipseAt,
     pickPoint: pickPoint
   };
 })();

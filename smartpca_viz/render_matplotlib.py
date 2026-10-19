@@ -457,12 +457,19 @@ def _add_group_envelopes(
     rows: list[dict[str, Any]],
     config: dict[str, Any],
 ) -> None:
-    """Draw one summary per foreground group: envelope, centroid, SD bars.
+    """Draw one summary per modern-background group: envelope, centroid, SD bars.
 
     Colour alone cannot carry 100+ groups — two palette colours close in Lab
     space read as one cloud. The envelope adds a shape-independent second
     channel (spread) without touching the palette, so no group's colour changes
     and the palette tests keep their meaning.
+
+    The layer characterises the reference populations, so it is drawn only over
+    the samples the run marked modern background: an ancient or target group is
+    a handful of individuals placed *among* those clouds, and a 95% region
+    around three of them reads as a claim about a population that is not being
+    sampled.  With no modern background in the input the layer draws nothing,
+    and says so — a silently empty layer looks like a broken switch.
     """
     mode = str(config.get("group_envelope", "none") or "none").lower()
     if mode not in ("convex", "ellipse95"):
@@ -473,13 +480,20 @@ def _add_group_envelopes(
     groups: dict[str, list[dict[str, Any]]] = {}
     order: list[str] = []
     for row in rows:
-        if row.get("is_target") or row.get("is_modern_background"):
+        if not row.get("is_modern_background"):
             continue
         g = row.get("group", "Unknown")
         if g not in groups:
             groups[g] = []
             order.append(g)
         groups[g].append(row)
+
+    if not order:
+        _notify(
+            f"[layers] group_envelope={mode}: nothing drawn — no sample is marked "
+            f"modern background, so no group qualifies (needs --modern-poplist)."
+        )
+        return
 
     skipped = 0
     drawn = 0

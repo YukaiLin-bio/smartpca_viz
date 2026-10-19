@@ -1039,10 +1039,18 @@ class TestGroupEnvelopeMath:
 
 
 class TestGroupEnvelopeLayer(_LayerFixture):
-    """V7: small groups must not produce a shape that asserts nothing."""
+    """V7: the group summary layer, and who is allowed to have one.
+
+    Two rules are pinned here.  A class of two or one must not produce a shape
+    that asserts nothing — the skip is loud, not silent.  And since 2026-10-19
+    the layer only describes the modern background: an ancient group of any size
+    gets no envelope, no centroid and no SD bars, because a 95% region around a
+    handful of ancient individuals reads as a claim about a population nobody
+    sampled.
+    """
 
     @staticmethod
-    def _cloud(group, color, n, spread=0.1):
+    def _cloud(group, color, n, spread=0.1, modern=True):
         rows = []
         for i in range(n):
             t = i / max(n - 1, 1)
@@ -1050,10 +1058,22 @@ class TestGroupEnvelopeLayer(_LayerFixture):
                 "sample_id": f"{group}{i}", "population": f"{group}P{i}", "group": group,
                 "PC1": t + (spread if i % 2 else -spread),
                 "PC2": 1.0 - t,
-                "is_target": False, "is_modern_background": False,
+                "is_target": False, "is_modern_background": modern,
                 "group_color": color, "target_label": "",
             })
         return rows
+
+    def _axes_for(self, mode, rows):
+        """The real thing, on a bare axes: this layer's whole output is artists."""
+        import matplotlib.pyplot as mpl
+
+        from smartpca_viz.render_matplotlib import _add_group_envelopes
+
+        config = default_config()
+        config["group_envelope"] = mode
+        fig, ax = mpl.subplots()
+        _add_group_envelopes(ax, rows, config)
+        return fig, ax
 
     def test_groups_under_three_samples_are_skipped_loudly(self, tmp_path, capsys):
         rows = self._cloud("Big", "#4477AA", 5) + self._cloud("Pair", "#D81B60", 2)
@@ -1069,6 +1089,44 @@ class TestGroupEnvelopeLayer(_LayerFixture):
         capsys.readouterr()
         self._render(tmp_path, "noenv", {"group_envelope": "none"}, rows=rows)
         assert "group_envelope" not in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "mode,shape", [("ellipse95", "Ellipse"), ("convex", "Polygon")])
+    def test_a_group_that_is_not_modern_background_gets_nothing(self, mode, shape):
+        """The gate reaches all three channels, not only the outline.
+
+        Counting artists on a live axes is the honest version of this: a patch
+        list, an errorbar container and the centroid marker are what the layer
+        emits, so "the envelope but not the bars" would show up here as a
+        different count rather than as a passing test.
+        """
+        import matplotlib.pyplot as mpl
+
+        rows = (self._cloud("Reference", "#4477AA", 4)
+                + self._cloud("Forged", "#D81B60", 4, modern=False))
+        fig, ax = self._axes_for(mode, rows)
+        try:
+            assert [type(p).__name__ for p in ax.patches] == [shape], ax.patches
+            assert len(ax.containers) == 1, ax.containers
+            assert sum(1 for line in ax.lines
+                       if line.get_marker() == "+") == 1, ax.lines
+        finally:
+            mpl.close(fig)
+
+    def test_the_layer_says_why_it_drew_nothing(self, tmp_path, capsys):
+        """No modern background in the input is a reachable run, not an error.
+
+        Every scenario without --modern-poplist lands here, so the layer has to
+        announce that it was switched on and had nothing to describe — a silent
+        empty figure reads as a broken switch.
+        """
+        rows = self._cloud("Big", "#4477AA", 5, modern=False)
+        capsys.readouterr()
+        self._render(tmp_path, "nomod", {"group_envelope": "ellipse95"}, rows=rows)
+        err = capsys.readouterr().err
+        assert "group_envelope=ellipse95: nothing drawn" in err, err
+        assert "no sample is marked modern background" in err, err
+        assert "fewer than 3 samples" not in err, err
 
 
 class TestTargetInset(_LayerFixture):

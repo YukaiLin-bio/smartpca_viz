@@ -95,8 +95,10 @@ def default_config() -> dict[str, Any]:
         # Page widths (mm) the figure snaps up to, so it can only ever be an
         # accepted journal width. [] disables snapping.
         "pdf_nature_width_tiers": [],
-        # Group summary layer: convex hull or 95% confidence ellipse per group,
-        # each with a centroid marker and +-1 SD bars on both axes.
+        # Group summary layer: convex hull or 95% confidence ellipse per
+        # modern-background group, each with a centroid marker and +-1 SD bars.
+        # Ancient and target groups are left out on purpose — the layer
+        # characterises the reference clouds the other samples sit among.
         "group_envelope": "none",
         # Second panel magnifying the target cluster and its nearest samples.
         "target_inset": False,

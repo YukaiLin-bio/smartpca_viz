@@ -1511,19 +1511,29 @@ class TestFragmentRoundTrip:
 # third coordinate is deliberately neither a copy of nor a clean multiple of the
 # first two: the 3D view draws the same statistic on the other two pairs of
 # columns, and a planar fixture would let a wrong pair pass unseen.
+# The classes this layer is allowed to summarise: every row below is marked
+# modern background, which is what the gate in ``_buildClassEllipses`` asks for.
 _ELLIPSE_GROUPS = {
-    "Ancient": [(0.02, 0.31, 0.10), (0.44, 0.72, -0.28), (-0.31, -0.24, 0.55),
-                (0.19, 0.05, 0.02), (0.55, 0.93, -0.61)],
+    "Reference": [(0.02, 0.31, 0.10), (0.44, 0.72, -0.28), (-0.31, -0.24, 0.55),
+                  (0.19, 0.05, 0.02), (0.55, 0.93, -0.61)],
     "Modern": [(0.01, -0.9, 0.22), (-0.05, -0.62, -0.35), (0.07, -0.7, 0.41),
                (0.02, -0.85, -0.08)],
     "Pair": [(0.3, 0.3, 0.9), (-0.3, -0.3, -0.9)],
     "Single": [(-0.8, 0.66, 0.15)],
 }
-_ELLIPSE_POP = {"Ancient": "P1", "Modern": "P2", "Pair": "P2", "Single": "P1"}
-# Rows the layer must keep out of every class: two far-flung targets and two
-# far-flung background samples, so a leak would show up as a wrong mean.
+# Foreground samples that belong to no reference cloud.  They are shaped exactly
+# like a class — three of them, enough for an ellipse — and the one thing the
+# layer must now refuse to summarise, because a 95% region around three ancient
+# individuals reads as a claim about a population nobody sampled.
+_ELLIPSE_ANCIENT = [(0.11, 0.13, -0.04), (-0.22, 0.41, 0.30), (0.37, -0.16, 0.08)]
+_ELLIPSE_POP = {"Reference": "P1", "Modern": "P2", "Pair": "P2", "Single": "P1",
+                "Ancient": "P3"}
+# Two far-flung targets, which must stay out of every class they share a label
+# with: a leak would show up as a wrong mean.  The two far-flung background rows
+# are the opposite case — B1 joins a class that was already there, and B2 is the
+# only reason "Ghost" is a class at all.
 _ELLIPSE_EXTRA = [
-    {"sample_id": "T1", "group": "Ancient", "population": "P1",
+    {"sample_id": "T1", "group": "Reference", "population": "P1",
      "PC1": 9.0, "PC2": 9.0, "PC3": 9.0,
      "is_target": True, "is_modern_background": False},
     {"sample_id": "T2", "group": "Modern", "population": "P2",
@@ -1548,8 +1558,17 @@ def _ellipse_payload() -> list[dict]:
                 "population": _ELLIPSE_POP[group],
                 "PC1": pc1, "PC2": pc2, "PC3": pc3,
                 "group_color": "#1f77b4", "population_color": "#d62728",
-                "is_target": False, "is_modern_background": False,
+                "is_target": False, "is_modern_background": True,
             })
+    for i, (pc1, pc2, pc3) in enumerate(_ELLIPSE_ANCIENT):
+        rows.append({
+            "sample_id": f"Ancient{i}",
+            "group": "Ancient",
+            "population": _ELLIPSE_POP["Ancient"],
+            "PC1": pc1, "PC2": pc2, "PC3": pc3,
+            "group_color": "#1f77b4", "population_color": "#d62728",
+            "is_target": False, "is_modern_background": False,
+        })
     rows.extend(_ELLIPSE_EXTRA)
     return rows
 
@@ -1643,7 +1662,7 @@ def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
             "});",
             "var proj = {};",
             "c.p.points.forEach(function (p) {"
-            "  if (p.is_target || p.is_modern_background) return;"
+            "  if (!p.is_modern_background || p.is_target) return;"
             "  var n = p[c.state.colorBy];"
             "  (proj[n] = proj[n] || []).push([c._sx(p.PC1), c._sy(p.PC2)]);"
             "});",
@@ -1691,6 +1710,9 @@ class TestNinetyFiveEllipseLayer:
         from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
 
         out = _run_ellipse_math("group")
+        # The comparison below skips whatever has no ellipse, so pin the set first
+        # — otherwise this test passes by comparing nothing.
+        assert sorted(out["classes"]) == ["Modern", "Reference"], out["classes"]
         gap = 0.0
         for group, pts in _ELLIPSE_GROUPS.items():
             if group not in out["ellipses"]:
@@ -1726,7 +1748,8 @@ class TestNinetyFiveEllipseLayer:
 
         out = _run_ellipse_math("group")
         # The rows travel with the cache, including the classes too small to draw.
-        assert sorted(out["members"]) == ["Ancient", "Modern", "Pair", "Single"]
+        assert sorted(out["members"]) == ["Ghost", "Modern", "Pair", "Reference",
+                                          "Single"], out["members"]
         assert sorted(out["pairs"]) == sorted(out["classes"])
         for group, pts in _ELLIPSE_GROUPS.items():
             planes = out["pairs"].get(group)
@@ -1755,31 +1778,44 @@ class TestNinetyFiveEllipseLayer:
     def test_a_class_needs_three_samples_and_excludes_the_other_rows(self):
         out = _run_ellipse_math("group")
         # n < 3: an envelope of 2 points is a line and of 1 a dot — the same
-        # skip the static figure makes, for the same reason.
+        # skip the static figure makes, for the same reason.  "Single" holds two
+        # here because B1 joins it, which is exactly what a background row does.
         assert "Pair" not in out["ellipses"], out["classes"]
         assert "Single" not in out["ellipses"], out["classes"]
-        assert sorted(out["classes"]) == ["Ancient", "Modern"], out["classes"]
-        # Targets and the modern background are not classes of samples, and the
-        # ±9 / ±5 rows would have wrecked any mean they leaked into.
-        assert "Ghost" not in out["classes"], out["classes"]
-        assert out["ellipses"]["Ancient"]["n"] == 5, out["ellipses"]["Ancient"]
+        assert "Ghost" not in out["ellipses"], out["classes"]
+        assert sorted(out["classes"]) == ["Modern", "Reference"], out["classes"]
+        # The gate this round put in: Ancient has three well-spread members and
+        # none of them is modern background, so the layer has no class to
+        # summarise there.  Its ±9 rows would have wrecked any mean they leaked
+        # into, which is why the class is refused rather than merely dimmed.
+        assert "Ancient" not in out["members"], out["members"]
+        assert out["ellipses"]["Reference"]["n"] == 5, out["ellipses"]["Reference"]
+        # A target sharing a class with a reference cloud stays out of it.
+        assert out["ellipses"]["Modern"]["n"] == 4, out["ellipses"]["Modern"]
 
     def test_the_layer_follows_the_colour_dimension(self):
         by_group = _run_ellipse_math("group")
         by_pop = _run_ellipse_math("population")
-        assert sorted(by_group["classes"]) == ["Ancient", "Modern"]
+        assert sorted(by_group["classes"]) == ["Modern", "Reference"]
         assert sorted(by_pop["classes"]) == ["P1", "P2"], by_pop["classes"]
         # P2 is Modern plus Pair: six samples, wider than either group alone.
+        # P1 is Reference plus Single plus B1: the background rows join the
+        # population they are labelled with, so seven enter, not five.
+        assert by_pop["ellipses"]["P1"]["n"] == 7, by_pop["ellipses"]["P1"]
         assert by_pop["ellipses"]["P2"]["n"] == 6, by_pop["ellipses"]["P2"]
-        assert by_group["ellipses"]["Ancient"]["n"] == 5
+        assert by_group["ellipses"]["Reference"]["n"] == 5
+        # P3 is the three ancient rows plus one background row.  The ancient half
+        # is not counted, so the class is a single sample and draws nothing — the
+        # mixed case is why the gate filters rows rather than whole classes.
+        assert "P3" in by_pop["members"] and "P3" not in by_pop["classes"]
 
     def test_the_ellipse_on_screen_is_the_ellipse_of_the_screen_points(self):
         from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
 
         out = _run_ellipse_math("group")
         drawn = {d["data-class"]: d for d in out["drawn"]}
-        assert sorted(drawn) == ["Ancient", "Modern"], out["drawn"]
-        for group in ("Ancient", "Modern"):
+        assert sorted(drawn) == ["Modern", "Reference"], out["drawn"]
+        for group in ("Reference", "Modern"):
             pts = out["proj"][group]
             a, b, theta = _ellipse_axes(
                 _group_stats([p[0] for p in pts], [p[1] for p in pts]))
@@ -1799,8 +1835,8 @@ class TestNinetyFiveEllipseLayer:
     def test_one_scale_factor_holds_because_the_view_is_isotropic(self):
         out = _run_ellipse_math("group")
         drawn = {d["data-class"]: d for d in out["drawn"]}
-        e = drawn["Ancient"]
-        st = out["ellipses"]["Ancient"]
+        e = drawn["Reference"]
+        st = out["ellipses"]["Reference"]
         # The claim the whole projection rests on: one PC unit is as long on the
         # y axis as on the x axis, so a single factor is legitimate here.
         assert out["scale"] == pytest.approx(out["pxY"], rel=1e-12), out
@@ -1809,23 +1845,23 @@ class TestNinetyFiveEllipseLayer:
 
     def test_hiding_a_class_takes_its_outline_away(self):
         out = _run_ellipse_math("group", hidden=["Modern"])
-        assert [d["data-class"] for d in out["drawn"]] == ["Ancient"], out["drawn"]
+        assert [d["data-class"] for d in out["drawn"]] == ["Reference"], out["drawn"]
         # Fading instead would still be drawing a spread for samples that are
         # not on the page.
 
     def test_isolating_a_name_fades_the_other_outlines(self):
-        out = _run_ellipse_math("group", highlightGroup="Ancient")
+        out = _run_ellipse_math("group", highlightGroup="Reference")
         drawn = {d["data-class"]: d for d in out["drawn"]}
-        assert drawn["Ancient"]["opacity"] == 1
+        assert drawn["Reference"]["opacity"] == 1
         assert drawn["Modern"]["opacity"] == _js_number("ELLIPSE_DIM_OPACITY"), (
             "the isolated class stays solid, the rest fade with the points")
 
     def test_the_per_class_box_leaves_one_class_out(self):
-        out = _run_ellipse_math("group", off=["Ancient"])
+        out = _run_ellipse_math("group", off=["Reference"])
         assert [d["data-class"] for d in out["drawn"]] == ["Modern"], out["drawn"]
         # The statistics are untouched — the class is still a class, the user
         # just does not want its outline.
-        assert "Ancient" in out["classes"], out["classes"]
+        assert "Reference" in out["classes"], out["classes"]
 
 
 class TestEllipseWiring:
@@ -1980,7 +2016,7 @@ def _run_context_text(rows: list[dict] | None = None, **state) -> dict:
     payload = {
         "points": _ctx_payload() if rows is None else rows,
         "project": "SYNTHctx",
-        "groups": ["Ancient", "Modern", "Pair", "Single", "Ghost"],
+        "groups": ["Reference", "Modern", "Pair", "Single", "Ancient", "Ghost"],
         "populations": ["P1", "P2", "P3"],
         "xLabel": "PC1 (1.55%)",
         "yLabel": "PC2 (3.20%)",
@@ -2059,15 +2095,21 @@ class TestAnalysisContext:
         # why this file can still hold a table for an axis it has no name for.
         assert out["axes"] == ["PC1", "PC2", "PC3"]
         by_name = {r[0]: r for r in rows}
-        # The classes of the coloured dimension, and nothing else: "Ghost" exists
-        # only as a modern-background row, so it is not a class of samples here —
-        # the same exclusion that keeps a background cloud from being averaged in.
-        assert sorted(by_name) == ["Ancient", "Modern", "Pair", "Single"]
+        # The classes the layer is allowed to describe, and nothing else: the
+        # ancient rows have their own group and are not modern background, so the
+        # table has no "Ancient" — the same refusal the drawn figure makes.
+        # "Ghost" is here for the opposite reason: one background row is a class
+        # of one, and a class of one still gets a row, with dashes.
+        assert sorted(by_name) == ["Ghost", "Modern", "Pair", "Reference", "Single"]
+        assert "Ancient" not in by_name, sorted(by_name)
         gap = 0.0
+        # Single counts B1, so the n written for it is the class's, not the
+        # fixture group's.
+        want_n = {"Reference": 5, "Modern": 4, "Pair": 2, "Single": 2}
         for group, pts in _ELLIPSE_GROUPS.items():
             row = by_name[group]
-            assert row[1] == str(len(pts)), (group, row)
-            if len(pts) < 3:
+            assert row[1] == str(want_n[group]), (group, row)
+            if int(row[1]) < 3:
                 assert row[2:] == ["-"] * 9, (group, row)
                 continue
             x1 = [t[0] for t in pts]
@@ -2090,8 +2132,9 @@ class TestAnalysisContext:
         # dash count: two cells per axis plus the three ellipse columns.
         out = _run_context_text()
         rows = {r[0]: r for r in _ctx_tsv(out["text"], "class")[1]}
-        assert rows["Pair"][1] == "2" and rows["Single"][1] == "1"
-        for name in ("Pair", "Single"):
+        assert rows["Pair"][1] == "2" and rows["Single"][1] == "2"
+        assert rows["Ghost"][1] == "1"
+        for name in ("Pair", "Single", "Ghost"):
             assert rows[name][2:] == ["-"] * (2 * len(out["axes"]) + 3), (name, rows[name])
 
     def test_coordinates_survive_the_trip_without_losing_a_bit(self):
@@ -2121,11 +2164,11 @@ class TestAnalysisContext:
         picked = _run_context_text(selected=[0, 3, 6])
         header, rows = _ctx_tsv(picked["text"], "sample_id", nth=2)
         assert header[:3] == ["sample_id", "population", "group"]
-        assert [r[0] for r in rows] == ["Ancient0", "Ancient3", "Modern1"]
+        assert [r[0] for r in rows] == ["Reference0", "Reference3", "Modern1"]
         # The coordinates are the payload's, not the ellipse cache's: a hidden or
         # isolated class still reports what it is, because the selection is by
         # sample, not by class.
-        assert float(rows[0][3]) == _ELLIPSE_GROUPS["Ancient"][0][0]
+        assert float(rows[0][3]) == _ELLIPSE_GROUPS["Reference"][0][0]
 
     def test_the_view_state_is_reported_as_the_view_state(self):
         # The per-dimension sets have to be read off the dimension being coloured
@@ -2158,9 +2201,9 @@ class TestAnalysisContext:
         # Nothing was dropped along the way: the counts are the payload's.
         rows = _ctx_payload()
         assert f"  total: {len(rows)}" in by_pop
-        assert ("  target: 2 | modern background and not target: 2"
-                " | neither: 12") in by_pop
-        assert "  group labels: 5 | population labels: 3" in by_pop
+        assert ("  target: 2 | modern background and not target: 14"
+                " | neither: 3") in by_pop
+        assert "  group labels: 6 | population labels: 3" in by_pop
 
     def test_the_prose_is_closed_and_the_axes_are_the_payload_s(self):
         out = _run_context_text()
@@ -2201,9 +2244,12 @@ class TestAnalysisContext:
         reachable figure is one where every class is a single sample."""
         rows = _ctx_payload()
         for i, row in enumerate(rows):
+            # Every row is made its own modern-background class: this is the
+            # smallest figure the gate still allows a table for, and each of its
+            # rows has to read as no statistics rather than vanish.
             row["group"] = f"C{i}"
             row["is_target"] = False
-            row["is_modern_background"] = False
+            row["is_modern_background"] = True
         out = _run_context_text(rows)
         text = out["text"]
         _, table = _ctx_tsv(text, "class")

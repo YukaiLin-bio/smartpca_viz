@@ -364,9 +364,10 @@
       targetScale: 1,
       modernLabelByPop: false,
       showPopLabels: false,
-      // 95% data ellipses, one per class of the dimension currently coloured
-      // (see _classEllipses).  Off by default: it is an interpretation layer,
-      // not a decoration, and the page must open as it did before.
+      // 95% data ellipses, one per modern-background class of the dimension
+      // currently coloured (see _classEllipses).  Off by default: it is an
+      // interpretation layer, not a decoration, and the page must open as it
+      // did before.
       showEllipses: false,
       ellipseOffGroups: new Set(),
       ellipseOffPops: new Set()
@@ -986,19 +987,20 @@
   };
 
   /* One ellipse per class of the dimension currently coloured by, built over
-     every member of the class — samples the user has hidden still define the
-     spread, exactly as in the static figure, which knows nothing about the
-     browser's visibility state.  Targets and the modern background are left
-     out for the same reason as there: they are not groups of samples in this
-     sense, and a background cloud of 100k points would draw one huge ellipse
-     over the whole plot. */
+     the members the run marked modern background — samples the user has hidden
+     still define the spread, exactly as in the static figure, which knows
+     nothing about the browser's visibility state.  The gate is the same one
+     there: this layer characterises the reference clouds, and an ancient or
+     target class is a few individuals placed among them, not a population being
+     sampled.  So a class with no modern-background member has no ellipse here
+     either, and the static figure's group_envelope layer draws none for it. */
   PCAPlot.prototype._buildClassEllipses = function (dim) {
     var names = {};
     var order = [];
     var pts = this.p.points;
     for (var i = 0; i < pts.length; i++) {
       var p = pts[i];
-      if (p.is_target || p.is_modern_background) continue;
+      if (!p.is_modern_background) continue;
       var name = p[dim];
       if (name === undefined || name === null) continue;
       var bucket = names[name];
@@ -2026,18 +2028,19 @@
 
     out.push('');
     out.push('Per-' + dim + ' statistics');
-    out.push('Over every member of the class, not over what is visible now — the same');
-    out.push('rule the ellipse layer and the static figure use.  The classes are the');
-    out.push('values of the dimension being coloured by; targets and the modern');
-    out.push('background are not counted among them, again as in the figure.');
+    out.push('Over every modern-background member of the class, not over what is');
+    out.push('visible now — the same rule the ellipse layer and the static figure');
+    out.push('use.  Only the classes that hold a modern background are listed,');
+    out.push('because that is what this layer describes: an ancient or target-only');
+    out.push('class gets no ellipse in the figure, so it gets no row here.');
     out.push('Every column is a quantity the drawn ellipse is made of: mean is its');
     out.push('centre, sd is the spread along that axis (the sample SD, /(n-1)), one');
     out.push('pair per axis the page was given; ellipse_a and ellipse_b are the');
     out.push('semi-axes of the 95% ellipse in the first two axes, in PC units, and');
     out.push('theta_deg its tilt, counter-clockwise from the first axis.  Nothing is');
     out.push('rounded — a number is written to the last digit the page holds.  A');
-    out.push('class with fewer than 3 members has no statistics under that same');
-    out.push('rule, and reads "-".');
+    out.push('class with fewer than 3 modern-background members has no statistics');
+    out.push('under that same rule, and reads "-".');
     out.push('');
     var head = ['class', 'n'];
     axes.forEach(function (ax) { head.push(ax + '_mean'); head.push(ax + '_sd'); });

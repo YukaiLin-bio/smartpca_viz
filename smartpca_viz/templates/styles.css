@@ -303,6 +303,11 @@ section {
   box-shadow: 0 1px 3px rgba(0,0,0,.06);
   display: grid;
   grid-template-rows: 1fr auto;
+  /* One screenful is the default, and --legend-extra-height is what the legend
+     layout adds to it when the panels no longer fit in the bands around the
+     square.  The plot box itself is width-limited, so the extra height goes to
+     the legend and not to a bigger scatter. */
+  min-height: calc(100vh - 24px + var(--legend-extra-height, 0px));
 }
 
 #plot {
@@ -433,10 +438,55 @@ section {
   border-color: #b7c6d4;
 }
 
-.legendPanel .item {
-  margin: 0;
+/* ── Flow legend ── */
+
+/* One row per population made a column 95 entries tall, and its width was set
+   by the longest name in it: lower_YR_Dinggong_Longshan_o1 measures 166 px at
+   this size, so no panel holding it could be narrow enough to fit beside the
+   plot, and no panel short enough to fit above or below it could hold all its
+   rows.  The names now run on like a paragraph — each .pop is one atomic inline
+   box, so a marker and its name never split, but the block wraps — which makes a
+   panel a few lines tall and leaves the rows all visible, exactly as before.
+   min-width goes to 0 because the 150 px floor was sized for the old columns. */
+.legendPanel.flow {
+  padding: 4px 7px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  min-width: 0;
+  max-width: 200px;
+}
+
+.legendPanel.flow .legendTitle {
+  font-weight: 600;
+  margin-bottom: 1px;
+}
+
+.legendPanel.flow .poplist {
+  white-space: normal;
+}
+
+.legendPanel.flow .pop {
   white-space: nowrap;
-  line-height: 1.3;
+}
+
+/* Real element, real spaces — see the note in _drawLegend on why the comma
+   between names cannot be generated content. */
+.legendPanel.flow .sep {
+  color: #9aa7b4;
+}
+
+.legendPanel.flow .swatch {
+  width: 8px;
+  height: 8px;
+  margin-right: 3px;
+  vertical-align: middle;
+}
+
+.legendPanel.flow .legendMarker {
+  width: 10px;
+  height: 10px;
+  vertical-align: -1px;
+  margin-right: 3px;
 }
 
 .legendTitle {

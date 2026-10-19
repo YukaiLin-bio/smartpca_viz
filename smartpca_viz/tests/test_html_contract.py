@@ -167,6 +167,54 @@ class TestShapeCoverage:
             _function_body(_js(), "function exportLegendMarker("), "exportLegendMarker"
         )
 
+    def test_no_legend_marker_repeats_an_attribute(self):
+        """An exported .svg is XML, and a duplicate attribute truncates the file.
+
+        The cross and the x are strokes with nothing inside them, and both marker
+        builders used to say so by appending `fill="none"` to a common string that
+        already carried a `fill`.  The on-screen legend swallows that — an HTML
+        parser keeps the last value — but `DOMParser` refuses the export: on the
+        monk page it stopped at byte 213,286 of 248,357, so every `.svg` drawn with
+        a cross-shaped population (the Han groups) came back cut off.
+        """
+        if NODE is None:
+            pytest.skip("node is not installed")
+        shapes = sorted(set(SYMBOLS) | ENUMS["target_shape"])
+        harness = "\n".join([
+            # esc() is stubbed, not spliced: its body contains a regex literal with
+            # quotes in it, which is the one thing _block()'s scanner cannot follow.
+            "function esc(s) { return String(s); }",
+            "var PAYLOAD = {config: {}};",
+            _free_function("legendMarkerHtml") + ";",
+            _free_function("exportLegendMarker") + ";",
+            "var shapes = " + json.dumps(shapes) + ";",
+            "var frags = [];",
+            "shapes.concat(['unlisted']).forEach(function (s) {",
+            "  [false, true].forEach(function (t) {",
+            "    frags.push(legendMarkerHtml(s, '#1F6FB2', t));",
+            "    frags.push(exportLegendMarker(s, '#1F6FB2', t, 14, 14));",
+            "  });",
+            "});",
+            r"var dups = [];",
+            r"frags.forEach(function (frag, i) {",
+            r"  (frag.match(/<[^>]*>/g) || []).forEach(function (el) {",
+            r"    var names = (el.match(/\s([a-zA-Z-]+)=/g) || [])",
+            r"      .map(function (m) { return m.trim().slice(0, -1); });",
+            "    var seen = {};",
+            "    names.forEach(function (n) { seen[n] = (seen[n] || 0) + 1; });",
+            "    Object.keys(seen).forEach(function (n) {",
+            "      if (seen[n] > 1) dups.push(i + ' repeats ' + n);",
+            "    });",
+            "  });",
+            "});",
+            "process.stdout.write(JSON.stringify({checked: frags.length, dups: dups}));",
+        ])
+        out = _run_node_legend(harness, [])
+        assert out["checked"] == (len(shapes) + 1) * 4, out
+        assert out["dups"] == [], f"{out['dups']} — the export cannot be parsed back"
+        # fill=none has to survive the de-duplication, or a cross exports solid.
+        assert 'fill="none"' in _free_function("exportLegendMarker")
+
     def test_canvas_marker_covers_every_shape(self):
         """The canvas path backs the PNG/PDF export; a gap silently drops markers."""
         self._assert_covers(_function_body(_js(), "function drawCanvasMarker("), "drawCanvasMarker")
@@ -374,7 +422,7 @@ class TestIsotropicView:
         assert "(v.minX + v.maxX) / 2" in sq and "(v.minY + v.maxY) / 2" in sq
 
     def test_plot_box_is_square(self):
-        frame = _function_body(_js(), "PCAPlot.prototype._plotFrame = function")
+        frame = _function_body(_js(), "function plotFrameFromSize(w, h)")
         assert "Math.min(right - left, ybot - ytop)" in frame
         for side in (
             "left = cx - box / 2",
@@ -382,7 +430,14 @@ class TestIsotropicView:
             "ytop = cy - box / 2",
             "ybot = cy + box / 2",
         ):
-            assert side in frame, f"_plotFrame must re-centre on {side}"
+            assert side in frame, f"plotFrameFromSize must re-centre on {side}"
+        # The page reads its own frame through the method, so a second copy of
+        # the arithmetic — the one the legend layout would have to keep in step —
+        # must not exist.
+        delegate = _function_body(_js(), "PCAPlot.prototype._plotFrame = function")
+        assert "plotFrameFromSize(" in delegate, (
+            "_plotFrame must be the delegation, not a re-derivation"
+        )
 
     def test_every_view_writer_goes_through_the_square(self):
         js = _js()
@@ -461,7 +516,7 @@ def _run_view_math(points, width: int, height: int) -> dict:
             _js_method("_squareView") + ";",
             _js_method("_ext") + ";",
             _js_method("_dataBounds") + ";",
-            _js_method("_plotFrame") + ";",
+            *_js_frame(),
             _js_method("_frame") + ";",
             _js_method("_sx") + ";",
             _js_method("_sy") + ";",
@@ -546,6 +601,16 @@ def _js_methods(*names: str) -> list[str]:
     return [_js_method(n) + ";" for n in names]
 
 
+def _js_frame() -> list[str]:
+    """The frame maths — the method and the pure helper it now delegates to.
+
+    A harness that splices in ``_plotFrame`` alone gets a ReferenceError, and one
+    that pastes a copy of ``plotFrameFromSize`` in instead stops testing the
+    page's arithmetic.  So the pair is always extracted together.
+    """
+    return [_js_method("_plotFrame") + ";", _free_function("plotFrameFromSize") + ";"]
+
+
 # The helpers the merged-cloud path needs, extracted and run under node with a
 # stub element factory: "20k samples become six paths and still answer a hover"
 # is arithmetic about the page, and no amount of string scanning proves it.
@@ -553,6 +618,7 @@ _BATCH_HELPERS = [
     "var MUTED_STRENGTH = 0.42;",
     _free_function("mutedColor") + ";",
     _free_function("circleSubpath") + ";",
+    _free_function("plotFrameFromSize") + ";",
     "var PCAPlot = function () {};",
     *_js_methods(
         "_color", "_alpha", "_dim", "_pointRadius", "_targetRadius",
@@ -736,17 +802,42 @@ class TestLegendCanvasUsesInstanceConfig:
 class TestLegendPositionsSurviveRebuild:
     """A dragged legend panel keeps its place when a button restyles the legend."""
 
-    def test_rebuild_snapshots_the_on_screen_positions(self):
-        rebuild = _function_body(_js(), "function rebuildLegendLayer()")
-        assert "legendUserPos[p.dataset.group]" in rebuild, (
-            "a legend rebuild must record where each panel currently sits"
+    def test_only_a_drag_pins_a_panel(self):
+        """A rebuild re-flows the panels it did not move by hand.
+
+        Snapshotting every position made the packer's own output as pinned as the
+        user's, so a toggle that changed the panel sizes re-packed nothing and
+        kept the old x-cursor: two panels measured 22 px inside each other on the
+        monk page.  The drag handler and the URL fragment are the only writers.
+        """
+        js = _js()
+        assert "legendUserPos" not in _function_body(js, "function rebuildLegendLayer()"), (
+            "a legend rebuild must not record where each panel currently sits"
+        )
+        spans = []
+        for decl in ("function makeDraggable", "PCAPlot.prototype._applyState"):
+            brace = js.index("{", js.index("function", js.index(decl)))
+            spans.append((brace, brace + len(_block(js, brace))))
+        outside = [m.start() for m in re.finditer(r"legendUserPos\[[^\]]+\] =", js)
+                   if not any(a <= m.start() <= b for a, b in spans)]
+        assert not outside, (
+            f"legendUserPos is written outside a drag and a shared link at "
+            f"offsets {outside}"
         )
 
-    def test_rebuild_restores_positions_before_falling_back_to_lanes(self):
-        legend = _function_body(_js(), "PCAPlot.prototype._drawLegend")
-        assert "legendUserPos[g.group]" in legend
-        assert "chooseLegendLane" in legend, "groups new to the legend still need auto layout"
-        assert legend.index("legendUserPos[g.group]") < legend.index("chooseLegendLane")
+    def test_rebuild_restores_positions_before_auto_layout(self):
+        """A panel the user placed is never re-packed, however the bands change."""
+        draw = _function_body(_js(), "PCAPlot.prototype._drawLegend = function")
+        assert "this._layoutLegend(layer)" in draw, (
+            "groups new to the legend still need automatic layout"
+        )
+        layout = _function_body(_js(), "PCAPlot.prototype._layoutLegend = function")
+        assert "legendUserPos[panel.dataset.group]" in layout
+        assert layout.index("legendUserPos[panel.dataset.group]") < layout.index(
+            "layoutLegendBands("), (
+            "the saved positions have to be read before the packer decides where "
+            "the remaining panels go"
+        )
 
     def test_only_the_explicit_reset_forgets_positions(self):
         js = _js()
@@ -770,6 +861,386 @@ class TestLegendPositionsSurviveRebuild:
             if "dataset.ready" in body or "legend" in body and "innerHTML" in body:
                 offenders.append(match.group(1))
         assert not offenders, f"{offenders} must call rebuildLegendLayer() instead"
+
+
+# Ten panels of roughly the sizes the monk page measures (a title line plus a
+# wrapped name run), used to ask the packer a geometric question rather than a
+# string-matching one.
+_SYNTH_PANEL_SIZES = [
+    {"w": 198, "h": 92}, {"w": 186, "h": 78}, {"w": 172, "h": 64},
+    {"w": 200, "h": 60}, {"w": 150, "h": 48}, {"w": 142, "h": 45},
+    {"w": 128, "h": 34}, {"w": 118, "h": 30}, {"w": 104, "h": 28},
+    {"w": 96, "h": 26},
+]
+
+
+# The 26 panels of the monk page measured in the browser at a 965 px drawing area
+# with the modern background ON and the legend at full scale (ls=1), in the order
+# the legend builds them: Target, the ten modern groups, then the ancient ones.
+# Index 6 is Mongolian — the panel that was dragged by hand.
+_MONK_MODERN_ON_SIZES = [
+    {"w": 134, "h": 41}, {"w": 83, "h": 27}, {"w": 137, "h": 27}, {"w": 137, "h": 27},
+    {"w": 136, "h": 27}, {"w": 163, "h": 27}, {"w": 121, "h": 27}, {"w": 115, "h": 27},
+    {"w": 156, "h": 27}, {"w": 85, "h": 41}, {"w": 200, "h": 155}, {"w": 200, "h": 98},
+    {"w": 172, "h": 41}, {"w": 133, "h": 41}, {"w": 200, "h": 56}, {"w": 180, "h": 41},
+    {"w": 200, "h": 56}, {"w": 200, "h": 84}, {"w": 200, "h": 126}, {"w": 200, "h": 84},
+    {"w": 200, "h": 98}, {"w": 200, "h": 183}, {"w": 200, "h": 98}, {"w": 200, "h": 155},
+    {"w": 177, "h": 41}, {"w": 200, "h": 70},
+]
+
+
+def _run_legend_pack(width: int, height: int, sizes: list[dict]) -> dict:
+    """Pack ``sizes`` around a ``width``x``height`` drawing area, under node.
+
+    The page's own ``plotFrameFromSize``, ``legendBandRegions`` and
+    ``packLegendBands`` are spliced in — not re-implemented here — because the
+    claim worth testing is that the bands the layout packs into are the bands
+    the drawing leaves behind, and two copies of the arithmetic cannot show
+    that.
+    """
+    harness = "\n".join(
+        _legend_math()
+        + [
+            "var f = plotFrameFromSize(Number(process.argv[2]),"
+            " Number(process.argv[3]));",
+            "var sizes = JSON.parse(process.argv[4]);",
+            "var pack = packLegendBands(f, sizes,"
+            " sizes.map(function (s, i) { return i; }));",
+            "process.stdout.write(JSON.stringify({",
+            "  frame: f, regions: legendBandRegions(f),",
+            "  placed: _boxes(pack.placed, sizes),",
+            "  unplaced: pack.unplaced",
+            "}));",
+        ]
+    )
+    return _run_node_legend(harness, [width, height, sizes])
+
+
+def _run_legend_layout(width: int, bare_height: int, keep_out: list[dict],
+                       sizes: list[dict], auto: list[int] | None = None) -> dict:
+    """Ask the page how much taller it will grow, and where each panel lands.
+
+    ``layoutLegendBands`` is the whole decision — growth, band packing, the
+    keep-out for panels the user parked, and the leftovers column — and it is
+    arithmetic, so the ways this layer used to lose panels (a re-read of a height
+    the same task had just changed, a search that came back empty past its cap, a
+    rebuild landing on top of a hand-placed panel) can be caught here instead of
+    in a browser.
+
+    ``auto`` is which panels the packer may move; the rest are the ones he dragged
+    and only get used as obstacles.  Omit it to pack every panel.
+    """
+    harness = "\n".join(
+        _legend_math()
+        + [
+            "var sizes = JSON.parse(process.argv[5]);",
+            "var auto = JSON.parse(process.argv[6]);",
+            "var out = layoutLegendBands(Number(process.argv[2]),",
+            "  Number(process.argv[3]), JSON.parse(process.argv[4]), sizes, auto);",
+            "var f = plotFrameFromSize(Number(process.argv[2]),"
+            " Number(process.argv[3]) + out.extra);",
+            "process.stdout.write(JSON.stringify({",
+            "  extra: out.extra, frame: f, regions: legendBandRegions(f),",
+            "  placed: _boxes(out.placed, sizes)",
+            "}));",
+        ]
+    )
+    return _run_node_legend(harness, [width, bare_height, keep_out, sizes,
+                                      list(range(len(sizes))) if auto is None else auto])
+
+
+def _run_node_legend(harness: str, args: list) -> dict:
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            # type: ignore[list-item]
+            [NODE, fd.name] + [json.dumps(a) for a in args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+# The maths the two harnesses share, taken from the page source in the order the
+# page declares it.  A harness that pastes a copy of the frame maths in instead
+# stops testing the page.
+def _legend_math() -> list[str]:
+    return [
+        _js_constant("LEGEND_BAND_GAP"),
+        _js_constant("LEGEND_AXIS_ROOM"),
+        _js_constant("LEGEND_GROW_STEP"),
+        _js_constant("LEGEND_GROW_MAX"),
+        _free_function("plotFrameFromSize") + ";",
+        _free_function("legendBandRegions") + ";",
+        _free_function("hitsKeepOut") + ";",
+        _free_function("packLegendBands") + ";",
+        _free_function("layoutLegendBands") + ";",
+        "function _boxes(placed, sizes) { return Object.keys(placed).map(function (k) {",
+        "  return { i: Number(k), x: placed[k].x, y: placed[k].y,",
+        "           w: sizes[k].w, h: sizes[k].h };",
+        "}); }",
+    ]
+
+
+def _region_of(box: dict, regions: list[dict]) -> int:
+    for r, reg in enumerate(regions):
+        if (box["x"] >= reg["x0"] - 1e-6 and box["y"] >= reg["y0"] - 1e-6
+                and box["x"] + box["w"] <= reg["x1"] + 1e-6
+                and box["y"] + box["h"] <= reg["y1"] + 1e-6):
+            return r
+    return -1
+
+
+def _overlapping_pairs(boxes: list[dict]) -> list[str]:
+    """Panels that cover each other — the failure a reader sees first, because
+    one legend name painted over another cannot be read or dragged."""
+    return [
+        f"{a['i']} and {b['i']}"
+        for a in boxes
+        for b in boxes
+        if a["i"] < b["i"]
+        and not (a["x"] + a["w"] <= b["x"] or b["x"] + b["w"] <= a["x"]
+                 or a["y"] + a["h"] <= b["y"] or b["y"] + b["h"] <= a["y"])
+    ]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestFlowLegendLayout:
+    """The legend reads as a paragraph, and what places it is arithmetic.
+
+    All 95 ancient populations had to stay listed one by one and the panels had
+    to stay draggable, so the names flow inline inside each group's panel.  That
+    turns the layout into a packing problem, and a page that answers it with a
+    randomised hand-off or a table of hand-tuned coordinates shows a different
+    legend on every reload.  So the packer runs here from the page's own source,
+    and the answer must be the same twice and stay inside the bands.
+    """
+
+    def test_population_names_flow_inline_not_one_row_each(self):
+        legend = _function_body(_js(), "PCAPlot.prototype._drawLegend = function")
+        assert '<div class="poplist"' in legend and '<span class="pop">' in legend
+        assert '<div class="item"' not in legend, (
+            "a block per population is exactly what made a panel 95 rows tall"
+        )
+        # The separator has to be real markup with real spaces.  Generated
+        # content inherits the nowrap of the item it hangs off, which joined the
+        # whole list into one 1,141 px line that could not break anywhere.
+        assert '<span class="sep">, </span>' in legend, (
+            "the comma between flowing names must be a breakable text node: "
+            "generated content inherits the item's nowrap and joins the whole "
+            "list into one line that cannot break anywhere"
+        )
+
+    def test_the_flow_rules_wrap_names_but_never_a_name(self):
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        flow = css[css.index(".legendPanel.flow {"):css.index("\n.legendTitle {")]
+        assert "min-width: 0" in flow, (
+            "the 150 px floor was sized for the old columns and would keep the "
+            "panels too wide for the bands"
+        )
+        assert "max-width: 200px" in flow
+        assert ".legendPanel.flow .poplist" in flow and "white-space: normal" in flow
+        assert ".legendPanel.flow .pop" in flow and "white-space: nowrap" in flow, (
+            "a name that breaks across lines is worse than a name that is cut"
+        )
+
+    def test_the_bands_grow_through_one_css_variable(self):
+        """JS asks, CSS listens — and the ask is bounded."""
+        js = _js()
+        setter = _function_body(js, "PCAPlot.prototype._setLegendExtraHeight")
+        assert "--legend-extra-height" in setter
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        section = css[css.index("section {"):css.index("#plot {")]
+        assert "var(--legend-extra-height, 0px)" in section, (
+            "the drawing area must be what grows, or the panels land outside a "
+            "section that clips them"
+        )
+        search = _function_body(js, "function layoutLegendBands(")
+        assert "extra <= LEGEND_GROW_MAX" in search, (
+            "a dataset with more groups than the page can hold must not push the "
+            "plot area taller without limit"
+        )
+
+    def test_growth_is_the_smallest_step_that_holds_the_panels(self):
+        """Ten real-sized panels at the monk page's width: a whole number of
+        steps, enough to cover what was placed, and not a pixel more."""
+        out = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES)
+        assert out["extra"] % 12 == 0, f"{out['extra']} is not a whole step"
+        lowest = max(b["y"] + b["h"] for b in out["placed"])
+        assert lowest <= 1033 + out["extra"], (
+            f"the layout put a panel at {lowest} px on a page of "
+            f"{1033 + out['extra']} px — it would be clipped"
+        )
+        tighter = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES[:4])
+        assert tighter["extra"] <= out["extra"], (
+            "fewer panels must not ask for a taller page"
+        )
+
+    def test_a_parked_panel_never_gets_cut_off_when_room_is_given_back(self):
+        """Relayout after one rebuild must not shrink the page past his panels."""
+        low = {"x": 828, "y": 1274, "w": 134, "h": 70}
+        out = _run_legend_layout(980, 1033, [low], _SYNTH_PANEL_SIZES)
+        assert 1033 + out["extra"] >= 1274 + 70, (
+            f"a panel the user left at 1274-1344 px would be hidden by "
+            f"overflow:hidden on a page of {1033 + out['extra']} px"
+        )
+        # Beyond the cap the search cannot honour the floor, but the growth it
+        # returns still has to cover it, or the clamp is a silent clipping bug.
+        far = _run_legend_layout(980, 1033, [{"x": 828, "y": 5000, "w": 134, "h": 70}],
+                                 _SYNTH_PANEL_SIZES)
+        assert 1033 + far["extra"] >= 5000, (
+            f"parked at 5000 px, page {1033 + far['extra']} px"
+        )
+
+    def test_the_packer_places_the_same_panels_the_same_way_twice(self):
+        first = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES)
+        again = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES)
+        assert first == again, "a legend that re-flows on reload is a legend lost"
+
+    def test_no_panel_overlaps_and_none_hangs_outside_its_band(self):
+        out = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES)
+        boxes = out["placed"]
+        assert len(boxes) == len(_SYNTH_PANEL_SIZES), (
+            f"these ten fit at this size; unplaced {out['unplaced']}"
+        )
+        for b in boxes:
+            assert _region_of(b, out["regions"]) >= 0, (
+                f"panel {b['i']} sits at ({b['x']}, {b['y']}) {b['w']}x{b['h']}, "
+                "outside every band"
+            )
+        assert _overlapping_pairs(boxes) == []
+
+    def test_the_right_rail_is_used_only_after_both_bands_are_full(self):
+        """Region order is the reading order: above the plot, below it, then aside."""
+        roomy = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES)
+        regions = roomy["regions"]
+        assert [b for b in roomy["placed"] if _region_of(b, regions) == 2] == [], (
+            "ten panels fit in the two bands; a wall beside the data is not needed"
+        )
+        crowded = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES * 4)
+        assert [b for b in crowded["placed"] if _region_of(b, regions) == 2], (
+            "40 panels cannot all fit in the bands, and the rail is where the "
+            "overflow belongs — beside the box, not on top of it"
+        )
+
+    def test_the_layout_places_from_the_height_it_asked_for(self):
+        """The packer must not measure the page in the same task it resized it."""
+        layout = _function_body(_js(), "PCAPlot.prototype._layoutLegend = function")
+        assert layout.count("_plotFrame()") == 1, (
+            "every read of the drawing area must happen before the first write, "
+            "or the second read decides the layout against a box that is about to "
+            "change"
+        )
+        write = layout.index("_setLegendExtraHeight(lay.extra)")
+        assert "_plotFrame()" in layout[:write] and "_plotFrame()" not in layout[write:], (
+            "a clientHeight read right after the style write can still return the "
+            "old box, and packing against that put 24 of 26 panels in the "
+            "leftovers stack"
+        )
+        assert "scaledPanelWidth" not in layout[write:], (
+            "panel sizes are the other half of the same reflow: read once, then write"
+        )
+        assert layout.index("var lay = layoutLegendBands(") < write, (
+            "positions come from the arithmetic on the height the page is about to "
+            "be given, not from the page as it now stands"
+        )
+
+    def test_auto_panels_never_land_on_one_the_user_parked(self):
+        """A rebuild covers a new group; it does not bury the arrangement he left.
+
+        Measured on the monk page before this was pinned: with Target parked at
+        828,1270 a rebuild packed "Ancient Dawenkou" over its corner, 37x3 px of
+        one legend sitting on another.
+        """
+        boxes = [{"x": 4, "y": 4, "w": 900, "h": 200}]
+        out = _run_legend_layout(980, 1033, boxes, _SYNTH_PANEL_SIZES)
+        assert len(out["placed"]) == len(_SYNTH_PANEL_SIZES), (
+            f"unplaced: {[b['i'] for b in out['placed']]}"
+        )
+        assert _overlapping_pairs(out["placed"] + [
+            {"i": -1, "x": 4, "y": 4, "w": 900, "h": 200}]) == [], (
+            "the packer put a panel where the user had left one"
+        )
+
+    def test_a_reflowed_rebuild_repacks_the_panels_it_moved_by_arithmetic(self):
+        """The monk page's own geometry, after the modern-background toggle.
+
+        Measured live: turning the modern background on shrinks each modern panel
+        to one row (Austronesian 200x56 → 137x27), but a rebuild that had recorded
+        every panel's current position treated them all as hand-placed and re-packed
+        none.  The shelves kept the pre-toggle x-cursor, so Austronesian sat 22 px
+        inside Hmong-Mien and Japanese-Korean 22 px inside Tai-Kadai, and the page
+        grew 324 px to cover a layout nothing had chosen.  Re-packed with only the
+        one panel he dragged pinned, the same 26 boxes overlap nowhere.
+        """
+        parked = {"i": -1, "x": 685, "y": 1232, "w": 121, "h": 27}
+        auto = [i for i in range(len(_MONK_MODERN_ON_SIZES)) if i != 6]
+        out = _run_legend_layout(965, 1033, [parked], _MONK_MODERN_ON_SIZES, auto)
+        assert len(out["placed"]) == len(auto), (
+            f"{len(auto) - len(out['placed'])} panels got no position"
+        )
+        assert _overlapping_pairs(out["placed"] + [parked]) == []
+        assert 1033 + out["extra"] >= parked["y"] + parked["h"], (
+            f"the panel he left at {parked['y']} px is clipped by a "
+            f"{1033 + out['extra']} px page"
+        )
+        assert out["extra"] == 240, (
+            f"a re-packed layout needs {out['extra']} px of band; the frozen one "
+            "asked for 324 px and still overlapped"
+        )
+
+    def test_every_panel_gets_a_position_even_when_the_bands_are_full(self):
+        """The overflow goes in a column under everything else, never at origin.
+
+        Eighty panels is more than the bands hold at the monk page's width even
+        with a full allowance of growth, which is the case the leftovers queue and
+        the second height request exist for.  Before them, unplaced panels kept
+        their default position and piled up on each other out of reach.
+        """
+        out = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES * 8)
+        boxes = out["placed"]
+        assert len(boxes) == 80, (
+            f"{80 - len(boxes)} panels were left with no position at all"
+        )
+        assert _overlapping_pairs(boxes) == []
+        assert [b for b in boxes if b["x"] == 0 and b["y"] == 0] == [], (
+            "a panel left at the layer origin sits under its neighbours"
+        )
+        page = 1033 + out["extra"]
+        assert max(b["y"] + b["h"] for b in boxes) <= page, (
+            f"the page is {page} px and a leftover hangs below it, where "
+            "overflow:hidden clips it"
+        )
+        # The column is what pushes the page past the band-search cap, so the
+        # growth has to stay proportional to the panels in it — a runaway here
+        # would be the same defect wearing a different hat.
+        assert out["extra"] > 480, "this many panels must overflow the cap"
+        queue = sum(s["h"] + 6 for s in _SYNTH_PANEL_SIZES * 8)
+        assert out["extra"] <= 480 + queue + 12, f"{out['extra']} px of growth"
+        assert _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES * 4)["extra"] == 60, (
+            "forty panels fit in the bands at this width with a nudge, not a "
+            "rebuild of the page"
+        )
+
+    def test_extra_height_buys_legend_room_not_a_bigger_scatter(self):
+        """Option A's whole case: the box is width-limited, so growth is bands only."""
+        base = _run_legend_pack(980, 1033, [])["frame"]
+        grown = _run_legend_pack(980, 1198, [])["frame"]
+        assert grown["right"] - grown["left"] == pytest.approx(
+            base["right"] - base["left"]), "the plot square changed size"
+        assert grown["bottom"] - grown["top"] == pytest.approx(
+            base["bottom"] - base["top"])
+        assert grown["top"] - base["top"] == pytest.approx(
+            (grown["h"] - base["h"]) / 2, abs=1e-6), (
+            "the extra height has to split between the two bands"
+        )
+        assert _run_legend_pack(980, 1198, _SYNTH_PANEL_SIZES)["unplaced"] == []
 
 
 class TestVisualHierarchy:
@@ -1036,7 +1507,7 @@ def _zoom_harness(body: str) -> dict:
             "var PCAPlot = function () {};",
             _js_method("_squareView") + ";",
             _js_method("_ext") + ";",
-            _js_method("_plotFrame") + ";",
+            *_js_frame(),
             _js_method("_frame") + ";",
             _js_method("_sx") + ";",
             _js_method("_sy") + ";",
@@ -1640,7 +2111,7 @@ def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
             _js_method("_ellipseInk") + ";",
             _js_method("_drawClassEllipses") + ";",
             _js_method("_frame") + ";",
-            _js_method("_plotFrame") + ";",
+            *_js_frame(),
             _js_method("_sx") + ";",
             _js_method("_sy") + ";",
             "var drawn = [];",

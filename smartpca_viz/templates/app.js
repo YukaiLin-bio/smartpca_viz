@@ -88,6 +88,8 @@
       : color;
     var common = 'stroke="' + esc(stroke) + '" stroke-width="'
       + (target ? 2.1 : 1.8) + '" fill="' + esc(fill) + '"';
+    var stroked = 'stroke="' + esc(stroke) + '" stroke-width="'
+      + (target ? 2.1 : 1.8) + '" fill="none"';
     var shape;
     if (symbol === 'square') {
       shape = '<rect x="4" y="4" width="8" height="8" ' + common + '/>';
@@ -96,11 +98,11 @@
     } else if (symbol === 'diamond') {
       shape = '<polygon points="8,2.8 13.2,8 8,13.2 2.8,8" ' + common + '/>';
     } else if (symbol === 'cross') {
-      shape = '<path d="M8 3v10M3 8h10" ' + common
-        + ' fill="none" stroke-linecap="round"/>';
+      shape = '<path d="M8 3v10M3 8h10" ' + stroked
+        + ' stroke-linecap="round"/>';
     } else if (symbol === 'x') {
-      shape = '<path d="M4 4l8 8M12 4l-8 8" ' + common
-        + ' fill="none" stroke-linecap="round"/>';
+      shape = '<path d="M4 4l8 8M12 4l-8 8" ' + stroked
+        + ' stroke-linecap="round"/>';
     } else if (symbol === 'pentagon') {
       shape = '<polygon points="8,2.8 13,6.5 11,13 5,13 3,6.5" '
         + common + '/>';
@@ -127,6 +129,13 @@
     var sw = target ? 2 : 1.7;
     var common = 'stroke="' + esc(stroke) + '" stroke-width="' + sw
       + '" fill="' + esc(fill) + '"';
+    /* A cross and an x are strokes with nothing inside, so they need fill=none —
+       but not *after* common, because an element carrying the same attribute
+       twice is not well-formed XML, and a .svg file is read as XML: the parser
+       stops at that byte and the export arrives truncated.  Found by parsing a
+       real export back, not by looking at one. */
+    var stroked = 'stroke="' + esc(stroke) + '" stroke-width="' + sw
+      + '" fill="none"';
     if (symbol === 'square') {
       return '<rect x="' + (cx - 5) + '" y="' + (cy - 5)
         + '" width="10" height="10" ' + common + '/>';
@@ -143,12 +152,12 @@
     }
     if (symbol === 'cross') {
       return '<path d="M' + cx + ' ' + (cy - 6) + 'v12M' + (cx - 6)
-        + ' ' + cy + 'h12" ' + common + ' fill="none" stroke-linecap="round"/>';
+        + ' ' + cy + 'h12" ' + stroked + ' stroke-linecap="round"/>';
     }
     if (symbol === 'x') {
       return '<path d="M' + (cx - 5) + ' ' + (cy - 5) + 'l10 10M'
-        + (cx + 5) + ' ' + (cy - 5) + 'l-10 10" ' + common
-        + ' fill="none" stroke-linecap="round"/>';
+        + (cx + 5) + ' ' + (cy - 5) + 'l-10 10" ' + stroked
+        + ' stroke-linecap="round"/>';
     }
     if (symbol === 'pentagon') {
       return '<polygon points="' + cx + ',' + (cy - 6) + ' '
@@ -552,9 +561,11 @@
     return this._boundsCache;
   };
 
-  PCAPlot.prototype._plotFrame = function () {
-    var w = this.svg.clientWidth || 900;
-    var h = this.svg.clientHeight || 650;
+  /* The frame is a pure function of the drawing area's size.  The legend layout
+     needs to ask "what would the bands be if the area were 120 px taller?"
+     before it commits to that height, and the only honest way to answer is to
+     run the same arithmetic the drawing uses — not a copy of it. */
+  function plotFrameFromSize(w, h) {
     var side = w >= 1050 ? 270 : Math.max(92, Math.min(170, w * 0.16));
     var top = h >= 720 ? 118 : 86;
     var bottom = h >= 720 ? 170 : 128;
@@ -565,13 +576,22 @@
     var cx = (left + right) / 2, cy = (ytop + ybot) / 2;
     // A square box, so the isotropic view above really is isotropic: the axes
     // stay 1:1 whatever the window shape, and the leftover space is used by the
-    // legend lanes instead of by stretching the data.
+    // legend bands instead of by stretching the data.
     var box = Math.min(right - left, ybot - ytop);
     left = cx - box / 2;
     right = cx + box / 2;
     ytop = cy - box / 2;
     ybot = cy + box / 2;
     return { w: w, h: h, left: left, right: right, top: ytop, bottom: ybot };
+  }
+
+  /* Because the box is width-limited at ordinary window sizes, extra height is
+     not extra data area — it lands entirely in the bands above and below the
+     square.  That is what makes a taller page free for the plot: the scatter
+     keeps the same side, and the legend gets somewhere to lie down. */
+  PCAPlot.prototype._plotFrame = function () {
+    return plotFrameFromSize(
+      this.svg.clientWidth || 900, this.svg.clientHeight || 650);
   };
 
   /* The layout cache.  _plotFrame() starts by reading svg.clientWidth, and
@@ -1498,18 +1518,17 @@
     }, this);
   };
 
-  // The legend layout belongs to the user: dragging panels and the
-  // modern-background toggles both end up in _drawLegend, and re-running the
-  // automatic lane layout there moved panels the user had placed by hand.
-  // Rebuilds therefore carry the on-screen coordinates over, and only the
-  // explicit "Reset legend layout" button re-flows.
+  // The legend layout belongs to the user: a rebuild must not move a panel he
+  // dragged, and only the explicit "Reset legend layout" button re-flows.  The
+  // drag handler below is therefore the only thing that records a position.
+  // Snapshotting every panel here instead made the packer's own output just as
+  // pinned as his, so a toggle that reflows the panels re-packed nothing — on the
+  // monk page the modern-background panels kept the pre-toggle x-cursor and two
+  // of them landed 22 px inside each other.
   var legendUserPos = {};
 
   function rebuildLegendLayer() {
     var layer = document.getElementById('legend');
-    Array.from(layer.querySelectorAll('.legendPanel')).forEach(function (p) {
-      legendUserPos[p.dataset.group] = { left: p.style.left, top: p.style.top };
-    });
     layer.innerHTML = '';
     layer.dataset.ready = '';
   }
@@ -1555,19 +1574,9 @@
       });
     });
 
-    var f = this._plotFrame();
-    var rowGap = 8;
-
-    var lanes = [
-      { side: 'top', x: f.left, y: 12, max: f.right, step: 'x' },
-      { side: 'right', x: f.right + 18, y: f.top, max: f.bottom, step: 'y' },
-      { side: 'bottom', x: f.left, y: f.bottom + 54, max: f.right, step: 'x' },
-      { side: 'left', x: 12, y: f.top, max: f.bottom, step: 'y' }
-    ];
-
     blocks.forEach(function (g) {
       var panel = document.createElement('div');
-      panel.className = 'legendPanel';
+      panel.className = 'legendPanel flow';
       panel.dataset.group = g.group;
       panel.dataset.color = g.color;
       panel.dataset.target = g.target ? '1' : '0';
@@ -1589,13 +1598,24 @@
         ? legendMarkerHtml(self.p.config.target_shape || 'star', self.p.config.target_color || '#FFD400', true)
         : markerStyle;
       var titleOpacity = g.modernBg ? textAlpha : 1;
+      /* One <div> per population made a 95-row column, and its width was set by
+         the longest name in it — lower_YR_Dinggong_Longshan_o1 measures 166 px
+         at this size, so no panel holding it could ever be narrow enough for a
+         side gutter.  The names now run on as a paragraph: each .pop is an
+         atomic inline box (marker and name never split across lines), the block
+         between them wraps.  The separators are real elements with real spaces,
+         not ::after content — generated text inherits the nowrap of the item it
+         hangs off, which turned the whole list into one unbreakable 1,141 px
+         line. */
       var popItems = g.modernBg
         ? ''
-        : g.populations.map(function (p) {
-            return '<div class="item" style="opacity:' + titleOpacity + '">'
-              + legendMarkerHtml(p.symbol, g.color, g.target)
-              + '<span>' + esc(p.population) + '</span></div>';
-          }).join('');
+        : '<div class="poplist" style="opacity:' + titleOpacity + '">'
+          + g.populations.map(function (p) {
+              return '<span class="pop">'
+                + legendMarkerHtml(p.symbol, g.color, g.target)
+                + '<span>' + esc(p.population) + '</span></span>';
+            }).join('<span class="sep">, </span>')
+          + '</div>';
 
       panel.innerHTML = '<div class="legendTitle" style="opacity:' + titleOpacity + '">'
         + titleMarker + '<span class="legend-group-label" style="margin-left:4px;cursor:pointer">' + esc(title) + '</span></div>'
@@ -1613,21 +1633,197 @@
 
       layer.appendChild(panel);
       applyLegendScale(panel);
-
-      var saved = legendUserPos[g.group];
-      if (saved) {
-        panel.style.left = saved.left;
-        panel.style.top = saved.top;
-      } else {
-        var lane = chooseLegendLane(lanes, panel);
-        panel.style.left = lane.x + 'px';
-        panel.style.top = lane.y + 'px';
-        advanceLegendLane(lane, panel, rowGap);
-      }
       makeDraggable(panel);
     });
 
+    this._layoutLegend(layer);
     layer.dataset.ready = '1';
+  };
+
+  /* The extra height the legend bands were given at the last layout.  Kept on
+     the instance so the next layout can subtract it again and ask for a new
+     amount instead of stacking requests. */
+  PCAPlot.prototype._setLegendExtraHeight = function (px) {
+    this._legendExtraHeight = px;
+    document.documentElement.style
+      .setProperty('--legend-extra-height', px + 'px');
+  };
+
+  var LEGEND_BAND_GAP = 6;
+  // Tick labels and the axis title live between the box and the bottom of the
+  // drawing area; the band has to start below them or it covers them.
+  var LEGEND_AXIS_ROOM = 44;
+  var LEGEND_GROW_STEP = 12;
+  var LEGEND_GROW_MAX = 480;
+
+  function legendBandRegions(f) {
+    return [
+      { x0: 4, x1: f.w - 4, y0: 4, y1: f.top - 6 },
+      { x0: 4, x1: f.w - 4, y0: f.bottom + LEGEND_AXIS_ROOM, y1: f.h - 4 },
+      { x0: f.right + 4, x1: f.w - 4, y0: f.top, y1: f.bottom }
+    ];
+  }
+
+  function hitsKeepOut(boxes, x, y, w, h) {
+    for (var k = 0; k < boxes.length; k++) {
+      var o = boxes[k];
+      if (x < o.x + o.w && o.x < x + w && y < o.y + o.h && o.y < y + h) return o;
+    }
+    return null;
+  }
+
+  /* Shelves, tallest panel first: sorting by height lets the short panels
+     finish the row a tall one started, where equal-height rows leave a ragged
+     band at the bottom of every column.  Regions are tried above the plot, then
+     below it, then down the right side, so the legend stays where a reader's eye
+     is already travelling instead of forming a wall beside the data.  Panels the
+     user parked are kept out of, so a rebuild can cover a new group but never
+     lands on top of an arrangement he left.  Nothing here is random: the same
+     panels in the same window always pack the same way. */
+  function packLegendBands(f, sizes, indices, keepOut) {
+    var regions = legendBandRegions(f);
+    var obs = keepOut || [];
+    var shelves = regions.map(function (r) {
+      return { x: r.x0, y: r.y0, h: 0 };
+    });
+    var placed = {};
+    var unplaced = [];
+    indices.slice().sort(function (a, b) {
+      return (sizes[b].h - sizes[a].h) || (a - b);
+    }).forEach(function (i) {
+      var s = sizes[i];
+      for (var r = 0; r < regions.length; r++) {
+        var reg = regions[r], sh = shelves[r];
+        var block = hitsKeepOut(obs, sh.x, sh.y, s.w, s.h);
+        if (!block && sh.x + s.w <= reg.x1 && sh.y + s.h <= reg.y1) {
+          placed[i] = { x: sh.x, y: sh.y };
+          sh.x += s.w + LEGEND_BAND_GAP;
+          sh.h = Math.max(sh.h, s.h);
+          return;
+        }
+        // Jump past whatever is actually in the way, which is lower than the
+        // shelf's own panels whenever a parked panel sits inside it.
+        var nextY = sh.y + Math.max(sh.h,
+          block ? block.y + block.h - sh.y : 0) + LEGEND_BAND_GAP;
+        if (reg.x0 + s.w <= reg.x1 && nextY + s.h <= reg.y1) {
+          sh.y = nextY;
+          sh.x = reg.x0;
+          sh.h = 0;
+          placed[i] = { x: sh.x, y: sh.y };
+          sh.x += s.w + LEGEND_BAND_GAP;
+          sh.h = Math.max(sh.h, s.h);
+          return;
+        }
+      }
+      unplaced.push(i);
+    });
+    return { placed: placed, unplaced: unplaced };
+  }
+
+  /* Decide how much taller the drawing area becomes and where each panel goes.
+     Pure arithmetic: the frame and the packer are both functions of a size, so
+     the hazards this layer kept hitting — a panel the user parked below the page
+     edge getting clipped, and the search returning nothing when the parked panel
+     needs more than the cap — are testable without a browser.  Growth costs the
+     plot nothing (see plotFrameFromSize): the scatter box is width-limited, so
+     extra height is extra legend room and never a bigger or smaller plot. */
+  function layoutLegendBands(baseW, bareH, keepOut, sizes, auto) {
+    var parked = keepOut.reduce(function (m, o) {
+      return Math.max(m, o.y + o.h);
+    }, 0);
+    // Search from zero, so a rebuild that needs *less* room (fewer groups) gives
+    // some back instead of keeping the page tall — but never below whatever a
+    // panel the user parked already reaches, and never above the cap, so the
+    // loop always runs at least once.
+    var floor = Math.min(LEGEND_GROW_MAX, Math.max(0, Math.ceil(
+      (parked + 4 - bareH) / LEGEND_GROW_STEP) * LEGEND_GROW_STEP));
+    var best = null;
+    for (var extra = floor; extra <= LEGEND_GROW_MAX; extra += LEGEND_GROW_STEP) {
+      var pack = packLegendBands(
+        plotFrameFromSize(baseW, bareH + extra), sizes, auto, keepOut);
+      // Strictly-better keeps the smallest growth that does the job, and if
+      // nothing does it keeps the layout with the fewest panels left over.
+      if (!best || pack.unplaced.length < best.pack.unplaced.length) {
+        best = { extra: extra, pack: pack };
+      }
+      if (!pack.unplaced.length) break;
+    }
+
+    var placed = {};
+    var bottom = parked;
+    auto.forEach(function (i) {
+      var at = best.pack.placed[i];
+      if (!at) return;
+      placed[i] = at;
+      bottom = Math.max(bottom, at.y + sizes[i].h);
+    });
+    /* More groups than the bands can hold: the leftovers go in one column under
+       everything else instead of at the layer origin, where they would pile up on
+       top of each other out of reach.  The page then grows to cover them, so an
+       over-filled legend stays readable and every panel stays draggable. */
+    best.pack.unplaced.forEach(function (i) {
+      placed[i] = { x: 4, y: bottom + LEGEND_BAND_GAP };
+      bottom += sizes[i].h + LEGEND_BAND_GAP;
+    });
+    return {
+      extra: Math.max(best.extra, Math.ceil((bottom + 4 - bareH)
+        / LEGEND_GROW_STEP) * LEGEND_GROW_STEP),
+      placed: placed
+    };
+  }
+
+  /* Panels the user has dragged keep the position he left them at; everything
+     else is laid out around them. */
+  PCAPlot.prototype._layoutLegend = function (layer) {
+    var panels = Array.from(layer.querySelectorAll('.legendPanel'));
+    if (!panels.length) return;
+
+    // One read pass before any writing: offsetWidth forces layout, and
+    // interleaving the reads with the position writes below would pay for a
+    // reflow per panel.
+    var sizes = panels.map(function (p) {
+      return { w: scaledPanelWidth(p), h: scaledPanelHeight(p) };
+    });
+    var auto = [];
+    var keepOut = [];
+    panels.forEach(function (panel, i) {
+      var saved = legendUserPos[panel.dataset.group];
+      if (saved) {
+        panel.style.left = saved.left;
+        panel.style.top = saved.top;
+        keepOut.push({
+          x: parseFloat(saved.left) || 0, y: parseFloat(saved.top) || 0,
+          w: sizes[i].w, h: sizes[i].h
+        });
+      } else {
+        auto.push(i);
+      }
+    });
+
+    /* Place against the height the page is about to be given, never against a
+       clientHeight read in the same task as the style write: that read can still
+       return the old box, and packing against it put 24 of the 26 panels in the
+       leftovers stack.  min-height is a promise the grid row keeps, so this is
+       the frame the next draw measures — measured twice on the monk page, 348 and
+       300 px of growth both landed the drawing area exactly on the prediction. */
+    var base = this._plotFrame();
+    var applied = this._legendExtraHeight || 0;
+    var lay = layoutLegendBands(base.w, base.h - applied, keepOut, sizes, auto);
+    var grew = lay.extra !== applied;
+    if (grew) this._setLegendExtraHeight(lay.extra);
+    panels.forEach(function (panel, i) {
+      var at = lay.placed[i];
+      if (!at) return;
+      panel.style.left = at.x + 'px';
+      panel.style.top = at.y + 'px';
+    });
+    if (grew) {
+      // The drawing area changed height, so the scatter laid out for the old one
+      // sits in the wrong place.  Ask for one more frame; the legend layer is
+      // marked ready as soon as this returns, so the request cannot grow again.
+      this._f = null;
+      this._requestDraw();
+    }
   };
 
   function scaledPanelWidth(panel) {
@@ -1635,21 +1831,6 @@
   }
   function scaledPanelHeight(panel) {
     return panel.offsetHeight * window.__legendScale || 1;
-  }
-  function chooseLegendLane(lanes, panel) {
-    var candidates = lanes.filter(function (l) {
-      if (l.step === 'x') return l.x + scaledPanelWidth(panel) <= l.max;
-      return l.y + scaledPanelHeight(panel) <= l.max;
-    });
-    if (!candidates.length) candidates = lanes;
-    return candidates.reduce(function (best, l) {
-      return (l.step === 'x' ? l.x : l.y)
-        < (best.step === 'x' ? best.x : best.y) ? l : best;
-    });
-  }
-  function advanceLegendLane(lane, panel, gap) {
-    if (lane.step === 'x') lane.x += scaledPanelWidth(panel) + gap;
-    else lane.y += scaledPanelHeight(panel) + gap;
   }
   function applyLegendScale(panel) {
     panel.style.transformOrigin = 'top left';

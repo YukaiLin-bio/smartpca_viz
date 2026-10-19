@@ -73,6 +73,12 @@ EXAMPLES
   python3 -m smartpca_viz --evec smartpca.evec --meta poplist.txt \\
       --project my_pca --view-3d
 
+  # Name the model the interactive page's assistant panel pre-fills.  This only
+  # writes a string into the page: no key is taken on the command line, because a
+  # key there would land in the shell history and in *_config.yaml.
+  python3 -m smartpca_viz --evec smartpca.evec --meta poplist.txt \\
+      --project my_pca --ai-model deepseek-v4-flash
+
 OUTPUT
   *_pca_plot.pdf          Publication-grade PCA figure (Nature style)
   *_pca_interactive.html  Interactive SVG plot (zoom, hover, export)
@@ -133,6 +139,14 @@ AUTO-DETECTION
         "and the report PDF gains a PC1/PC2 + PC1/PC3 + PC2/PC3 page. Needs an evec "
         "with at least 3 PC columns",
     )
+    parser.add_argument(
+        "--ai-model",
+        help="Model name the interactive page's assistant panel pre-fills, in place "
+        "of the shipped default deepseek-v4-flash. Only the name is carried here: "
+        "the API key is never written into the page, it is pasted in at the moment "
+        "of use",
+        default=None,
+    )
     return parser.parse_args(argv)
 
 
@@ -157,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         config["modern_background"] = True
     if args.view_3d:
         config["view_3d"] = True
+    if args.ai_model:
+        config["ai_model"] = args.ai_model
     if args.modern_groups:
         config["modern_groups"] = [
             item.strip() for item in args.modern_groups.split(",") if item.strip()

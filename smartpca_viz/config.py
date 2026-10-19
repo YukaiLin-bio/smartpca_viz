@@ -35,6 +35,13 @@ def default_config() -> dict[str, Any]:
         # columns and the report keeps its page count, so a run that does not ask
         # for 3D stays byte-for-byte what it was before this option existed.
         "view_3d": False,
+        # The model name the page's assistant panel pre-fills.  This tool does not
+        # check it: DeepSeek's documentation is behind a key (an unauthenticated
+        # read of api.deepseek.com comes back 401), so the only honest answer about
+        # which strings it accepts is its own 400 response, which the page shows
+        # verbatim.  It lives in the config so a run records the name it shipped,
+        # and the field stays editable in the page before anything is sent.
+        "ai_model": "deepseek-v4-flash",
         "focus_targets_button": True,
         "enable_lasso": True,
         "enable_export_selected_csv": True,

@@ -34,6 +34,24 @@ def _js() -> str:
     return (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
 
 
+_STORAGE_APIS = ("localStorage", "sessionStorage", "indexedDB")
+
+
+def _storage_uses(text: str) -> list[str]:
+    """Which browser storage APIs ``text`` actually *calls* — ignoring the prose.
+
+    app.js names localStorage twice in comments: once for why it is the wrong home
+    for view state (every file:// page shares one origin, so two projects' HTML
+    would read each other's), once for why the assistant key is not written to it
+    either.  A substring ban therefore fails on the warning, not the misuse, so the
+    signal is a property access — ``localStorage.`` or ``localStorage[``.
+    """
+    found = [api for api in _STORAGE_APIS if re.search(api + r"\s*[.[]", text)]
+    if "document.cookie" in text:
+        found.append("document.cookie")
+    return found
+
+
 def _block(text: str, brace_index: int) -> str:
     """Return the ``{...}`` block opened at ``brace_index``, ignoring strings/comments."""
     depth = 0
@@ -423,9 +441,13 @@ _FLAT_POINTS = [
 
 
 def _js_method(name: str) -> str:
-    """Full source of ``PCAPlot.prototype.<name> = function (...) {...}``."""
+    """Full source of ``PCAPlot.prototype.<name> = function (...) {...}``.
+
+    Matches an ``async function`` too: the assistant's own turn is async, and a
+    scanner that silently returned the wrong span for it would read as a pass.
+    """
     js = _js()
-    decl = f"PCAPlot.prototype.{name} = function"
+    decl = f"PCAPlot.prototype.{name} = "
     start = js.index(decl)
     brace = js.index("{", js.index("function", start))
     return js[start:brace] + _block(js, brace)
@@ -1285,11 +1307,9 @@ class TestViewStateSurvivesAReload:
         # The comment that explains *why* the fragment is used instead of
         # web storage names localStorage, so the scan looks for a property
         # access, not for the word.
-        js = _js()
-        for forbidden in ("localStorage", "sessionStorage", "indexedDB"):
-            assert not re.search(forbidden + r"\s*[.[]", js), (
-                f"{forbidden} on a file:// page is shared by every local HTML file"
-            )
+        assert not _storage_uses(_js()), (
+            "storage on a file:// page is shared by every local HTML file"
+        )
 
     def test_every_piece_of_state_has_a_key(self):
         enc = _function_body(_js(), "PCAPlot.prototype._encodeState")
@@ -1989,7 +2009,7 @@ def _run_context_text(rows: list[dict] | None = None, **state) -> dict:
             "var PCAPlot = function () {};",
             *_js_methods("_pairEllipse", "_buildClassEllipses", "_classEllipses",
                          "_squareView", "_ext", "_contextAxisLabels",
-                         "_analysisContext"),
+                         "_analysisContext", "_aiSystemPrompt"),
             "var payload = JSON.parse(process.argv[2]);",
             "var c = new PCAPlot();",
             "c.p = { points: payload.points, project: payload.project,",
@@ -2000,9 +2020,11 @@ def _run_context_text(rows: list[dict] | None = None, **state) -> dict:
             "  ellipseOffGroups: new Set(), ellipseOffPops: new Set(),",
             "  highlightGroup: null, highlightPop: null,",
             "  modernBackground: false, selected: new Set() };",
+            "c.ai = { key: '', messages: [], sending: false };",
             _CTX_STATE,
             "process.stdout.write(JSON.stringify({",
             "  text: c._analysisContext(),",
+            "  prompt: c._aiSystemPrompt(),",
             "  labels: c._contextAxisLabels(),",
             "  axes: payload.points.length",
             "    ? Object.keys(payload.points[0]).filter(function (k) {",
@@ -2260,22 +2282,36 @@ class TestAnalysisContext:
         assert "Target samples (0)" in text
         assert "sample_id\t" not in text, "an empty table writes no header"
 
-    def test_the_button_exists_and_reaches_no_network(self):
-        """The context is copied or saved, never sent: this round ships no model."""
+    def test_the_copy_button_asks_nothing_of_the_network(self):
+        """The copy path stays local even now that the page can talk.
+
+        Re-pinned 2026-10-19: the round that shipped the assistant panel removed
+        the page-wide ``no fetch anywhere`` assertion, because the page now has a
+        fetch.  What survives is the narrower claim this button is responsible
+        for — its own handler neither sends nor stores, and the prose that used to
+        promise ``nothing leaves this page`` is scoped to the button instead of
+        the document.
+        """
         js = _js()
         html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
         assert 'id="copyContext"' in html and 'id="contextMsg"' in html
-        assert "nothing leaves the page" in html.lower()
         handler = _function_body(js, "var copyContext = document.getElementById")
         assert "self._analysisContext()" in handler
         assert "download(name, text, 'text/plain')" in handler
         for call in ("fetch(", "XMLHttpRequest", "navigator.sendBeacon"):
             assert call not in handler, call
-        # No key may live in the page or in its storage: a file:// page shares one
-        # localStorage origin with every other file:// page.
+        lower = html.lower()
+        assert "asks nothing of the network" in lower
+        assert "there is no request of any kind here" not in lower, (
+            "the unscoped promise is false from this round on"
+        )
+        # No key may live in the artefact: the field is read into memory at the
+        # moment of sending, and browser storage is shared by every file:// page.
         for text in (js, html):
-            for banned in ("apiKey", "api_key", "Bearer ", "sk-", "deepseek"):
+            assert not _storage_uses(text), _storage_uses(text)
+            for banned in ("apiKey = '", "sk-"):
                 assert banned not in text, banned
+        assert "Bearer " in js, "the one place a key may appear is the request header"
 
 
     def test_the_3d_page_appends_exactly_one_label(self):
@@ -2576,3 +2612,305 @@ def test_framing_one_sample_keeps_a_neighbourhood():
     assert out["allSpan"][0] == pytest.approx(out["globalSpan"], rel=1e-6), (
         "framing everything must not zoom out further than the data"
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The assistant panel
+#
+# He asked for the model hooked up, so the page can now talk.  Everything the
+# round promised in exchange is pinned here rather than argued: one host, no
+# storage of the key, replies kept as text, and the numbers handed over being the
+# same table the copy button gives.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _node(script: str, *argv: str) -> str:
+    """Run one extracted slice of the page under node and hand back its stdout."""
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(script)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, *argv],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+def _run_sse(wire: str, sizes: list[int]) -> dict:
+    """Feed the page's stream helpers a body cut at the given chunk lengths.
+
+    Worth running instead of reading: a parser that only works when a chunk
+    happens to end on a frame boundary passes a string scan and fails on a real
+    connection, which is the one place nobody can re-run it.
+    """
+    script = "\n".join(
+        [
+            _free_function("aiSseDrain") + ";",
+            _free_function("aiSseText") + ";",
+            "var wire = process.argv[2];",
+            "var sizes = JSON.parse(process.argv[3]);",
+            "var i = 0, buf = '', events = [], parts = [];",
+            "sizes.forEach(function (n) {",
+            "  buf += wire.slice(i, i + n); i += n;",
+            "  var d = aiSseDrain(buf);",
+            "  buf = d.rest;",
+            "  d.events.forEach(function (e) {",
+            "    events.push(e); parts.push(aiSseText(e));",
+            "  });",
+            "});",
+            "process.stdout.write(JSON.stringify({",
+            "  events: events, parts: parts, rest: buf,",
+            "  consumed: i >= wire.length",
+            "}));",
+        ]
+    )
+    return json.loads(_node(script, wire, json.dumps(sizes)))
+
+
+def _run_url_guard(raw: str) -> str | None:
+    """What ``_aiCheckedUrl`` answers for one typed address, with a stub field."""
+    script = "\n".join(
+        [
+            _js_constant("AI_HOST"),
+            _js_constant("AI_URL_DEFAULT"),
+            "var PCAPlot = function () {};",
+            _js_method("_aiCheckedUrl") + ";",
+            "var document = { getElementById: function () {",
+            "  return { value: process.argv[2] }; } };",
+            "var c = new PCAPlot();",
+            "process.stdout.write(String(c._aiCheckedUrl()));",
+        ]
+    )
+    out = _node(script, raw)
+    return None if out == "null" else out
+
+
+class TestAssistantPanel:
+
+    def test_the_panel_is_wired_and_its_ids_are_unique(self):
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        for fid in ("aiKey", "aiModel", "aiUrl", "aiQuestion", "aiSend", "aiStop",
+                    "aiForget", "aiClear", "aiMsg", "aiCtx", "aiLog"):
+            assert html.count(f'id="{fid}"') == 1, fid
+        # getElementById takes the first match, so a duplicated field is a silent
+        # one: the second copy of the panel would exist and never be read.
+        assert html.count('<textarea id="aiQuestion"') == 1
+
+    def test_a_text_field_in_the_slider_grid_is_not_drawn_as_a_track(self):
+        """``.scaleControl input`` is a range-slider rule: 4 px tall, grey, no border.
+
+        The assistant's three fields sit in that grid, so they need .aiField to put
+        the cosmetics back.  The override wins on specificity and is also later in
+        the file — pinned both ways so a reorder cannot quietly undo it.
+        """
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        base = css.index(".scaleControl input {")
+        over = css.index(".scaleControl.aiField input {")
+        assert over > base
+        block = css[over:css.index("}", over)]
+        for needed in ("height: auto", "appearance: none", "border: 1px solid"):
+            assert needed in block, needed
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        assert html.count('class="scaleControl aiField"') == 3
+
+    def test_the_key_field_is_masked_and_will_not_be_filled_in(self):
+        """``new-password`` rather than ``off``, because a silent autofill is worse.
+
+        A stored credential that lands in the field without anyone typing it is sent
+        to the service on the next Ask — the masking only hides it from a screen, not
+        from the request.  ``off`` is ignored for password fields by Chrome; the value
+        that suppresses autofill is this one.
+        """
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        field = re.search(r'<input id="aiKey"[^>]*>', html).group(0)
+        assert 'type="password"' in field and 'autocomplete="new-password"' in field
+        assert "value=" not in field, "the shipped file carries no key"
+
+    @pytest.mark.parametrize("raw,expected", [
+        ("", "https://api.deepseek.com/chat/completions"),
+        ("https://api.deepseek.com/chat/completions",
+         "https://api.deepseek.com/chat/completions"),
+        ("https://api.deepseek.com/v1/chat/completions",
+         "https://api.deepseek.com/v1/chat/completions"),
+        ("http://api.deepseek.com/chat/completions", None),
+        ("https://api.deepseek.com.evil.test/chat/completions", None),
+        ("https://evil.test/?collect=", None),
+        ("//api.deepseek.com/chat/completions", None),
+        ("javascript:alert(1)", None),
+        ("not a url", None),
+    ])
+    def test_only_the_pinned_host_is_ever_asked(self, raw, expected):
+        """A pasted key must not be redirectable, or sendable in the clear."""
+        assert _run_url_guard(raw) == expected
+
+    def test_the_stream_survives_a_cut_in_the_middle_of_a_frame(self):
+        wire = (
+            ": ping\n\n"
+            'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\n'
+            'data: {"usage":{"prompt_tokens":11,"completion_tokens":2}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        out = _run_sse(wire, [7] * (len(wire) // 7 + 1))
+        assert "".join(p.get("content", "") for p in out["parts"]) == "Hello"
+        assert [p for p in out["parts"] if p.get("usage")][0]["usage"]["prompt_tokens"] == 11
+        assert out["parts"][-1]["done"] is True
+        assert out["rest"] == "" and out["consumed"] is True
+        # A comment frame is a keep-alive, not an event: it must not reach the log.
+        assert not any(": ping" in e for e in out["events"])
+        assert len(out["events"]) == 4
+
+    def test_crlf_frames_parse_lf_ones(self):
+        crlf = 'data: {"choices":[{"delta":{"content":"AB"}}]}\r\n\r\n'
+        lf = crlf.replace("\r\n", "\n")
+        assert _run_sse(crlf, [len(crlf)])["events"] == _run_sse(lf, [len(lf)])["events"]
+
+    def test_a_cut_between_the_cr_and_the_lf_still_parses(self):
+        wire = ('data: {"choices":[{"delta":{"content":"XY"}}]}\r\n\r\n'
+                "data: [DONE]\r\n\r\n")
+        cut = wire.index("\r\n\r\n") + 1  # the first chunk ends on a lone \r
+        out = _run_sse(wire, [cut, len(wire) - cut])
+        assert "".join(p.get("content", "") for p in out["parts"]) == "XY"
+        assert out["rest"] == ""
+
+    def test_an_unreadable_frame_is_reported_not_swallowed(self):
+        wire = "data: <html>the gateway said no</html>\n\n"
+        part = _run_sse(wire, [len(wire)])["parts"][0]
+        assert part["raw"].startswith("<html>")
+        assert part.get("content", "") == ""
+
+    def test_reasoning_arrives_separately_from_the_answer(self):
+        wire = ('data: {"choices":[{"delta":{"reasoning_content":"hm","content":"so"}}]}\n\n')
+        part = _run_sse(wire, [len(wire)])["parts"][0]
+        assert (part["reasoning"], part["content"]) == ("hm", "so")
+
+    def test_a_field_the_page_does_not_know_does_not_hide_the_text(self):
+        # The mock stream carries `model_version` and a fingerprint on a delta frame;
+        # an unrecognised key must not turn a readable reply into a raw dump.
+        wire = ('data: {"choices":[{"delta":{"content":"ok"}}],"model_version":"V4.1",'
+                '"system_fingerprint":"fp_1"}\n\n')
+        part = _run_sse(wire, [len(wire)])["parts"][0]
+        assert part["content"] == "ok" and not part.get("raw")
+
+    def test_the_key_is_read_into_the_header_and_nowhere_else(self):
+        js = _js()
+        assert "'Bearer ' + this.ai.key" in js
+        for line in js.split("\n"):
+            if "ai.key" not in line:
+                continue
+            for sink in ("download", "writeText", "innerHTML", "Storage",
+                         "cookie", "textContent", "href"):
+                assert sink not in line, line
+
+    def test_the_page_holds_no_storage_of_any_kind(self):
+        """No browser storage is *called*, which is not the same as unmentioned.
+
+        The words appear in app.js in the comments that explain why a file:// page
+        may not use them, so the scan is the shared ``_storage_uses`` helper — the
+        same rule the H7 fragment test already pinned, in one place.
+        """
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        for text in (_js(), html):
+            assert not _storage_uses(text), _storage_uses(text)
+
+    def test_a_reply_cannot_become_markup(self):
+        for body in (_js_method("_aiBlock"), _js_method("_aiAsk"),
+                     _free_function("aiSseText"), _free_function("aiSseDrain")):
+            for sink in ("innerHTML", "insertAdjacentHTML", "eval(", "new Function"):
+                assert sink not in body, sink
+
+    def test_clearing_the_chat_is_the_only_markup_write_in_the_wiring(self):
+        wiring = _function_body(_js(), "var clearBtn = document.getElementById")
+        assert wiring.count("innerHTML") == 1
+        assert "log.innerHTML = ''" in wiring
+
+    def test_the_conversation_cannot_ride_the_share_link(self):
+        js = _js()
+        assert "this.ai" not in _js_method("_encodeState")
+        ctor = _function_body(js, "function PCAPlot(payload)")
+        assert ctor.index("this.ai = {") < ctor.index("this.state = {"), (
+            "the assistant state is a sibling of `state`, not a field of it"
+        )
+
+    def test_the_framing_hands_over_the_table_the_copy_button_gives(self):
+        out = _run_context_text()
+        assert out["prompt"].endswith(out["text"])
+        framing = out["prompt"][: -len(out["text"])]
+        assert "_pairEllipse" not in framing and "Math." not in framing
+        assert not re.search(r"\d+\.\d+", framing), (
+            "the framing describes the numbers, it does not add any"
+        )
+        for promised in ("ellipse_a", "theta_deg", "modern-background", "citation"):
+            assert promised in framing, promised
+
+    def test_app_js_invents_no_model_name_of_its_own(self):
+        js = _js()
+        assert "deepseek-v4" not in js
+        assert "this.p.config.ai_model || ''" in js
+
+    def test_one_host_and_no_second_address_in_the_page(self):
+        js = _js()
+        assert js.count("api.deepseek.com") == 1
+        assert set(re.findall(r"https?://[A-Za-z0-9./_-]*", js)) == {
+            "http://www.w3.org/2000/svg", "https://"
+        }
+
+    def test_no_name_was_reused_for_the_panel(self):
+        """The IIFE re-declares a top-level ``var`` by assignment, not by binding.
+
+        A second ``var`` of a name already used silently steals that other
+        handler, and only a browser notices — see the app3d.js lesson.
+        """
+        js = _js()
+        names = re.findall(r"^  (?:var|function|async function)\s+([A-Za-z_$][\w$]*)",
+                           js, re.M)
+        dupes = [n for n in set(names) if names.count(n) > 1]
+        assert not dupes, dupes
+        meth = re.findall(r"^  PCAPlot\.prototype\.([A-Za-z_$][\w$]*) = ", js, re.M)
+        assert len(meth) == len(set(meth))
+
+    def test_a_failed_turn_leaves_no_heading_behind(self):
+        """``_aiBlock`` returns the span, so dropping a turn must remove its box.
+
+        Measured live on 2026-10-19: the first HTTP 401 removed the span and left an
+        empty ``Assistant`` row in the log, which reads as a reply of zero length —
+        a claim about the answer rather than about the request.
+        """
+        drop = _js_method("_aiDrop")
+        assert "body.parentNode" in drop and "box.parentNode.removeChild(box)" in drop
+        ask = _js_method("_aiAsk")
+        assert ask.count("this._aiDrop(body)") == 3
+        assert "body.parentNode.removeChild(body)" not in ask
+
+    def test_the_reasoning_block_is_written_above_the_answer(self):
+        """Reading order has to be the order the model produced things in.
+
+        Measured live on the mock stream: the assistant block must exist before the
+        stream starts or the text has nowhere to arrive, so a reasoning block created
+        on its first delta landed *under* the reply it had preceded.
+        """
+        ask = _js_method("_aiAsk")
+        assert "_aiBlock('reason', answer ? null : body)" in ask
+        assert "_aiBlock('reason', body)" in ask
+        assert "_aiBlock('reason')" not in ask
+        assert "log.insertBefore(box, before.parentNode)" in _js_method("_aiBlock")
+
+    def test_a_stopped_answer_stays_on_screen_but_not_in_the_history(self):
+        ask = _js_method("_aiAsk")
+        abort = ask[ask.index("AbortError"):ask.rindex("} else {")]
+        assert ".push(" not in abort, "a truncated sentence is not sent as history"
+        assert "characters are on screen" in abort
+        # Live on the mock's slow model, stopped before the first answer token: the
+        # heading had to go then too, or an aborted turn read as an empty reply.
+        assert "if (!answer) this._aiDrop(body);" in abort
+
+    def test_an_absent_statusText_does_not_become_a_double_space(self):
+        # A cross-origin response carries no statusText by spec, and the live 401
+        # therefore read "HTTP 401  —".
+        assert "(res.statusText ? ' ' + res.statusText : '')" in _js_method("_aiAsk")

@@ -62,9 +62,24 @@
 <div id="shareMsg" class="note"></div>
 
 <h2>Analysis context</h2>
-<div class="row"><button id="copyContext" title="The numbers behind this view as plain text: the axis labels, per-class counts, means and sample SDs, the 95% ellipse of each modern-background class, and the coordinates of the targets and of whatever is selected now. Numbers only — the page adds no interpretation, and it never sends anything anywhere.">Copy analysis context</button></div>
+<div class="row"><button id="copyContext" title="The numbers behind this view as plain text: the axis labels, per-class counts, means and sample SDs, the 95% ellipse of each modern-background class, and the coordinates of the targets and of whatever is selected now. Numbers only — the page adds no interpretation, and this button sends nothing anywhere.">Copy analysis context</button></div>
 <div id="contextMsg" class="note"></div>
-<p class="muted">Paste it into an assistant to ask about the structure. It is written from the state on screen — colouring, hidden classes, isolation, selection — and reads nothing but the payload this page already has, so the eigenvalues and anything genetic are not in it. Nothing leaves the page: there is no request of any kind here.</p>
+<p class="muted">Paste it into an assistant to ask about the structure. It is written from the state on screen — colouring, hidden classes, isolation, selection — and reads nothing but the payload this page already has, so the eigenvalues and anything genetic are not in it. <b>This button</b> asks nothing of the network. The panel below is the one place in the page that can.</p>
+
+<h2>Ask an assistant</h2>
+<div class="scaleControl aiField"><label for="aiKey">API key</label><input id="aiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="held in memory, gone on reload"></div>
+<div class="scaleControl aiField"><label for="aiModel">Model</label><input id="aiModel" type="text" autocomplete="off" spellcheck="false"></div>
+<div class="row"><textarea id="aiQuestion" rows="3" placeholder="What does PC2 split? Which groups look admixed, and what would test it?"></textarea></div>
+<div class="row"><button id="aiSend">Ask</button><button id="aiStop" class="toggle" title="Abort the request in flight.">Stop</button><button id="aiForget">Forget key</button><button id="aiClear">Clear chat</button></div>
+<div id="aiMsg" class="note"></div>
+<div id="aiCtx" class="note"></div>
+<div id="aiLog" class="ailog"></div>
+<details class="aiAdvanced">
+<summary>Endpoint</summary>
+<div class="scaleControl aiField"><label for="aiUrl">URL</label><input id="aiUrl" type="text" autocomplete="off" spellcheck="false"></div>
+<p class="muted">The page refuses any address whose host is not <code>api.deepseek.com</code> over https, so editing this cannot turn a pasted key into a request to somebody else's server. It is here because the path the service answers on is not something this tool can check without a key.</p>
+</details>
+<p class="muted">Nothing is stored: the key lives in this document's memory, is not written into the file, is not kept in browser storage, and does not travel in the share link — so it is asked for again on every reload. What leaves the machine when you press <b>Ask</b> is the analysis context above, the sentences that frame it, and every question and answer this panel has exchanged since the reload: the class statistics, the target coordinates, and the coordinates of whatever is selected in the view. Decline if your browser offers to remember the key as a password. Answers are the service's, not the figure's: this page cannot check a claim it is told, which is why the context it hands over carries no interpretation of its own.</p>
 
 <h2>Groups</h2><div id="groups" class="list"></div>
 <h2>Populations</h2><div id="populations" class="list"></div>

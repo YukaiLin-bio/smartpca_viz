@@ -346,6 +346,18 @@
       this._kdeCanvasReady = Promise.resolve(false);
     }
 
+    // Deliberately not a field of `state`: everything in state is serialised into
+    // the URL fragment by _encodeState, and an assistant conversation — let alone
+    // the key — must not end up in a link that gets pasted into a chat window.
+    // The key lives here, in the JS heap of this document, and a reload clears it.
+    this.ai = {
+      key: '',
+      messages: [],
+      sending: false,
+      controller: null,
+      usage: null
+    };
+
     this.state = {
       colorBy: this.p.config.color_by || 'group',
       hiddenGroups: new Set(),
@@ -2104,6 +2116,362 @@
   };
 
   /* ---------------------------------------------------------------
+     Asking a hosted assistant about this structure
+     --------------------------------------------------------------- */
+
+  /* Three rules are what make "the page sends, and never stores" true rather than
+     hopeful.  (1) The key goes into this.ai.key and nowhere else: not into a state
+     field, so _encodeState cannot carry it into the URL fragment; not into
+     localStorage or sessionStorage, because a file:// page shares one origin with
+     every other local page on this machine; not into the log, because every answer
+     is written with textContent, never innerHTML, so a reply is text and can never
+     become markup.  (2) The endpoint is checked against one host before the fetch,
+     so the address field is not a way to point a pasted key at somebody else's
+     server.  (3) The context is _analysisContext(), verbatim, at the moment of
+     sending — the page holds no second copy of the numbers that could drift away
+     from the figure, and what the assistant sees is exactly what "Copy analysis
+     context" gives. */
+
+  var AI_HOST = 'api.deepseek.com';
+  var AI_URL_DEFAULT = 'https://' + AI_HOST + '/chat/completions';
+
+  /* One server-sent event at a time: `data:` lines joined, keep-alive comments and
+     blank frames dropped.  Returns the unparsed remainder, so a caller can hand it
+     a chunk that stops in the middle of a line and still get the same answer.  CRLF
+     is folded to LF on the way in because the spec allows either. */
+  function aiSseDrain(buf) {
+    var events = [];
+    var cut;
+    buf = buf.replace(/\r\n/g, '\n');
+    while ((cut = buf.indexOf('\n\n')) >= 0) {
+      var raw = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      var data = '';
+      raw.split('\n').forEach(function (line) {
+        // A leading space after `data:` is part of the framing, not the payload.
+        if (line.indexOf('data:') === 0) {
+          data += (data ? '\n' : '') + line.slice(5).replace(/^ /, '');
+        }
+      });
+      if (data) events.push(data);
+    }
+    return { rest: buf, events: events };
+  }
+
+  /* Pulls the readable text out of one `data:` payload.  Reasoning tokens come back
+     separately — a thinking model can spend a long time on them before it says
+     anything, and a reader watching a blank panel cannot tell that from a hang.
+     Unparseable frames are returned as raw rather than swallowed: the shape of
+     this API is what its own error text tells us, so a frame this file cannot read
+     is a fact worth showing. */
+  function aiSseText(payload) {
+    if (payload === '[DONE]') return { done: true, content: '', reasoning: '' };
+    var j;
+    try { j = JSON.parse(payload); } catch (e) { return { raw: payload }; }
+    var choice = (j.choices && j.choices[0]) || {};
+    var delta = choice.delta || choice.message || {};
+    var usage = j.usage || null;
+    return {
+      content: typeof delta.content === 'string' ? delta.content : '',
+      reasoning: typeof delta.reasoning_content === 'string'
+        ? delta.reasoning_content : '',
+      error: j.error ? String(j.error.message || j.error.code || '') : '',
+      usage: usage,
+      done: false
+    };
+  }
+
+  /* How much is about to leave this machine, in the units the page can actually
+     count.  Lines and bytes of the context alone: the question and the framing
+     sentences are small next to a class table, and a number that costs nothing to
+     compute is a number that cannot go stale. */
+  PCAPlot.prototype._aiContextSize = function () {
+    var text = this._analysisContext();
+    return {
+      text: text,
+      lines: text.split('\n').length,
+      bytes: new Blob([text]).size
+    };
+  };
+
+  PCAPlot.prototype._aiStatus = function (msg) {
+    var el = document.getElementById('aiMsg');
+    if (el) el.textContent = msg;
+  };
+
+  /* Only this host, and only over https — a key sent over plain http is a key
+     handed to whoever is listening.  Returns null rather than falling back to the
+     default, because a silently substituted address is worse than a refusal. */
+  PCAPlot.prototype._aiCheckedUrl = function () {
+    var field = document.getElementById('aiUrl');
+    var raw = (field && field.value ? field.value : AI_URL_DEFAULT).trim();
+    var u = null;
+    try { u = new URL(raw); } catch (e) { u = null; }
+    if (!u || u.protocol !== 'https:' || u.hostname !== AI_HOST) return null;
+    return u.href;
+  };
+
+  /* The framing is a separate thing from the numbers on purpose: it says what the
+     columns are and what the page was never given, because a model that does not
+     know the second half will fill the gap with a plausible citation. */
+  PCAPlot.prototype._aiSystemPrompt = function () {
+    return [
+      'You are given the numbers behind one PCA figure of human genome-wide',
+      'genotype data, computed by Eigenstrat smartpca and written out by the',
+      'interactive page that draws it.  Read them the way a population geneticist',
+      'would and answer about the structure they describe.',
+      '',
+      'The per-class table gives, for each class of the dimension the figure is',
+      'coloured by: n the member count, <axis>_mean and <axis>_sd the centre and',
+      'sample spread on each principal component (divided by n-1), ellipse_a and',
+      'ellipse_b the semi-axes of the 95% data ellipse in the first two axes in PC',
+      'units, theta_deg its tilt counter-clockwise from the first axis.  Only',
+      'modern-background classes carry these — ancient and target-only samples are',
+      'plotted but never summarised, so such a class has no ellipse here and no',
+      'ellipse in the figure either.  The coordinate blocks after it are the exact',
+      'values the page draws with: every target sample, then whatever is selected',
+      'in the view right now.',
+      '',
+      'Hold to these:',
+      '  - Use only what is above.  Do not invent an eigenvalue, an allele',
+      '    frequency, an F-statistic, a heterozygosity, a date, a sample size, a',
+      '    coverage figure or a citation.  The page was not given any of them, so',
+      '    it could not have written them, and a reference you have not been given',
+      '    is a reference you made up.',
+      '  - A placement on PC1/PC2 is not an ancestry proportion.  Say what the',
+      '    geometry is consistent with — a cline, drift along an axis, admixture',
+      '    pulling a sample between two clouds, a shift that looks like a different',
+      '    SNP set or a projection — and name the measurement that would',
+      '    distinguish them (outgroup f3, f4 or D, a projection onto reference PCs,',
+      '    a damage or coverage table, an ADMIXTURE or fineSTRUCTURE run).',
+      '  - Ancient samples carry platform and damage artefacts that can move them',
+      '    along an axis for reasons that are not population history.  Treat a',
+      '    consistent offset as a hypothesis, not a finding.',
+      '  - If the numbers cannot settle the question, say so plainly and say what',
+      '    would.  An empty answer is better than a confident one.',
+      '  - Answer in the language the question is asked in.',
+      '',
+      this._analysisContext()
+    ].join('\n');
+  };
+
+  /* textContent, never innerHTML: the assistant's reply is untrusted text and this
+     page is opened straight off disk, so markup in a reply would run with the
+     document's own rights.
+
+     `before` is the span of a block already on screen that this one should land
+     above.  The answer's block has to exist before the stream starts or the text
+     would have nowhere to arrive, so a reasoning block — which is the first thing
+     the model actually produced — would otherwise be appended under it. */
+  PCAPlot.prototype._aiBlock = function (kind, before) {
+    var log = document.getElementById('aiLog');
+    if (!log) return null;
+    var box = document.createElement('div');
+    box.className = 'aimsg ai-' + kind;
+    var who = document.createElement('b');
+    who.textContent = kind === 'user' ? 'You'
+      : kind === 'reason' ? 'Reasoning'
+      : kind === 'note' ? 'Page' : 'Assistant';
+    var body = document.createElement('span');
+    box.appendChild(who);
+    box.appendChild(body);
+    if (before && before.parentNode) log.insertBefore(box, before.parentNode);
+    else log.appendChild(box);
+    log.scrollTop = log.scrollHeight;
+    return body;
+  };
+
+  /* `_aiBlock` hands back the span, so dropping a failed turn has to remove its
+     box — removing the span leaves an empty "Assistant" heading behind, which is
+     what the first live 401 did before this existed. */
+  PCAPlot.prototype._aiDrop = function (body) {
+    var box = body && body.parentNode;
+    if (box && box.parentNode) box.parentNode.removeChild(box);
+  };
+
+  PCAPlot.prototype._aiStop = function () {
+    if (this.ai.controller) this.ai.controller.abort();
+  };
+
+  PCAPlot.prototype._aiAsk = async function () {
+    var self = this;
+    var qEl = document.getElementById('aiQuestion');
+    var question = ((qEl && qEl.value) || '').trim();
+    if (this.ai.sending) {
+      this._aiStatus('Already waiting on one answer. Stop it first.');
+      return;
+    }
+    if (!question) { this._aiStatus('Nothing asked.'); return; }
+    if (!this.ai.key) {
+      this._aiStatus('No key in the page. It is not stored anywhere, so it has to '
+        + 'be pasted again on every reload — that is the trade for a file that gets '
+        + 'forwarded.');
+      return;
+    }
+    var url = this._aiCheckedUrl();
+    if (!url) {
+      this._aiStatus('Refused: the endpoint must be https://' + AI_HOST
+        + '/…  Nothing was sent.');
+      return;
+    }
+    var modelEl = document.getElementById('aiModel');
+    var model = ((modelEl && modelEl.value) || '').trim();
+    if (!model) {
+      this._aiStatus('No model name. The field starts as whatever this run wrote '
+        + 'into its config; type the string your own console shows.');
+      return;
+    }
+
+    var ctx = this._aiContextSize();
+    var turn = [{ role: 'system', content: this._aiSystemPrompt() }]
+      .concat(this.ai.messages)
+      .concat([{ role: 'user', content: question }]);
+    this._aiBlock('user').textContent = question;
+    if (qEl) qEl.value = '';
+    var body = this._aiBlock('assistant');
+    var reason = null;
+    var answer = '';
+    var reasoning = '';
+    var ctrl = new AbortController();
+    this.ai.controller = ctrl;
+    this.ai.sending = true;
+    this._aiBusy(true);
+    this._aiStatus('Asking ' + model + ' — ' + ctx.lines + ' lines / '
+      + ctx.bytes + ' B of context carried, '
+      + (this.ai.messages.length / 2) + ' earlier turn(s).');
+
+    try {
+      var res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + this.ai.key
+        },
+        body: JSON.stringify({ model: model, messages: turn, stream: true }),
+        signal: ctrl.signal
+      });
+
+      if (!res.ok) {
+        // The status line is the only part of this API whose vocabulary is not a
+        // guess, so the body goes out verbatim.  A wrong model name is answered
+        // with the list the service accepts, which is how that field gets fixed.
+        var raw = await res.text();
+        var detail = raw;
+        try {
+          var err = JSON.parse(raw);
+          detail = (err.error && (err.error.message || err.error.code))
+            || err.detail || raw;
+        } catch (e) { detail = raw; }
+        // statusText is empty on a cross-origin response by spec, and a bare
+        // "HTTP 401  —" reads like the page lost something.
+        this._aiStatus('HTTP ' + res.status
+          + (res.statusText ? ' ' + res.statusText : '') + ' — '
+          + String(detail).slice(0, 900));
+        this._aiDrop(body);
+        return;
+      }
+
+      var type = String(res.headers.get('content-type') || '');
+      if (!res.body || type.indexOf('event-stream') < 0) {
+        // Not a stream after all: one JSON body, read the same way.
+        var whole = await res.json();
+        var piece = aiSseText(JSON.stringify(whole));
+        answer = piece.content;
+        reasoning = piece.reasoning;
+        if (piece.usage) this.ai.usage = piece.usage;
+        if (reasoning) {
+          // Above the answer, which is the order it was produced in.
+          var rEl = this._aiBlock('reason', body);
+          if (rEl) rEl.textContent = reasoning;
+        }
+        if (body) body.textContent = answer;
+        if (!answer && !reasoning) this._aiStatus('The reply carried no text: '
+          + JSON.stringify(whole).slice(0, 600));
+      } else {
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        var buf = '';
+        var done = false;
+        var sawRaw = '';
+        while (!done) {
+          var got = await reader.read();
+          if (got.done) break;
+          buf += decoder.decode(got.value, { stream: true });
+          var drained = aiSseDrain(buf);
+          buf = drained.rest;
+          for (var k = 0; k < drained.events.length; k++) {
+            var e = aiSseText(drained.events[k]);
+            if (e.done) { done = true; break; }
+            if (e.raw) { sawRaw += e.raw; continue; }
+            if (e.usage) this.ai.usage = e.usage;
+            if (e.error) throw new Error('the service answered: ' + e.error);
+            if (e.reasoning) {
+              if (!reason) reason = this._aiBlock('reason', answer ? null : body);
+              reasoning += e.reasoning;
+              reason.textContent = reasoning;
+            }
+            if (e.content) {
+              answer += e.content;
+              if (body) body.textContent = answer;
+            }
+          }
+        }
+        // Whatever is left never reached a blank line: either the stream ended
+        // mid-frame or the server never framed it as SSE at all.
+        if (buf.trim() || sawRaw) {
+          this._aiStatus('The stream ended with an unreadable frame: '
+            + String(sawRaw || buf).slice(0, 600));
+        }
+      }
+
+      if (answer) {
+        this.ai.messages.push({ role: 'user', content: question });
+        this.ai.messages.push({ role: 'assistant', content: answer });
+        var u = this.ai.usage;
+        this._aiStatus('Answered.' + (u
+          ? ' The service counted ' + (u.prompt_tokens || '?') + ' tokens in, '
+            + (u.completion_tokens || '?') + ' out.'
+          : ''));
+      } else if (!reasoning) {
+        this._aiStatus('The reply came back with no text at all.');
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        // A half answer stays on the screen but is not pushed into `messages`:
+        // a truncated sentence sent as history would be read as a finished one.
+        this._aiStatus('Stopped.' + (answer ? ' ' + answer.length
+          + ' characters are on screen, and are not part of the next question.'
+          : ''));
+        // Stopped before any answer text arrived: nothing was said, so the
+        // heading must not stay up claiming an empty reply.
+        if (!answer) this._aiDrop(body);
+      } else {
+        // A rejected fetch is what both a network failure and a CORS refusal look
+        // like from inside a page — the browser hides which one it was, on purpose.
+        this._aiStatus('The request did not come back: '
+          + (err && err.message ? err.message : String(err))
+          + '. From a file:// document this is also exactly what a refusal at the '
+          + 'browser boundary looks like, and the page cannot tell the two apart.');
+        this._aiDrop(body);
+      }
+    } finally {
+      this.ai.sending = false;
+      this.ai.controller = null;
+      this._aiBusy(false);
+    }
+  };
+
+  PCAPlot.prototype._aiBusy = function (on) {
+    var send = document.getElementById('aiSend');
+    if (send) send.disabled = on;
+    var stop = document.getElementById('aiStop');
+    if (stop) {
+      stop.disabled = !on;
+      setToggleState('aiStop', on);
+    }
+  };
+
+  /* ---------------------------------------------------------------
      Control panel / event binding
      --------------------------------------------------------------- */
 
@@ -2576,6 +2944,73 @@
         }
       });
     }
+
+    /* ── Ask an assistant about this structure ──
+       Prefill comes from the payload and nowhere else: this file cannot check a
+       model name, so it does not carry one of its own. */
+    var modelEl = document.getElementById('aiModel');
+    if (modelEl) modelEl.value = this.p.config.ai_model || '';
+    var urlEl = document.getElementById('aiUrl');
+    if (urlEl) urlEl.value = AI_URL_DEFAULT;
+    var keyEl = document.getElementById('aiKey');
+    if (keyEl) keyEl.oninput = function () { self.ai.key = keyEl.value; };
+    var forgetBtn = document.getElementById('aiForget');
+    if (forgetBtn) {
+      forgetBtn.onclick = self._safe(function () {
+        self.ai.key = '';
+        if (keyEl) keyEl.value = '';
+        self._aiStatus('Key forgotten. The page holds none now, and it never wrote '
+          + 'one into the file, into storage, or into the address bar.');
+      });
+    }
+    var clearBtn = document.getElementById('aiClear');
+    if (clearBtn) {
+      clearBtn.onclick = self._safe(function () {
+        self.ai.messages.length = 0;
+        var log = document.getElementById('aiLog');
+        if (log) log.innerHTML = '';
+        self._aiStatus('Conversation cleared. The next ask starts from the view as '
+          + 'it stands then — the numbers are rebuilt every time, on purpose.');
+      });
+    }
+
+    // `_aiAsk` is async, so the wrapper that catches synchronous throws cannot
+    // see a rejection from it; the pre-flight half needs its own channel or a bad
+    // field reads as a button that did nothing.
+    var ask = function () {
+      self._aiAsk().catch(function (e) {
+        self._aiStatus('The page itself failed before sending: '
+          + (e && e.message ? e.message : String(e)));
+      });
+    };
+    var sendBtn = document.getElementById('aiSend');
+    if (sendBtn) sendBtn.onclick = self._safe(ask);
+    var stopBtn = document.getElementById('aiStop');
+    if (stopBtn) {
+      stopBtn.onclick = self._safe(function () { self._aiStop(); });
+    }
+    var askEl = document.getElementById('aiQuestion');
+    if (askEl) {
+      // Read out the size of the upload only when the reader is about to use the
+      // panel: building the context costs a few milliseconds and boot is not the
+      // moment, and the number has to describe the view as it stands.
+      askEl.onfocus = self._safe(function () {
+        var note = document.getElementById('aiCtx');
+        if (!note) return;
+        var c = self._aiContextSize();
+        note.textContent = 'What this would send: ' + c.lines + ' lines / ' + c.bytes
+          + ' B of numbers, the same text the button above copies — plus the '
+          + 'sentences that frame it and everything asked in this panel since the '
+          + 'reload. Nothing else about this run.';
+      });
+      askEl.onkeydown = function (ev) {
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          ask();
+        }
+      };
+    }
+    this._aiBusy(false);
 
     document.getElementById('exportSelected').onclick = self._safe(function () {
       var rows = [];

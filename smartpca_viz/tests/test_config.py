@@ -8,6 +8,7 @@ hand-rolled line reader.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 from smartpca_viz.config import (
     STYLE_PRESETS,
@@ -304,3 +305,48 @@ class TestIsHexColor:
         assert not is_hex_color("#AB")
         assert not is_hex_color(None)
         assert not is_hex_color(4)
+
+
+class TestAiModelSetting:
+    """The assistant panel's model name: the only AI value this tool ships.
+
+    The API key is deliberately not a config key — it is pasted into the page at
+    the moment of use, so a config file, a run log and a share link can never carry
+    one.  These pin both halves: the shipped name reaches the page, and no
+    credential can be configured into a run.
+    """
+
+    def test_default_names_the_shipped_model(self):
+        assert default_config()["ai_model"] == "deepseek-v4-flash"
+
+    def test_round_trips_through_yaml(self, tmp_path):
+        config = default_config()
+        config["ai_model"] = "some-other-name"
+        path = tmp_path / "c.yaml"
+        write_yaml(path, config)
+        reloaded, warns = load_config(path, default_config())
+        assert warns == []
+        assert reloaded["ai_model"] == "some-other-name"
+
+    def test_cli_flag_reaches_config(self):
+        from smartpca_viz.cli import parse_args
+
+        assert parse_args(["--ai-model", "some-other-name"]).ai_model == "some-other-name"
+
+    def test_an_untouched_flag_leaves_the_default_in_place(self):
+        """``main`` applies this override only ``if args.ai_model``.
+
+        A default of ``""`` instead of ``None`` would blank the field in every page
+        built without the flag, so the panel opens with nothing pre-filled.
+        """
+        from smartpca_viz.cli import parse_args
+
+        assert parse_args([]).ai_model is None
+
+    def test_no_credential_is_configurable(self):
+        for key in default_config():
+            assert not re.search(r"(?i)key|token|secret|passw|api", key), key
+        from smartpca_viz.cli import parse_args
+
+        dests = " ".join(parse_args([]).__dict__)
+        assert not re.search(r"(?i)key|token|secret|passw|api", dests), dests

@@ -1060,6 +1060,17 @@
     document.getElementById('selected').textContent = lines.join('\n');
   };
 
+  // The analysis context quotes the third axis with the same string the scene
+  // puts on its own axis, so the two cannot drift apart.
+  var baseAxisLabels = plot._contextAxisLabels.bind(plot);
+  plot._contextAxisLabels = function () {
+    var labels = baseAxisLabels();
+    if (plot.p.points.length && plot.p.points[0].PC3 !== undefined) {
+      labels.push(plot.p.zLabel);
+    }
+    return labels;
+  };
+
   var csvBtn = document.getElementById('exportSelected');
   if (csvBtn && plot.p.points.length && plot.p.points[0].PC3 !== undefined) {
     // app.js hardcodes the five-column header and its download() is private to

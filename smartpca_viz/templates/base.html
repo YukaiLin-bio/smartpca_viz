@@ -61,6 +61,11 @@
 <div class="row"><button id="copyView">Copy link</button><button id="clearView">Reload without it</button></div>
 <div id="shareMsg" class="note"></div>
 
+<h2>Analysis context</h2>
+<div class="row"><button id="copyContext" title="The numbers behind this view as plain text: the axis labels, per-class counts, means and sample SDs, the 95% ellipse of each class, and the coordinates of the targets and of whatever is selected now. Numbers only — the page adds no interpretation, and it never sends anything anywhere.">Copy analysis context</button></div>
+<div id="contextMsg" class="note"></div>
+<p class="muted">Paste it into an assistant to ask about the structure. It is written from the state on screen — colouring, hidden classes, isolation, selection — and reads nothing but the payload this page already has, so the eigenvalues and anything genetic are not in it. Nothing leaves the page: there is no request of any kind here.</p>
+
 <h2>Groups</h2><div id="groups" class="list"></div>
 <h2>Populations</h2><div id="populations" class="list"></div>
 <h2>Selected samples</h2>

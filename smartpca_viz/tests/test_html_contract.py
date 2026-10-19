@@ -1912,6 +1912,378 @@ class TestEllipseWiring:
             "not a comment")
 
 
+def _ctx_payload(with_third_axis: bool = True) -> list[dict]:
+    """The ellipse fixture, addressed the way a real payload is.
+
+    ``idx`` is what the page's selection holds, so the context's selected-samples
+    table cannot be tested without it — and a test that forgot it would pass by
+    printing an empty table.
+    """
+    rows = _ellipse_payload()
+    for i, row in enumerate(rows):
+        row["idx"] = i
+    if not with_third_axis:
+        for row in rows:
+            row.pop("PC3", None)
+    return rows
+
+
+_CTX_STATE = """var st = JSON.parse(process.argv[3]);
+for (var key in st) {
+  if (key === 'selected' || key === 'hiddenGroups' || key === 'hiddenPops'
+      || key === 'ellipseOffGroups' || key === 'ellipseOffPops')
+    c.state[key] = new Set(st[key]);
+  else c.state[key] = st[key];
+}"""
+
+
+def _run_context_text(rows: list[dict] | None = None, **state) -> dict:
+    """Build the whole analysis context under node, from the page's own method.
+
+    This one is worth running rather than reading: the text is a table of numbers
+    the browser derives for itself, and the claim being delivered is that those
+    numbers are the same ones the paper's figure uses.  A string scan cannot hold
+    that up, and the alternative — recomputing them in Python and calling the
+    match a proof — is exactly the two-copies-of-one-rule mistake.
+    """
+    harness = "\n".join(
+        [
+            _js_constant("CHISQ_95_TWO_DOF"),
+            _js_constant("ELLIPSE_SCALE"),
+            "var PCAPlot = function () {};",
+            *_js_methods("_pairEllipse", "_buildClassEllipses", "_classEllipses",
+                         "_squareView", "_ext", "_contextAxisLabels",
+                         "_analysisContext"),
+            "var payload = JSON.parse(process.argv[2]);",
+            "var c = new PCAPlot();",
+            "c.p = { points: payload.points, project: payload.project,",
+            "  groups: payload.groups, populations: payload.populations,",
+            "  xLabel: payload.xLabel, yLabel: payload.yLabel };",
+            "c.state = { colorBy: 'group', showEllipses: true, view: null,",
+            "  hiddenGroups: new Set(), hiddenPops: new Set(),",
+            "  ellipseOffGroups: new Set(), ellipseOffPops: new Set(),",
+            "  highlightGroup: null, highlightPop: null,",
+            "  modernBackground: false, selected: new Set() };",
+            _CTX_STATE,
+            "process.stdout.write(JSON.stringify({",
+            "  text: c._analysisContext(),",
+            "  labels: c._contextAxisLabels(),",
+            "  axes: payload.points.length",
+            "    ? Object.keys(payload.points[0]).filter(function (k) {",
+            "        return /^PC[0-9]+$/.test(k); }) : [],",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    payload = {
+        "points": _ctx_payload() if rows is None else rows,
+        "project": "SYNTHctx",
+        "groups": ["Ancient", "Modern", "Pair", "Single", "Ghost"],
+        "populations": ["P1", "P2", "P3"],
+        "xLabel": "PC1 (1.55%)",
+        "yLabel": "PC2 (3.20%)",
+    }
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(payload), json.dumps(state)],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+def _ctx_tsv(text: str, first_cell: str, nth: int = 1) -> tuple[list[str], list[list[str]]]:
+    """The header and body of the nth TSV table whose first column is ``first_cell``."""
+    lines = text.split("\n")
+    hits = [i for i, ln in enumerate(lines) if ln.split("\t")[0] == first_cell]
+    assert len(hits) >= nth, f"no {first_cell} table in:\n{text}"
+    start = hits[nth - 1]
+    header = lines[start].split("\t")
+    rows = []
+    for ln in lines[start + 1:]:
+        if not ln.strip():
+            break
+        rows.append(ln.split("\t"))
+    return header, rows
+
+
+# Prose the page is allowed to say about itself, and nothing else.  A sentence
+# about what a cline or an admixture signal would mean is not verifiable from the
+# payload, so it must not appear — and the only way to test that is to know, word
+# for word, what does.
+_CTX_HEADINGS = (
+    "# SYNTHctx — PCA structure context",
+    "Axes, as the figure labels them",
+    "Samples",
+    "What this view is showing",
+    "Per-group statistics",
+    "Not in this file, on purpose",
+)
+# "selection" is deliberately absent from the list: the page uses it for what the
+# reader has click-selected, which is a fact about the screen, not a claim.
+_CTX_MARKERS = (
+    "suggest", "indicat", "impl", "consistent with", "points to",
+    "admixture signal", "gene flow", "drift", "divergence", "cline",
+    "outlier", "likely", "probably", "may reflect",
+)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestAnalysisContext:
+    """G39: the numbers behind the view, as text a reader can hand to a model.
+
+    Two claims are being pinned.  That the context invents nothing — every cell
+    comes either straight from the payload or out of ``_pairEllipse``, the one
+    place this file accumulates a covariance, so the tables have to agree with
+    ``render_matplotlib`` to the last available bit.  And that it says nothing the
+    page cannot check: no interpretation, no statistic the run did not put in the
+    payload, and no axis the payload did not carry.
+    """
+
+    def test_every_class_row_is_the_static_figure_own_numbers(self):
+        from smartpca_viz.render_matplotlib import _ellipse_axes, _group_stats
+
+        out = _run_context_text()
+        header, rows = _ctx_tsv(out["text"], "class")
+        assert header == ["class", "n",
+                          "PC1_mean", "PC1_sd", "PC2_mean", "PC2_sd",
+                          "PC3_mean", "PC3_sd",
+                          "ellipse_a", "ellipse_b", "theta_deg"], header
+        # Axes come from the payload's own keys, in csv_columns order — which is
+        # why this file can still hold a table for an axis it has no name for.
+        assert out["axes"] == ["PC1", "PC2", "PC3"]
+        by_name = {r[0]: r for r in rows}
+        # The classes of the coloured dimension, and nothing else: "Ghost" exists
+        # only as a modern-background row, so it is not a class of samples here —
+        # the same exclusion that keeps a background cloud from being averaged in.
+        assert sorted(by_name) == ["Ancient", "Modern", "Pair", "Single"]
+        gap = 0.0
+        for group, pts in _ELLIPSE_GROUPS.items():
+            row = by_name[group]
+            assert row[1] == str(len(pts)), (group, row)
+            if len(pts) < 3:
+                assert row[2:] == ["-"] * 9, (group, row)
+                continue
+            x1 = [t[0] for t in pts]
+            x2 = [t[1] for t in pts]
+            x3 = [t[2] for t in pts]
+            flat = _group_stats(x1, x2)
+            a, b, theta = _ellipse_axes(flat)
+            third = _group_stats(x1, x3)
+            want = [flat["mean_x"], flat["sd_x"], flat["mean_y"], flat["sd_y"],
+                    third["mean_y"], third["sd_y"], a, b, theta]
+            for cell, expected in zip(row[2:], want):
+                got = float(cell)
+                assert got == pytest.approx(expected, rel=1e-15), (group, cell, expected)
+                if expected:
+                    gap = max(gap, abs(got - expected) / abs(expected))
+        assert gap < 1e-14, gap
+
+    def test_a_class_of_two_or_one_reads_as_no_statistics_at_all(self):
+        # The same skip the ellipse layer and the static figure make, and the same
+        # dash count: two cells per axis plus the three ellipse columns.
+        out = _run_context_text()
+        rows = {r[0]: r for r in _ctx_tsv(out["text"], "class")[1]}
+        assert rows["Pair"][1] == "2" and rows["Single"][1] == "1"
+        for name in ("Pair", "Single"):
+            assert rows[name][2:] == ["-"] * (2 * len(out["axes"]) + 3), (name, rows[name])
+
+    def test_coordinates_survive_the_trip_without_losing_a_bit(self):
+        """Full precision is the point: a rounded coordinate can no longer be
+        checked against the figure, which is what this text exists to be checked
+        against."""
+        out = _run_context_text()
+        header, rows = _ctx_tsv(out["text"], "sample_id")
+        assert header == ["sample_id", "population", "group", "PC1", "PC2", "PC3"]
+        by_id = {p["sample_id"]: p for p in _ctx_payload()}
+        assert len(rows) == 2, rows  # T1, T2: the two targets, and nothing else
+        for row in rows:
+            src = by_id[row[0]]
+            assert row[1] == src["population"] and row[2] == src["group"]
+            for j, axis in enumerate(("PC1", "PC2", "PC3")):
+                assert float(row[3 + j]) == src[axis], (row[0], axis)
+
+    def test_the_selection_table_is_the_selection_on_screen(self):
+        empty = _run_context_text()["text"]
+        assert "Samples selected in this view (0) — none" in empty
+        assert len(_ctx_tsv(empty, "sample_id")[1]) == 2, "only the target table"
+        # The list helper writes "none", not an empty string: a reader has to be
+        # able to tell an untouched page from a broken one.
+        assert "  hidden group classes: none" in empty
+        assert "  classes left out of that layer: none" in empty
+
+        picked = _run_context_text(selected=[0, 3, 6])
+        header, rows = _ctx_tsv(picked["text"], "sample_id", nth=2)
+        assert header[:3] == ["sample_id", "population", "group"]
+        assert [r[0] for r in rows] == ["Ancient0", "Ancient3", "Modern1"]
+        # The coordinates are the payload's, not the ellipse cache's: a hidden or
+        # isolated class still reports what it is, because the selection is by
+        # sample, not by class.
+        assert float(rows[0][3]) == _ELLIPSE_GROUPS["Ancient"][0][0]
+
+    def test_the_view_state_is_reported_as_the_view_state(self):
+        # The per-dimension sets have to be read off the dimension being coloured
+        # by: a context that quotes the group boxes while the page is coloured by
+        # population would describe a view nobody is looking at.
+        by_pop = _run_context_text(
+            colorBy="population", showEllipses=False, hiddenPops=["P2"],
+            ellipseOffPops=["P1"], highlightPop="P2",
+            modernBackground=True)["text"]
+        assert "  coloured by: population" in by_pop
+        assert "Per-population statistics" in by_pop
+        assert "  95% ellipse layer: off" in by_pop
+        assert "  classes left out of that layer: P1" in by_pop
+        assert "  hidden population classes: P2" in by_pop
+        assert "  hidden group classes" not in by_pop
+        assert "  isolated: P2" in by_pop
+        assert "  modern-as-background mode: on" in by_pop
+
+        by_group = _run_context_text(
+            hiddenGroups=["Modern"], ellipseOffGroups=["Ancient"],
+            highlightGroup="Single")["text"]
+        assert "  coloured by: group" in by_group
+        assert "  classes left out of that layer: Ancient" in by_group
+        assert "  hidden group classes: Modern" in by_group
+        assert "  isolated: Single" in by_group
+        # Only the coloured dimension is named: a page coloured by group does not
+        # report on population boxes it never drew.
+        assert "  hidden population classes" not in by_group
+
+        # Nothing was dropped along the way: the counts are the payload's.
+        rows = _ctx_payload()
+        assert f"  total: {len(rows)}" in by_pop
+        assert ("  target: 2 | modern background and not target: 2"
+                " | neither: 12") in by_pop
+        assert "  group labels: 5 | population labels: 3" in by_pop
+
+    def test_the_prose_is_closed_and_the_axes_are_the_payload_s(self):
+        out = _run_context_text()
+        text = out["text"]
+        for heading in _CTX_HEADINGS:
+            assert heading in text, heading
+        assert out["labels"] == ["PC1 (1.55%)", "PC2 (3.20%)"]
+        assert "  PC1 (1.55%)\n  PC2 (3.20%)" in text
+        # The page is not given eigenvalues, so it does not hand any out — and it
+        # says so rather than quietly inventing a percentage.
+        assert "eigenvalues" in text
+        body = text.split("Not in this file, on purpose")[0]
+        for marker in _CTX_MARKERS:
+            assert marker not in body.lower(), marker
+
+    def test_a_page_with_two_axes_never_mentions_a_third(self):
+        """G39: the third axis has to appear exactly when the payload carries it.
+
+        ``app.js`` is not allowed to contain the name of a third axis, so the
+        column set is taken from the payload keys and the extra label from an
+        override the 3D view installs.  Both halves are checked here on a real
+        two-axis point set.
+        """
+        out = _run_context_text(_ctx_payload(with_third_axis=False))
+        text = out["text"]
+        assert out["axes"] == ["PC1", "PC2"]
+        assert len(out["labels"]) == 2
+        assert "PC3" not in text, text
+        header, rows = _ctx_tsv(text, "class")
+        assert header == ["class", "n", "PC1_mean", "PC1_sd", "PC2_mean", "PC2_sd",
+                          "ellipse_a", "ellipse_b", "theta_deg"], header
+        # And the dash rows shrank with it, rather than keeping a dead column.
+        assert rows[-1][2:] == ["-"] * (2 * len(out["axes"]) + 3)
+
+    def test_a_run_where_no_class_reaches_three_still_writes_every_row(self):
+        """The all-dashes page is the real degenerate case, not an empty payload:
+        the cli aborts before writing HTML when nothing parsed, so the smallest
+        reachable figure is one where every class is a single sample."""
+        rows = _ctx_payload()
+        for i, row in enumerate(rows):
+            row["group"] = f"C{i}"
+            row["is_target"] = False
+            row["is_modern_background"] = False
+        out = _run_context_text(rows)
+        text = out["text"]
+        _, table = _ctx_tsv(text, "class")
+        assert len(table) == len(rows), table
+        for row in table:
+            assert row[1] == "1"
+            assert row[2:] == ["-"] * (2 * len(out["axes"]) + 3), row
+        assert "Target samples (0)" in text
+        assert "sample_id\t" not in text, "an empty table writes no header"
+
+    def test_the_button_exists_and_reaches_no_network(self):
+        """The context is copied or saved, never sent: this round ships no model."""
+        js = _js()
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        assert 'id="copyContext"' in html and 'id="contextMsg"' in html
+        assert "nothing leaves the page" in html.lower()
+        handler = _function_body(js, "var copyContext = document.getElementById")
+        assert "self._analysisContext()" in handler
+        assert "download(name, text, 'text/plain')" in handler
+        for call in ("fetch(", "XMLHttpRequest", "navigator.sendBeacon"):
+            assert call not in handler, call
+        # No key may live in the page or in its storage: a file:// page shares one
+        # localStorage origin with every other file:// page.
+        for text in (js, html):
+            for banned in ("apiKey", "api_key", "Bearer ", "sk-", "deepseek"):
+                assert banned not in text, banned
+
+
+    def test_the_3d_page_appends_exactly_one_label(self):
+        """The override in ``app3d.js``, run against the base it wraps.
+
+        A page with a third axis has to name it with the same string its own axis
+        carries, and a page without one must not grow the word.  Both halves run
+        together here because the 3D chunk is a wrapper: tested alone it would
+        pass on a copy of the base, and app.js cannot be asked to name an axis it
+        is forbidden to mention.
+        """
+        js3d = (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
+        anchor = "var baseAxisLabels = plot._contextAxisLabels.bind(plot);"
+        start = js3d.index(anchor)
+        end = js3d.index("};", js3d.index("return labels;", start)) + 2
+        harness = "\n".join(
+            [
+                "var PCAPlot = function () {};",
+                _js_method("_contextAxisLabels") + ";",
+                "var plot = new PCAPlot();",
+                "plot.p = { points: JSON.parse(process.argv[2]),",
+                "  xLabel: 'PC1 (1.55%)', yLabel: 'PC2 (3.20%)',",
+                "  zLabel: 'PC3 (2.75%)' };",
+                js3d[start:end],
+                "process.stdout.write(JSON.stringify({",
+                "  labels: plot._contextAxisLabels(),",
+                "  again: plot._contextAxisLabels(),",
+                "}));",
+            ]
+        )
+        fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+        fd.write(harness)
+        fd.close()
+        try:
+            def run(rows):
+                proc = subprocess.run(
+                    [NODE, fd.name, json.dumps(rows)],  # type: ignore[list-item]
+                    capture_output=True, text=True, timeout=30,
+                )
+                assert proc.returncode == 0, proc.stderr
+                return json.loads(proc.stdout)
+
+            both = _ctx_payload()
+            out = run(both)
+            assert out["labels"] == ["PC1 (1.55%)", "PC2 (3.20%)", "PC3 (2.75%)"]
+            # The scene's own string, not a re-typed one — and called twice, it
+            # still holds three labels rather than growing on every call.
+            assert out["again"] == out["labels"]
+            flat = run(_ctx_payload(with_third_axis=False))
+            assert flat["labels"] == ["PC1 (1.55%)", "PC2 (3.20%)"]
+        finally:
+            Path(fd.name).unlink(missing_ok=True)
+
+
 def _run_export_math(dpi: object, print_width_mm: float | None,
                      layout_w: int = 807, layout_h: int = 1186) -> dict:
     """Ask the page what a dpi setting means, and what PDF page it builds.

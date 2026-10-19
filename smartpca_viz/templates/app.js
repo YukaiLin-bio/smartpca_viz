@@ -970,6 +970,11 @@
     return {
       n: n,
       meanX: meanX, meanY: meanY,
+      // The two marginal SDs are handed back with the ellipse because the
+      // analysis context wants them.  Recomputing them elsewhere would put a
+      // second covariance accumulation in this file, which is exactly the
+      // divergence the 3D view was built to avoid.
+      sdX: Math.sqrt(Math.max(vx, 0.0)), sdY: Math.sqrt(Math.max(vy, 0.0)),
       a: Math.sqrt(lam1) * ELLIPSE_SCALE,
       b: Math.sqrt(lam2) * ELLIPSE_SCALE,
       // degrees, counter-clockwise from +x in data space, as matplotlib's
@@ -1929,6 +1934,172 @@
     return location.href.replace(/#.*$/, '') + s;
   };
 
+  /* The axis titles the context quotes.  Two here, because this file is not
+     allowed to name a third axis — the 3D view overrides the method to append
+     its own, so the context calls the extra axis exactly what the scene calls
+     it, and a page that never received one never sees the word for it. */
+  PCAPlot.prototype._contextAxisLabels = function () {
+    return [this.p.xLabel, this.p.yLabel];
+  };
+
+  /* ================================================================
+     Analysis context — this view's numbers, as text
+     ================================================================ */
+
+  /* So a reader can hand the quantities behind the figure to an assistant
+     without handing over the figure, and get an answer that can be checked
+     against the plot still on screen.
+
+     Two rules hold it honest.  It adds no statistic of its own: the
+     coordinates are the payload's, every mean, SD and 95% ellipse comes from
+     _pairEllipse — the one place this file accumulates a covariance — and the
+     variance percentages are the axis labels the run wrote (the eigenvalues
+     themselves do not travel in the payload, so they are not quoted).  And it
+     interprets nothing: a sentence about what a cline or an admixture signal
+     would mean is not something the page can verify, so the page does not
+     offer one.  The axis names come from the payload's own keys, which keep
+     csv_columns order, so this still does not know how many axes exist. */
+  PCAPlot.prototype._analysisContext = function () {
+    var self = this;
+    var pts = this.p.points;
+    var s = this.state;
+    // Full precision, the way the coordinates in the payload are written: a
+    // number rounded here could no longer be checked against the figure.
+    var num = function (v) { return String(v); };
+    var list = function (set) {
+      var a = [];
+      set.forEach(function (k) { a.push(k); });
+      return a.length ? a.sort().join(', ') : 'none';
+    };
+    var axes = pts.length ? Object.keys(pts[0]).filter(function (k) {
+      return /^PC[0-9]+$/.test(k);
+    }) : [];
+    var cache = this._classEllipses();
+    var dim = cache.dim;
+    var hidden = dim === 'population' ? s.hiddenPops : s.hiddenGroups;
+    var solo = dim === 'population' ? s.highlightPop : s.highlightGroup;
+    var leftOut = dim === 'population' ? s.ellipseOffPops : s.ellipseOffGroups;
+
+    var nTarget = 0, nModernOnly = 0, nPlain = 0;
+    for (var i = 0; i < pts.length; i++) {
+      if (pts[i].is_target) nTarget += 1;
+      else if (pts[i].is_modern_background) nModernOnly += 1;
+      else nPlain += 1;
+    }
+
+    var out = [];
+    out.push('# ' + this.p.project + ' — PCA structure context');
+    out.push('');
+    out.push('Written by the interactive figure from the data it is drawing.');
+    out.push('Numbers only — nothing below is an interpretation.  Every derived');
+    out.push('value comes out of the coordinates the page was given, and the axis');
+    out.push('labels are quoted exactly as the run wrote them.');
+    out.push('');
+    out.push('Axes, as the figure labels them');
+    self._contextAxisLabels().forEach(function (label) {
+      out.push('  ' + label);
+    });
+    out.push('  (each label carries the percentage this run wrote for it.  The');
+    out.push('   eigenvalues themselves are not in the page, so they are not here.)');
+
+    out.push('');
+    out.push('Samples');
+    out.push('  total: ' + pts.length);
+    out.push('  target: ' + nTarget
+      + ' | modern background and not target: ' + nModernOnly
+      + ' | neither: ' + nPlain);
+    out.push('  group labels: ' + this.p.groups.length
+      + ' | population labels: ' + this.p.populations.length
+      + ' | ' + dim + ' classes carried by the ellipse layer: ' + cache.order.length);
+
+    var v = s.view || this._ext();
+    out.push('');
+    out.push('What this view is showing');
+    out.push('  coloured by: ' + dim);
+    out.push('  view in PC units: x from ' + v.minX + ' to ' + v.maxX
+      + ', y from ' + v.minY + ' to ' + v.maxY);
+    out.push('  95% ellipse layer: ' + (s.showEllipses ? 'on' : 'off'));
+    out.push('  classes left out of that layer: ' + list(leftOut));
+    out.push('  hidden ' + dim + ' classes: ' + list(hidden));
+    out.push('  isolated: ' + (solo || 'none'));
+    out.push('  modern-as-background mode: ' + (s.modernBackground ? 'on' : 'off'));
+
+    out.push('');
+    out.push('Per-' + dim + ' statistics');
+    out.push('Over every member of the class, not over what is visible now — the same');
+    out.push('rule the ellipse layer and the static figure use.  The classes are the');
+    out.push('values of the dimension being coloured by; targets and the modern');
+    out.push('background are not counted among them, again as in the figure.');
+    out.push('Every column is a quantity the drawn ellipse is made of: mean is its');
+    out.push('centre, sd is the spread along that axis (the sample SD, /(n-1)), one');
+    out.push('pair per axis the page was given; ellipse_a and ellipse_b are the');
+    out.push('semi-axes of the 95% ellipse in the first two axes, in PC units, and');
+    out.push('theta_deg its tilt, counter-clockwise from the first axis.  Nothing is');
+    out.push('rounded — a number is written to the last digit the page holds.  A');
+    out.push('class with fewer than 3 members has no statistics under that same');
+    out.push('rule, and reads "-".');
+    out.push('');
+    var head = ['class', 'n'];
+    axes.forEach(function (ax) { head.push(ax + '_mean'); head.push(ax + '_sd'); });
+    head.push('ellipse_a'); head.push('ellipse_b'); head.push('theta_deg');
+    out.push(head.join('\t'));
+
+    cache.order.forEach(function (name) {
+      var m = cache.members[name];
+      var e = cache.byName[name];
+      var cells = [name, String(m.xs.length)];
+      if (!e) {
+        for (var k = 0; k < 2 * axes.length + 3; k++) cells.push('-');
+        out.push(cells.join('\t'));
+        return;
+      }
+      cells.push(num(e.meanX), num(e.sdX), num(e.meanY), num(e.sdY));
+      // Every axis past the second is paired with the first: same helper, same
+      // skip rule, and no new accumulation anywhere.
+      for (var j = 2; j < axes.length; j++) {
+        var vs = [];
+        for (var q = 0; q < m.rows.length; q++) vs.push(+m.rows[q][axes[j]]);
+        var extra = self._pairEllipse(m.xs, vs);
+        cells.push(num(extra.meanY), num(extra.sdY));
+      }
+      cells.push(num(e.a), num(e.b), num(e.theta));
+      out.push(cells.join('\t'));
+    });
+
+    var rowsOf = function (sel, title, note) {
+      out.push('');
+      out.push(title);
+      if (!sel.length) return;
+      if (note) out.push(note);
+      var h = ['sample_id', 'population', 'group'].concat(axes);
+      var lines = [h.join('\t')];
+      sel.forEach(function (p) {
+        var c = [p.sample_id, p.population, p.group];
+        axes.forEach(function (ax) { c.push(String(p[ax])); });
+        lines.push(c.join('\t'));
+      });
+      out.push.apply(out, lines);
+    };
+    rowsOf(
+      pts.filter(function (p) { return p.is_target; }),
+      'Target samples (' + nTarget + ')',
+      'Coordinates are the values the page draws with.'
+    );
+    var chosen = pts.filter(function (p) { return s.selected.has(p.idx); });
+    rowsOf(chosen, 'Samples selected in this view (' + chosen.length + ')'
+      + (chosen.length ? '' : ' — none'),
+      chosen.length ? 'The box or click selection, as it stands right now.' : '');
+
+    out.push('');
+    out.push('Not in this file, on purpose');
+    out.push('  - no eigenvalues, no allele frequencies, no F-statistics: the page');
+    out.push('    is not given them, so it cannot hand them out.');
+    out.push('  - no genotypes and no per-sample data beyond the coordinates above.');
+    out.push('  - no interpretation of any kind.  A claim about ancestry, migration');
+    out.push('    or admixture is not something this page could check.');
+    return out.join('\n') + '\n';
+  };
+
   /* ---------------------------------------------------------------
      Control panel / event binding
      --------------------------------------------------------------- */
@@ -2370,6 +2541,36 @@
           location.hash = '';
         }
         location.reload();
+      });
+    }
+
+    /* Same shape as the Copy-link button above: try the clipboard, and if the
+       page has no clipboard (a file:// document without a secure context, or a
+       browser that refuses the write) fall back to a file rather than leaving
+       the reader with a button that did nothing. */
+    var copyContext = document.getElementById('copyContext');
+    if (copyContext) {
+      copyContext.onclick = self._safe(function () {
+        var msg = document.getElementById('contextMsg');
+        var text = self._analysisContext();
+        var name = self.p.project + '_analysis_context.txt';
+        var lines = text.split('\n').length;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(
+            function () {
+              if (msg) msg.textContent = 'Copied ' + lines + ' lines — numbers only.';
+            },
+            function () {
+              download(name, text, 'text/plain');
+              if (msg) msg.textContent = 'The clipboard refused ' + lines
+                + ' lines here, so the same text was saved as ' + name + '.';
+            }
+          );
+        } else {
+          download(name, text, 'text/plain');
+          if (msg) msg.textContent = 'This page has no clipboard, so the '
+            + lines + ' lines were saved as ' + name + '.';
+        }
       });
     }
 

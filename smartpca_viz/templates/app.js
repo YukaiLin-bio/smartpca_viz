@@ -430,7 +430,10 @@
     // The fragment only starts being written once the page exists: opening a
     // file should not dirty the address bar before the user has done anything.
     this._hashArmed = true;
-    window.addEventListener('resize', this._requestDraw.bind(this));
+    window.addEventListener('resize', function () {
+      this._relayoutLegend();
+      this._requestDraw();
+    }.bind(this));
   }
 
   /* ---------------------------------------------------------------
@@ -1679,27 +1682,39 @@
     layer.dataset.ready = '1';
   };
 
-  /* The extra height the legend bands were given at the last layout.  Kept on
-     the instance so the next layout can subtract it again and ask for a new
-     amount instead of stacking requests. */
-  PCAPlot.prototype._setLegendExtraHeight = function (px) {
-    this._legendExtraHeight = px;
-    document.documentElement.style
-      .setProperty('--legend-extra-height', px + 'px');
-  };
-
   var LEGEND_BAND_GAP = 6;
   // Tick labels and the axis title live between the box and the bottom of the
   // drawing area; the band has to start below them or it covers them.
   var LEGEND_AXIS_ROOM = 44;
-  var LEGEND_GROW_STEP = 12;
-  var LEGEND_GROW_MAX = 480;
+  // The bottom band scrolls, so it has to leave room for the bar: a panel packed
+  // to the band's right edge would otherwise be cut by the scrollbar.
+  var LEGEND_SCROLLBAR_ROOM = 16;
+  // A short window leaves almost no strip below the tick labels.  Under this the
+  // pane would be a slit nobody can grab, so it borrows a little of the plot.
+  var LEGEND_PANE_MIN = 120;
 
+  /* Where the scrolling pane sits and how tall it may get.  The height is a
+     maximum: a legend that needs 60 px gets a 60 px pane and no wall of white
+     under it, a legend that needs 900 px gets this box and a scrollbar. */
+  function legendPaneRect(f) {
+    var y = f.bottom + LEGEND_AXIS_ROOM;
+    return {
+      x: 4, y: y,
+      w: f.w - 8 - LEGEND_SCROLLBAR_ROOM,
+      h: Math.max(LEGEND_PANE_MIN, f.h - 4 - y)
+    };
+  }
+
+  /* Three regions, tried in reading order: above the box, beside it, below it.
+     The third has no bottom — the pane that shows it scrolls — so more groups
+     than a screen can hold is not a failure case any more, and the page stops
+     growing. */
   function legendBandRegions(f) {
+    var pane = legendPaneRect(f);
     return [
       { x0: 4, x1: f.w - 4, y0: 4, y1: f.top - 6 },
-      { x0: 4, x1: f.w - 4, y0: f.bottom + LEGEND_AXIS_ROOM, y1: f.h - 4 },
-      { x0: f.right + 4, x1: f.w - 4, y0: f.top, y1: f.bottom }
+      { x0: f.right + 4, x1: f.w - 4, y0: f.top, y1: f.bottom },
+      { x0: pane.x, x1: pane.x + pane.w, y0: pane.y, y1: Infinity }
     ];
   }
 
@@ -1714,11 +1729,15 @@
   /* Shelves, tallest panel first: sorting by height lets the short panels
      finish the row a tall one started, where equal-height rows leave a ragged
      band at the bottom of every column.  Regions are tried above the plot, then
-     below it, then down the right side, so the legend stays where a reader's eye
-     is already travelling instead of forming a wall beside the data.  Panels the
-     user parked are kept out of, so a rebuild can cover a new group but never
-     lands on top of an arrangement he left.  Nothing here is random: the same
-     panels in the same window always pack the same way. */
+     down the right side, then in the pane below it, so the legend stays where a
+     reader's eye is already travelling and only the overflow has to be scrolled
+     to.  Panels the user parked are kept out of, so a rebuild can cover a new
+     group but never lands on top of an arrangement he left.  Nothing here is
+     random: the same panels in the same window always pack the same way, and
+     every box carries the region it landed in — that is what decides whether the
+     panel lives in the layer or inside the scrolling pane — together with the
+     size that decided it, which is what the pane's scroll length is measured
+     against. */
   function packLegendBands(f, sizes, indices, keepOut) {
     var regions = legendBandRegions(f);
     var obs = keepOut || [];
@@ -1735,7 +1754,7 @@
         var reg = regions[r], sh = shelves[r];
         var block = hitsKeepOut(obs, sh.x, sh.y, s.w, s.h);
         if (!block && sh.x + s.w <= reg.x1 && sh.y + s.h <= reg.y1) {
-          placed[i] = { x: sh.x, y: sh.y };
+          placed[i] = { x: sh.x, y: sh.y, w: s.w, h: s.h, r: r };
           sh.x += s.w + LEGEND_BAND_GAP;
           sh.h = Math.max(sh.h, s.h);
           return;
@@ -1748,7 +1767,7 @@
           sh.y = nextY;
           sh.x = reg.x0;
           sh.h = 0;
-          placed[i] = { x: sh.x, y: sh.y };
+          placed[i] = { x: sh.x, y: sh.y, w: s.w, h: s.h, r: r };
           sh.x += s.w + LEGEND_BAND_GAP;
           sh.h = Math.max(sh.h, s.h);
           return;
@@ -1759,60 +1778,48 @@
     return { placed: placed, unplaced: unplaced };
   }
 
-  /* Decide how much taller the drawing area becomes and where each panel goes.
+  /* Decide where each panel goes, and how far the pane has to scroll to show it.
      Pure arithmetic: the frame and the packer are both functions of a size, so
-     the hazards this layer kept hitting — a panel the user parked below the page
-     edge getting clipped, and the search returning nothing when the parked panel
-     needs more than the cap — are testable without a browser.  Growth costs the
-     plot nothing (see plotFrameFromSize): the scatter box is width-limited, so
-     extra height is extra legend room and never a bigger or smaller plot. */
-  function layoutLegendBands(baseW, bareH, keepOut, sizes, auto) {
-    var parked = keepOut.reduce(function (m, o) {
-      return Math.max(m, o.y + o.h);
-    }, 0);
-    // Search from zero, so a rebuild that needs *less* room (fewer groups) gives
-    // some back instead of keeping the page tall — but never below whatever a
-    // panel the user parked already reaches, and never above the cap, so the
-    // loop always runs at least once.
-    var floor = Math.min(LEGEND_GROW_MAX, Math.max(0, Math.ceil(
-      (parked + 4 - bareH) / LEGEND_GROW_STEP) * LEGEND_GROW_STEP));
-    var best = null;
-    for (var extra = floor; extra <= LEGEND_GROW_MAX; extra += LEGEND_GROW_STEP) {
-      var pack = packLegendBands(
-        plotFrameFromSize(baseW, bareH + extra), sizes, auto, keepOut);
-      // Strictly-better keeps the smallest growth that does the job, and if
-      // nothing does it keeps the layout with the fewest panels left over.
-      if (!best || pack.unplaced.length < best.pack.unplaced.length) {
-        best = { extra: extra, pack: pack };
-      }
-      if (!pack.unplaced.length) break;
-    }
-
+     the hazards this layer kept hitting — a panel the user parked outside the
+     area that shows it, a rebuild landing on one he left, a group too wide for
+     any band — are testable without a browser.  There used to be a search here
+     that asked for extra page height instead; at 33 groups that made a 1,983 px
+     page in a 1,059 px window, so the overflow now goes down into the pane. */
+  function layoutLegendPanels(baseW, baseH, keepOut, sizes, auto) {
+    var f = plotFrameFromSize(baseW, baseH);
+    var pane = legendPaneRect(f);
+    var pack = packLegendBands(f, sizes, auto, keepOut);
     var placed = {};
-    var bottom = parked;
+    var deepest = pane.y;
+    (keepOut || []).forEach(function (o) {
+      deepest = Math.max(deepest, o.y + o.h);
+    });
     auto.forEach(function (i) {
-      var at = best.pack.placed[i];
+      var at = pack.placed[i];
       if (!at) return;
       placed[i] = at;
-      bottom = Math.max(bottom, at.y + sizes[i].h);
+      deepest = Math.max(deepest, at.y + sizes[i].h);
     });
-    /* More groups than the bands can hold: the leftovers go in one column under
-       everything else instead of at the layer origin, where they would pile up on
-       top of each other out of reach.  The page then grows to cover them, so an
-       over-filled legend stays readable and every panel stays draggable. */
-    best.pack.unplaced.forEach(function (i) {
-      placed[i] = { x: 4, y: bottom + LEGEND_BAND_GAP };
-      bottom += sizes[i].h + LEGEND_BAND_GAP;
+    /* A panel wider than any region — the min-content floor of a long population
+       name on a narrow window — gets the column at the pane's left edge, below
+       everything else.  Out of the visible strip but reachable by scrolling,
+       which beats the old default of piling it at the layer origin under its
+       neighbours, out of reach and undraggable. */
+    pack.unplaced.forEach(function (i) {
+      placed[i] = {
+        x: pane.x, y: deepest + LEGEND_BAND_GAP,
+        w: sizes[i].w, h: sizes[i].h, r: 2
+      };
+      deepest += sizes[i].h + LEGEND_BAND_GAP;
     });
-    return {
-      extra: Math.max(best.extra, Math.ceil((bottom + 4 - bareH)
-        / LEGEND_GROW_STEP) * LEGEND_GROW_STEP),
-      placed: placed
-    };
+    return { pane: pane, placed: placed };
   }
 
   /* Panels the user has dragged keep the position he left them at; everything
-     else is laid out around them. */
+     else is laid out around them.  Positions in legendUserPos — and in the lg=
+     key of a shared link — are always in the layer's own coordinates, whichever
+     of the two hosts a panel ends up in, so a link written before the pane
+     existed still lands where it did. */
   PCAPlot.prototype._layoutLegend = function (layer) {
     var panels = Array.from(layer.querySelectorAll('.legendPanel'));
     if (!panels.length) return;
@@ -1823,46 +1830,133 @@
     var sizes = panels.map(function (p) {
       return { w: scaledPanelWidth(p), h: scaledPanelHeight(p) };
     });
+    /* Never a clientHeight read in the same task as a style write: this page
+       used to change its own height here, and the read could still return the
+       old box, which put 24 of the 26 panels in the leftovers stack.  The pane
+       replaced the growth, so the frame below it cannot move — but the rule
+       stays: the one read first, then only writes. */
+    var base = this._plotFrame();
+    var f = plotFrameFromSize(base.w, base.h);
+    var pane = legendPaneRect(f);
     var auto = [];
     var keepOut = [];
+    var boxes = [];
     panels.forEach(function (panel, i) {
       var saved = legendUserPos[panel.dataset.group];
-      if (saved) {
-        panel.style.left = saved.left;
-        panel.style.top = saved.top;
-        keepOut.push({
-          x: parseFloat(saved.left) || 0, y: parseFloat(saved.top) || 0,
-          w: sizes[i].w, h: sizes[i].h
-        });
-      } else {
-        auto.push(i);
-      }
+      if (!saved) { auto.push(i); return; }
+      var box = parkedBox(saved, sizes[i], f, pane);
+      keepOut.push(box);
+      boxes.push({ panel: panel, box: box });
+    });
+    var lay = layoutLegendPanels(base.w, base.h, keepOut, sizes, auto);
+    auto.forEach(function (i) {
+      var at = lay.placed[i];
+      if (at) boxes.push({ panel: panels[i], box: at });
     });
 
-    /* Place against the height the page is about to be given, never against a
-       clientHeight read in the same task as the style write: that read can still
-       return the old box, and packing against it put 24 of the 26 panels in the
-       leftovers stack.  min-height is a promise the grid row keeps, so this is
-       the frame the next draw measures — measured twice on the monk page, 348 and
-       300 px of growth both landed the drawing area exactly on the prediction. */
-    var base = this._plotFrame();
-    var applied = this._legendExtraHeight || 0;
-    var lay = layoutLegendBands(base.w, base.h - applied, keepOut, sizes, auto);
-    var grew = lay.extra !== applied;
-    if (grew) this._setLegendExtraHeight(lay.extra);
-    panels.forEach(function (panel, i) {
-      var at = lay.placed[i];
-      if (!at) return;
-      panel.style.left = at.x + 'px';
-      panel.style.top = at.y + 'px';
+    var paneEl = ensureLegendPane(layer, pane);
+    var inner = paneEl.firstChild;
+    var content = pane.y;
+    boxes.forEach(function (b) {
+      var host = b.box.r === 2 ? inner : layer;
+      if (b.panel.parentNode !== host) host.appendChild(b.panel);
+      b.panel.style.left = (b.box.x - (b.box.r === 2 ? pane.x : 0)) + 'px';
+      b.panel.style.top = (b.box.y - (b.box.r === 2 ? pane.y : 0)) + 'px';
+      if (b.box.r === 2) content = Math.max(content, b.box.y + b.box.h);
     });
-    if (grew) {
-      // The drawing area changed height, so the scatter laid out for the old one
-      // sits in the wrong place.  Ask for one more frame; the legend layer is
-      // marked ready as soon as this returns, so the request cannot grow again.
-      this._f = null;
-      this._requestDraw();
+    // The scroll length has to reach the last panel in here, or the bottom of
+    // the legend is unreachable however hard the reader drags the bar.
+    inner.style.height = Math.max(0, content - pane.y) + 'px';
+  };
+
+  /* A panel the user parked, in the coordinates the layout works in.  A box that
+     reaches below the fold belongs to the pane, whatever the link said: the pane
+     is the only host that can show something deeper than the drawing area, and it
+     scrolls to it.  Clamping that box back inside the drawing area — which is what
+     this used to do — moved a pane panel up over the points, so an ``lg=`` link
+     that had been written correctly came back in the wrong place. */
+  function parkedBox(saved, size, f, pane) {
+    var box = {
+      x: parseFloat(saved.left) || 0,
+      y: parseFloat(saved.top) || 0,
+      w: size.w, h: size.h
+    };
+    box.y = Math.max(0, box.y);
+    if (box.y + box.h > f.h - 4) {
+      /* Bounded by one drawing-area of scroll content: past that a y is a broken
+         link rather than an arrangement he left, and it would leave the reader
+         dragging a long empty strip to find one card. */
+      var deepest = Math.max(pane.y, pane.y + f.h - 4 - box.h);
+      box.y = Math.min(Math.max(box.y, pane.y), deepest);
+      box.x = Math.max(0, Math.min(box.x, Math.max(0, pane.x + pane.w - box.w)));
+      box.r = 2;
+      return box;
     }
+    /* The right edge depends on which host ends up holding it: the pane is
+       narrower than the drawing area, because it has to leave room for its own
+       scrollbar, and a panel clamped to the wide edge would sit inside the
+       strip without scrolling with it. */
+    var right = box.y >= pane.y ? pane.x + pane.w : f.w - 4;
+    box.x = Math.max(0, Math.min(box.x, Math.max(0, right - box.w)));
+    box.r = inPane(pane, box) ? 2 : 0;
+    return box;
+  }
+
+  function inPane(pane, box) {
+    return box.x >= pane.x - 1e-6 && box.x + box.w <= pane.x + pane.w + 1e-6
+      && box.y >= pane.y - 1e-6 && box.y + box.h <= pane.y + pane.h + 1e-6;
+  }
+
+  /* One pane per legend layer.  Later layouts move and resize the box it already
+     has instead of building a second one, so a scroll position the reader chose
+     survives a re-flow; only an explicit rebuild — which wipes the layer — starts
+     the pane at the top again.  The inner div is the coordinate space the packed
+     panels hang in: the pane is the viewport, so its children move when it
+     scrolls while a panel stays put relative to its neighbours. */
+  function ensureLegendPane(layer, rect) {
+    var pane = layer.querySelector('.legendPane');
+    if (!pane) {
+      pane = document.createElement('div');
+      pane.className = 'legendPane';
+      pane.setAttribute('role', 'group');
+      pane.setAttribute('aria-label', 'Legend groups below the plot (scrollable)');
+      pane.appendChild(document.createElement('div'));
+      pane.firstChild.className = 'legendPaneInner';
+      layer.appendChild(pane);
+    }
+    pane.style.left = rect.x + 'px';
+    pane.style.top = rect.y + 'px';
+    pane.style.width = rect.w + 'px';
+    pane.style.maxHeight = rect.h + 'px';
+    return pane;
+  }
+
+  /* Where a panel sits in the layer's own coordinates — the space legendUserPos
+     and the lg= key speak, whichever of the two hosts holds it.  The offset
+     parents are walked instead of one known host being added back, because a pane
+     panel has two: its inner box answers 0,0, so unwrapping only that handed back
+     the panel's place *inside the scroll*, and the link came back with the panel
+     over the points.  Offsets ignore scrolling by design: a shared link and an
+     exported figure describe the legend as it was laid out, not as it happens to
+     be scrolled. */
+  function panelPagePos(panel) {
+    var x = 0, y = 0;
+    for (var node = panel; node && node.id !== 'legend';
+         node = node.offsetParent) {
+      x += node.offsetLeft;
+      y += node.offsetTop;
+    }
+    return { x: x, y: y };
+  }
+
+  /* The pane's box is a function of the drawing area, so a window that changes
+     shape has to be told where the plot now ends.  Re-lay-out without a
+     rebuild: the panels the user parked keep their positions and the scroll he
+     reached is not thrown away, which a rebuild would do. */
+  PCAPlot.prototype._relayoutLegend = function () {
+    var layer = document.getElementById('legend');
+    if (!layer || layer.dataset.ready !== '1') return;
+    this._layoutLegend(layer);
   };
 
   function scaledPanelWidth(panel) {
@@ -1918,32 +2012,62 @@
     };
   }
 
+  /* The bottom a layer panel may be dropped at.  The pane swallows every pointer
+     event inside its own box, so a panel of the layer left under it could not be
+     grabbed again anywhere it overlapped — and if the drop was fully inside the
+     strip, not at all until the window was resized.  A pane panel never meets
+     this limit: its host is the inner box, which is the pane's own content. */
+  function dragLimitY(host) {
+    var bottom = host.clientHeight;
+    if (host.id !== 'legend') return bottom;
+    var pane = host.querySelector('.legendPane');
+    return pane ? Math.min(bottom, parseFloat(pane.style.top) || bottom) : bottom;
+  }
+
   /* Pointer events rather than mousedown: the legend panels get dragged on
      tablets too, and setPointerCapture holds the drag together when the pointer
      leaves the panel mid-move — the old document-level handler lost its events
      on a fast flick.  The fragment is refreshed on release because dragging a
      panel does not redraw the plot, so nothing else would put the new position
-     in the URL. */
+     in the URL.
+     The move is a delta added to where the panel started, in its own parent's
+     coordinates.  The old arithmetic was viewport-anchored (clientX minus
+     offsetLeft), which silently assumed the panel's parent sits at the viewport
+     origin: on a page taller than the window it put the panel under the cursor
+     by however far the document had scrolled, and a panel inside the scrolling
+     pane would jump by the pane's scroll offset the moment it moved.  Working
+     from the parent also means a drop is clamped to the area that shows it, so
+     a panel cannot be dragged into the part of the layer overflow:hidden clips. */
   function makeDraggable(elm) {
     elm.onpointerdown = function (e) {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      var d = {
-        x: e.clientX - elm.offsetLeft,
-        y: e.clientY - elm.offsetTop
+      var host = elm.parentNode;
+      var start = {
+        x: parseFloat(elm.style.left) || 0,
+        y: parseFloat(elm.style.top) || 0
       };
+      var max = {
+        x: Math.max(0, host.clientWidth - scaledPanelWidth(elm)),
+        y: Math.max(0, dragLimitY(host) - scaledPanelHeight(elm))
+      };
+      var sx = e.clientX, sy = e.clientY;
       e.preventDefault();
       e.stopPropagation();
       try { elm.setPointerCapture(e.pointerId); } catch (err) { /* no capture */ }
       var move = function (ev) {
-        elm.style.left = (ev.clientX - d.x) + 'px';
-        elm.style.top = (ev.clientY - d.y) + 'px';
+        elm.style.left = Math.max(0, Math.min(start.x + ev.clientX - sx, max.x)) + 'px';
+        elm.style.top = Math.max(0, Math.min(start.y + ev.clientY - sy, max.y)) + 'px';
       };
       var up = function () {
         elm.removeEventListener('pointermove', move);
         elm.removeEventListener('pointerup', up);
         elm.removeEventListener('pointercancel', up);
+        // Recorded in the layer's coordinates even for a panel that lives in the
+        // scrolling pane, so lg= means the same thing it did before the pane and
+        // a link survives being read at a different scroll position.
+        var at = panelPagePos(elm);
         legendUserPos[elm.dataset.group] = {
-          left: elm.style.left, top: elm.style.top
+          left: at.x + 'px', top: at.y + 'px'
         };
         if (window.plot) window.plot._scheduleHashWrite();
       };
@@ -3554,8 +3678,12 @@
     var panels = Array.from(document.querySelectorAll('.legendPanel'));
     var outW = w, outH = h;
     panels.forEach(function (p) {
-      outW = Math.max(outW, p.offsetLeft + scaledPanelWidth(p) + 16);
-      outH = Math.max(outH, p.offsetTop + scaledPanelHeight(p) + 16);
+      // panelPagePos, not the raw offsets: a panel that lives in the scrolling
+      // pane reports its place inside the pane, and the export shows the whole
+      // legend, not the part the reader happens to have scrolled to.
+      var at = panelPagePos(p);
+      outW = Math.max(outW, at.x + scaledPanelWidth(p) + 16);
+      outH = Math.max(outH, at.y + scaledPanelHeight(p) + 16);
     });
     var plotText = this._exportPlotContent();
     var self = this;
@@ -3577,7 +3705,8 @@
   };
 
   function panelToSvg(panel, plot) {
-    var x = panel.offsetLeft, y = panel.offsetTop;
+    var at = panelPagePos(panel);
+    var x = at.x, y = at.y;
     var color = panel.dataset.color || '#999';
     var target = panel.dataset.target === '1';
     var group = panel.dataset.group || '';
@@ -3905,7 +4034,8 @@
 
   PCAPlot.prototype._drawLegendPanelOnCanvas = function (ctx, panel) {
     var self = this;
-    var x = panel.offsetLeft, y = panel.offsetTop;
+    var at = panelPagePos(panel);
+    var x = at.x, y = at.y;
     var s = this.state.legendScale || 1;
     var color = panel.dataset.color || '#999';
     var target = panel.dataset.target === '1';

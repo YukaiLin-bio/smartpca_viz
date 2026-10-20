@@ -834,7 +834,7 @@ class TestLegendPositionsSurviveRebuild:
         layout = _function_body(_js(), "PCAPlot.prototype._layoutLegend = function")
         assert "legendUserPos[panel.dataset.group]" in layout
         assert layout.index("legendUserPos[panel.dataset.group]") < layout.index(
-            "layoutLegendBands("), (
+            "layoutLegendPanels("), (
             "the saved positions have to be read before the packer decides where "
             "the remaining panels go"
         )
@@ -998,8 +998,8 @@ class TestLegendColorsFollowColorBy:
         """No re-flow, no re-layout: the positions are the user's."""
         body = _function_body(_js(), "PCAPlot.prototype._syncLegendColors = function")
         for banned in ("rebuildLegendLayer", "innerHTML", "createElement", "appendChild",
-                       "removeChild", "style.left", "style.top", "layoutLegendBands",
-                       "_layoutLegend", "offsetWidth", "offsetHeight"):
+                       "removeChild", "style.left", "style.top", "layoutLegendPanels",
+                       "ensureLegendPane", "_layoutLegend", "offsetWidth", "offsetHeight"):
             assert banned not in body, f"_syncLegendColors touches {banned}"
 
     def test_one_rule_decides_every_legend_colour(self):
@@ -1075,11 +1075,11 @@ _MONK_MODERN_ON_SIZES = [
 def _run_legend_pack(width: int, height: int, sizes: list[dict]) -> dict:
     """Pack ``sizes`` around a ``width``x``height`` drawing area, under node.
 
-    The page's own ``plotFrameFromSize``, ``legendBandRegions`` and
-    ``packLegendBands`` are spliced in — not re-implemented here — because the
-    claim worth testing is that the bands the layout packs into are the bands
-    the drawing leaves behind, and two copies of the arithmetic cannot show
-    that.
+    The page's own ``plotFrameFromSize``, ``legendPaneRect``,
+    ``legendBandRegions`` and ``packLegendBands`` are spliced in — not
+    re-implemented here — because the claim worth testing is that the bands the
+    layout packs into are the bands the drawing leaves behind, and two copies of
+    the arithmetic cannot show that.
     """
     harness = "\n".join(
         _legend_math()
@@ -1090,8 +1090,8 @@ def _run_legend_pack(width: int, height: int, sizes: list[dict]) -> dict:
             "var pack = packLegendBands(f, sizes,"
             " sizes.map(function (s, i) { return i; }));",
             "process.stdout.write(JSON.stringify({",
-            "  frame: f, regions: legendBandRegions(f),",
-            "  placed: _boxes(pack.placed, sizes),",
+            "  frame: f, pane: legendPaneRect(f), regions: legendBandRegions(f),",
+            "  placed: _boxes(pack.placed),",
             "  unplaced: pack.unplaced",
             "}));",
         ]
@@ -1101,14 +1101,14 @@ def _run_legend_pack(width: int, height: int, sizes: list[dict]) -> dict:
 
 def _run_legend_layout(width: int, bare_height: int, keep_out: list[dict],
                        sizes: list[dict], auto: list[int] | None = None) -> dict:
-    """Ask the page how much taller it will grow, and where each panel lands.
+    """Ask the page where each panel lands, and in which of its two hosts.
 
-    ``layoutLegendBands`` is the whole decision — growth, band packing, the
-    keep-out for panels the user parked, and the leftovers column — and it is
-    arithmetic, so the ways this layer used to lose panels (a re-read of a height
-    the same task had just changed, a search that came back empty past its cap, a
-    rebuild landing on top of a hand-placed panel) can be caught here instead of
-    in a browser.
+    ``layoutLegendPanels`` is the whole decision — band packing, the keep-out for
+    panels the user parked, and the column of panels too wide for any band — and
+    it is arithmetic, so the ways this layer used to lose panels (a re-read of a
+    height the same task had just changed, a search that came back empty past its
+    cap, a rebuild landing on top of a hand-placed panel) can be caught here
+    instead of in a browser.
 
     ``auto`` is which panels the packer may move; the rest are the ones he dragged
     and only get used as obstacles.  Omit it to pack every panel.
@@ -1118,18 +1118,37 @@ def _run_legend_layout(width: int, bare_height: int, keep_out: list[dict],
         + [
             "var sizes = JSON.parse(process.argv[5]);",
             "var auto = JSON.parse(process.argv[6]);",
-            "var out = layoutLegendBands(Number(process.argv[2]),",
+            "var out = layoutLegendPanels(Number(process.argv[2]),",
             "  Number(process.argv[3]), JSON.parse(process.argv[4]), sizes, auto);",
             "var f = plotFrameFromSize(Number(process.argv[2]),"
-            " Number(process.argv[3]) + out.extra);",
+            " Number(process.argv[3]));",
             "process.stdout.write(JSON.stringify({",
-            "  extra: out.extra, frame: f, regions: legendBandRegions(f),",
-            "  placed: _boxes(out.placed, sizes)",
+            "  pane: out.pane, frame: f, regions: legendBandRegions(f),",
+            "  placed: _boxes(out.placed)",
             "}));",
         ]
     )
     return _run_node_legend(harness, [width, bare_height, keep_out, sizes,
                                       list(range(len(sizes))) if auto is None else auto])
+
+
+def _run_parked_box(width: int, height: int, left: float, top: float,
+                    size: dict) -> dict:
+    """Where a panel he parked ends up once the page has clamped it, and which of
+    its two hosts takes it.  ``parkedBox`` is the page's own, so the clamp a stale
+    ``lg=`` link goes through is the one under test, not a copy of it."""
+    harness = "\n".join(
+        _legend_math()
+        + [
+            "var f = plotFrameFromSize(Number(process.argv[2]),"
+            " Number(process.argv[3]));",
+            "var box = parkedBox({ left: process.argv[4] + 'px',",
+            "  top: process.argv[5] + 'px' },",
+            "  JSON.parse(process.argv[6]), f, legendPaneRect(f));",
+            "process.stdout.write(JSON.stringify(box));",
+        ]
+    )
+    return _run_node_legend(harness, [width, height, left, top, size])
 
 
 def _run_node_legend(harness: str, args: list) -> dict:
@@ -1157,25 +1176,38 @@ def _legend_math() -> list[str]:
     return [
         _js_constant("LEGEND_BAND_GAP"),
         _js_constant("LEGEND_AXIS_ROOM"),
-        _js_constant("LEGEND_GROW_STEP"),
-        _js_constant("LEGEND_GROW_MAX"),
+        _js_constant("LEGEND_SCROLLBAR_ROOM"),
+        _js_constant("LEGEND_PANE_MIN"),
         _free_function("plotFrameFromSize") + ";",
+        _free_function("legendPaneRect") + ";",
         _free_function("legendBandRegions") + ";",
         _free_function("hitsKeepOut") + ";",
         _free_function("packLegendBands") + ";",
-        _free_function("layoutLegendBands") + ";",
-        "function _boxes(placed, sizes) { return Object.keys(placed).map(function (k) {",
-        "  return { i: Number(k), x: placed[k].x, y: placed[k].y,",
-        "           w: sizes[k].w, h: sizes[k].h };",
+        _free_function("layoutLegendPanels") + ";",
+        _free_function("inPane") + ";",
+        _free_function("parkedBox") + ";",
+        # The size comes back off the placed box, not off the sizes argument:
+        # the pane's scroll length is written from ``box.y + box.h``, so a box
+        # that carries no height makes the page write "NaNpx", which the CSSOM
+        # drops, which leaves the pane 0 px tall.  Rebuilding w/h here from
+        # ``sizes`` hid exactly that.
+        "function _boxes(placed) { return Object.keys(placed).map(function (k) {",
+        "  var b = placed[k];",
+        "  if (!(b.w > 0) || !(b.h > 0)) throw new Error('box ' + k",
+        "    + ' carries no size: ' + JSON.stringify(b));",
+        "  return { i: Number(k), x: b.x, y: b.y, r: b.r, w: b.w, h: b.h };",
         "}); }",
     ]
 
 
 def _region_of(box: dict, regions: list[dict]) -> int:
     for r, reg in enumerate(regions):
+        # The pane has no bottom — it scrolls — and ``JSON.stringify`` renders
+        # that as null, which a reader should not have to remember.
+        y1 = float("inf") if reg["y1"] is None else reg["y1"]
         if (box["x"] >= reg["x0"] - 1e-6 and box["y"] >= reg["y0"] - 1e-6
                 and box["x"] + box["w"] <= reg["x1"] + 1e-6
-                and box["y"] + box["h"] <= reg["y1"] + 1e-6):
+                and box["y"] + box["h"] <= y1 + 1e-6):
             return r
     return -1
 
@@ -1202,7 +1234,9 @@ class TestFlowLegendLayout:
     turns the layout into a packing problem, and a page that answers it with a
     randomised hand-off or a table of hand-tuned coordinates shows a different
     legend on every reload.  So the packer runs here from the page's own source,
-    and the answer must be the same twice and stay inside the bands.
+    and the answer must be the same twice and stay inside the bands — or, when
+    there are more panels than a screen of bands, inside the scrolling pane under
+    the plot instead of on a page that grows to fit them.
     """
 
     def test_population_names_flow_inline_not_one_row_each(self):
@@ -1239,53 +1273,127 @@ class TestFlowLegendLayout:
             "a name that breaks across lines is worse than a name that is cut"
         )
 
-    def test_the_bands_grow_through_one_css_variable(self):
-        """JS asks, CSS listens — and the ask is bounded."""
+    def test_the_page_stops_growing_for_the_legend(self):
+        """One screenful of page, and the overflow scrolls — that was the deal.
+
+        The band packer used to answer an over-full legend by asking the drawing
+        area for extra height through ``--legend-extra-height``.  Measured on the
+        better_version page: 33 groups made a 1,983 px page in a 1,059 px window,
+        and the complaint was the scrolling, not the legend.
+        """
         js = _js()
-        setter = _function_body(js, "PCAPlot.prototype._setLegendExtraHeight")
-        assert "--legend-extra-height" in setter
+        assert "--legend-extra-height" not in js, (
+            "the legend must not ask the document for height any more"
+        )
         css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
         section = css[css.index("section {"):css.index("#plot {")]
-        assert "var(--legend-extra-height, 0px)" in section, (
-            "the drawing area must be what grows, or the panels land outside a "
-            "section that clips them"
-        )
-        search = _function_body(js, "function layoutLegendBands(")
-        assert "extra <= LEGEND_GROW_MAX" in search, (
-            "a dataset with more groups than the page can hold must not push the "
-            "plot area taller without limit"
+        assert "var(--legend-extra-height" not in section
+        assert "min-height: calc(100vh - 24px);" in section, (
+            "the section is one screenful; the pane, not the page, takes the rest"
         )
 
-    def test_growth_is_the_smallest_step_that_holds_the_panels(self):
-        """Ten real-sized panels at the monk page's width: a whole number of
-        steps, enough to cover what was placed, and not a pixel more."""
+    def test_the_overflow_scrolls_in_one_pane(self):
+        """The pane is a real scroller with a real hit target, wired from JS."""
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        pane = css[css.index(".legendPane {"):css.index(".legendPaneInner {")]
+        assert "overflow-y: auto" in pane and "overflow-x: hidden" in pane
+        assert "pointer-events: auto" in pane, (
+            "the layer lets the pointer through to the plot, so a pane that "
+            "forgot to catch it would never see a wheel event"
+        )
+        assert "overscroll-behavior: contain" in pane, (
+            "wheeling past the last panel must not take the plot's pan with it"
+        )
+        start = css.index(".legendPaneInner {")
+        inner = css[start:css.index(".legendPanel", start)]
+        assert "position: relative" in inner, (
+            "the panels inside answer to the inner box, so they scroll together"
+        )
+        wiring = _free_function("ensureLegendPane")
+        for prop in ("style.left", "style.top", "style.width", "style.maxHeight"):
+            assert prop in wiring, f"the layout never writes {prop}"
+        assert "legendPaneInner" in wiring
+        assert "aria-label" in wiring, "a scroll area is a thing a reader can miss"
+
+    def test_the_pane_is_the_strip_the_plot_leaves_below_the_box(self):
+        """Its box comes from the frame, and it never shrinks below a grab bar."""
+        axis_room = _js_number("LEGEND_AXIS_ROOM")
+        bar_room = _js_number("LEGEND_SCROLLBAR_ROOM")
+        floor = _js_number("LEGEND_PANE_MIN")
+        out = _run_legend_pack(980, 1033, [])
+        frame, pane = out["frame"], out["pane"]
+        assert pane["x"] == 4
+        assert pane["y"] == pytest.approx(frame["bottom"] + axis_room), (
+            "the tick labels and the axis title are the strip above the pane"
+        )
+        assert pane["x"] + pane["w"] == pytest.approx(frame["w"] - 4 - bar_room), (
+            "a panel packed to the band's right edge would be cut by the scrollbar"
+        )
+        assert pane["h"] == pytest.approx(frame["h"] - 4 - pane["y"]), (
+            "the pane ends where the drawing area does, or it covers the status bar"
+        )
+        # A window short enough that the strip under the labels is a slit gets
+        # the floor instead — and says so by borrowing from below the box.
+        tight = _run_legend_pack(980, 700, [])["pane"]
+        assert tight["y"] + tight["h"] > 700 - 4, (
+            "the floor is supposed to overshoot a short window, not vanish"
+        )
+        assert tight["h"] == pytest.approx(floor)
+
+    def test_the_layout_never_asks_the_page_to_grow(self):
+        """Ten real-sized panels at the monk page's width, and no height request."""
         out = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES)
-        assert out["extra"] % 12 == 0, f"{out['extra']} is not a whole step"
+        assert "extra" not in out, "the growth API is gone, not merely unused"
         lowest = max(b["y"] + b["h"] for b in out["placed"])
-        assert lowest <= 1033 + out["extra"], (
-            f"the layout put a panel at {lowest} px on a page of "
-            f"{1033 + out['extra']} px — it would be clipped"
+        assert lowest > out["frame"]["h"] or out["pane"]["h"] > 0, (
+            "panels past the fold have to be in a pane that can scroll to them"
         )
-        tighter = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES[:4])
-        assert tighter["extra"] <= out["extra"], (
-            "fewer panels must not ask for a taller page"
-        )
+        for b in out["placed"]:
+            if b["r"] == 2:
+                assert b["y"] >= out["pane"]["y"], (
+                    f"a pane panel at {b['y']} px sits above the pane's own top"
+                )
+            else:
+                assert b["y"] + b["h"] <= out["pane"]["y"] + 1e-6, (
+                    f"panel {b['i']} sits in the visible page below the pane top, "
+                    "where the scrolling strip would run over it"
+                )
 
-    def test_a_parked_panel_never_gets_cut_off_when_room_is_given_back(self):
-        """Relayout after one rebuild must not shrink the page past his panels."""
-        low = {"x": 828, "y": 1274, "w": 134, "h": 70}
-        out = _run_legend_layout(980, 1033, [low], _SYNTH_PANEL_SIZES)
-        assert 1033 + out["extra"] >= 1274 + 70, (
-            f"a panel the user left at 1274-1344 px would be hidden by "
-            f"overflow:hidden on a page of {1033 + out['extra']} px"
+    def test_a_parked_panel_lands_inside_the_area_that_shows_it(self):
+        """A panel parked down in the pane has to come back *in* the pane.
+
+        The link carries layer coordinates, so one of these is deeper than the
+        drawing area by design; clamping it back inside the area — which is what
+        this clamp used to do, from before the pane existed — brought it up over
+        the points instead.  A broken coordinate still gets reined in: one
+        drawing-area of scroll content is as deep as an arrangement can be.
+        """
+        pane = _run_legend_pack(980, 1033, [])["pane"]
+        box = _run_parked_box(980, 1033, 749, 1247.7, {"w": 200, "h": 238})
+        assert box["r"] == 2, f"a pane panel came back in the layer: {box}"
+        assert box["y"] == pytest.approx(1247.7), (
+            "an honest link has to come back where he left it, not at the top "
+            "of the strip"
         )
-        # Beyond the cap the search cannot honour the floor, but the growth it
-        # returns still has to cover it, or the clamp is a silent clipping bug.
-        far = _run_legend_layout(980, 1033, [{"x": 828, "y": 5000, "w": 134, "h": 70}],
-                                 _SYNTH_PANEL_SIZES)
-        assert 1033 + far["extra"] >= 5000, (
-            f"parked at 5000 px, page {1033 + far['extra']} px"
+        assert pane["y"] - 1e-6 <= box["y"]
+        assert box["x"] + box["w"] <= pane["x"] + pane["w"] + 1e-6, (
+            "wider than the pane, so its right edge would sit under the scrollbar"
         )
+        assert box["y"] + box["h"] <= pane["y"] + 1033, (
+            f"deeper than one drawing-area of scroll: {box}"
+        )
+        far = _run_parked_box(980, 1033, -400, 9e5, {"w": 134, "h": 70})
+        assert far["x"] == 0 and far["r"] == 2, (
+            f"negative and absurd coordinates survived the clamp: {far}"
+        )
+        assert pane["y"] <= far["y"] <= pane["y"] + 1033 - 70, (
+            f"an absurd y came back as an arrangement: {far['y']}"
+        )
+        top = _run_parked_box(980, 1033, 120, 40, {"w": 134, "h": 70})
+        assert top["r"] == 0 and top["y"] == 40, (
+            "a panel he left above the plot stays where he put it, in the layer"
+        )
+        assert pane["y"] > top["y"] + top["h"]
 
     def test_the_packer_places_the_same_panels_the_same_way_twice(self):
         first = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES)
@@ -1305,20 +1413,30 @@ class TestFlowLegendLayout:
             )
         assert _overlapping_pairs(boxes) == []
 
-    def test_the_right_rail_is_used_only_after_both_bands_are_full(self):
-        """Region order is the reading order: above the plot, below it, then aside."""
-        roomy = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES)
-        regions = roomy["regions"]
-        assert [b for b in roomy["placed"] if _region_of(b, regions) == 2] == [], (
-            "ten panels fit in the two bands; a wall beside the data is not needed"
+    def test_the_rail_is_filled_before_the_pane_has_to_scroll(self):
+        """Region order is the reading order: above the plot, beside it, below it.
+
+        The pane has no bottom, so it would swallow every panel if it were tried
+        before the rail — the old order (below, then aside) was only safe because
+        the band below was bounded.
+        """
+        roomy = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES)
+        assert [b for b in roomy["placed"] if b["r"] != 0] == [], (
+            "ten panels fit above the box at this width: a scrolling pane is not "
+            "needed and neither is a wall beside the data"
         )
-        crowded = _run_legend_pack(980, 1033, _SYNTH_PANEL_SIZES * 4)
-        assert [b for b in crowded["placed"] if _region_of(b, regions) == 2], (
-            "40 panels cannot all fit in the bands, and the rail is where the "
-            "overflow belongs — beside the box, not on top of it"
+        crowded = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES * 4)
+        rail = [b for b in crowded["placed"] if b["r"] == 1]
+        pane = [b for b in crowded["placed"] if b["r"] == 2]
+        assert rail and pane, (
+            f"40 panels should fill the rail ({len(rail)} there) before the pane "
+            f"takes any ({len(pane)} there)"
+        )
+        assert min(b["y"] for b in pane) >= crowded["pane"]["y"], (
+            "a panel counted as pane content sits above the pane's own top"
         )
 
-    def test_the_layout_places_from_the_height_it_asked_for(self):
+    def test_the_layout_reads_the_frame_once_then_only_writes(self):
         """The packer must not measure the page in the same task it resized it."""
         layout = _function_body(_js(), "PCAPlot.prototype._layoutLegend = function")
         assert layout.count("_plotFrame()") == 1, (
@@ -1326,18 +1444,18 @@ class TestFlowLegendLayout:
             "or the second read decides the layout against a box that is about to "
             "change"
         )
-        write = layout.index("_setLegendExtraHeight(lay.extra)")
+        write = layout.index("ensureLegendPane(layer, pane)")
         assert "_plotFrame()" in layout[:write] and "_plotFrame()" not in layout[write:], (
-            "a clientHeight read right after the style write can still return the "
+            "a clientHeight read right after a style write can still return the "
             "old box, and packing against that put 24 of 26 panels in the "
             "leftovers stack"
         )
         assert "scaledPanelWidth" not in layout[write:], (
             "panel sizes are the other half of the same reflow: read once, then write"
         )
-        assert layout.index("var lay = layoutLegendBands(") < write, (
-            "positions come from the arithmetic on the height the page is about to "
-            "be given, not from the page as it now stands"
+        assert layout.index("layoutLegendPanels(") < write, (
+            "positions come from the arithmetic on the frame, not from whatever "
+            "the DOM happens to measure after the pane is placed"
         )
 
     def test_auto_panels_never_land_on_one_the_user_parked(self):
@@ -1368,29 +1486,32 @@ class TestFlowLegendLayout:
         grew 324 px to cover a layout nothing had chosen.  Re-packed with only the
         one panel he dragged pinned, the same 26 boxes overlap nowhere.
         """
-        parked = {"i": -1, "x": 685, "y": 1232, "w": 121, "h": 27}
+        parked = {"i": -1, "x": 685, "y": 900, "w": 121, "h": 27}
         auto = [i for i in range(len(_MONK_MODERN_ON_SIZES)) if i != 6]
         out = _run_legend_layout(965, 1033, [parked], _MONK_MODERN_ON_SIZES, auto)
         assert len(out["placed"]) == len(auto), (
             f"{len(auto) - len(out['placed'])} panels got no position"
         )
         assert _overlapping_pairs(out["placed"] + [parked]) == []
-        assert 1033 + out["extra"] >= parked["y"] + parked["h"], (
-            f"the panel he left at {parked['y']} px is clipped by a "
-            f"{1033 + out['extra']} px page"
-        )
-        assert out["extra"] == 240, (
-            f"a re-packed layout needs {out['extra']} px of band; the frozen one "
-            "asked for 324 px and still overlapped"
+        pane = out["pane"]
+        in_pane = [b for b in out["placed"] if b["r"] == 2]
+        assert in_pane, "the modern-background legend is more than a screen of bands"
+        # The old answer was 324 px of page; the new one is a scroll length, and
+        # the panel he parked inside the strip is still the deepest thing in it.
+        deepest = max([b["y"] + b["h"] for b in in_pane] + [parked["y"] + parked["h"]])
+        assert deepest >= parked["y"] + parked["h"]
+        assert deepest - pane["y"] > pane["h"], (
+            "a pane with nothing below the fold is not the case this page has"
         )
 
     def test_every_panel_gets_a_position_even_when_the_bands_are_full(self):
-        """The overflow goes in a column under everything else, never at origin.
+        """Too wide for any band still means a place in the scrolling pane.
 
-        Eighty panels is more than the bands hold at the monk page's width even
-        with a full allowance of growth, which is the case the leftovers queue and
-        the second height request exist for.  Before them, unplaced panels kept
-        their default position and piled up on each other out of reach.
+        Eighty panels is more than the bands hold at the monk page's width, which
+        is the case the leftovers column exists for.  Before it, unplaced panels
+        kept their default position and piled up on each other out of reach.  The
+        column now sits in the pane, below everything else: out of the visible
+        strip, but reachable by dragging the bar instead of unreachable.
         """
         out = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES * 8)
         boxes = out["placed"]
@@ -1401,24 +1522,24 @@ class TestFlowLegendLayout:
         assert [b for b in boxes if b["x"] == 0 and b["y"] == 0] == [], (
             "a panel left at the layer origin sits under its neighbours"
         )
-        page = 1033 + out["extra"]
-        assert max(b["y"] + b["h"] for b in boxes) <= page, (
-            f"the page is {page} px and a leftover hangs below it, where "
-            "overflow:hidden clips it"
+        assert [b["r"] for b in boxes].count(2) > 40, (
+            "most of this legend is supposed to live in the pane, not on the page"
         )
-        # The column is what pushes the page past the band-search cap, so the
-        # growth has to stay proportional to the panels in it — a runaway here
-        # would be the same defect wearing a different hat.
-        assert out["extra"] > 480, "this many panels must overflow the cap"
-        queue = sum(s["h"] + 6 for s in _SYNTH_PANEL_SIZES * 8)
-        assert out["extra"] <= 480 + queue + 12, f"{out['extra']} px of growth"
-        assert _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES * 4)["extra"] == 60, (
-            "forty panels fit in the bands at this width with a nudge, not a "
-            "rebuild of the page"
+        for b in boxes:
+            if b["r"] == 2:
+                assert b["y"] >= out["pane"]["y"]
+                assert b["x"] + b["w"] <= out["pane"]["x"] + out["pane"]["w"] + 1e-6
+            else:
+                assert b["y"] + b["h"] <= out["pane"]["y"] + 1e-6, (
+                    f"panel {b['i']} is a layer child inside the pane's strip, "
+                    "where scrolling would run over it"
+                )
+        assert _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES[:10])["placed"], (
+            "ten panels still need no pane at all"
         )
 
-    def test_extra_height_buys_legend_room_not_a_bigger_scatter(self):
-        """Option A's whole case: the box is width-limited, so growth is bands only."""
+    def test_a_bigger_window_widens_the_bands_not_the_page(self):
+        """The box is width-limited, so extra height lands in the bands around it."""
         base = _run_legend_pack(980, 1033, [])["frame"]
         grown = _run_legend_pack(980, 1198, [])["frame"]
         assert grown["right"] - grown["left"] == pytest.approx(
@@ -1429,7 +1550,128 @@ class TestFlowLegendLayout:
             (grown["h"] - base["h"]) / 2, abs=1e-6), (
             "the extra height has to split between the two bands"
         )
-        assert _run_legend_pack(980, 1198, _SYNTH_PANEL_SIZES)["unplaced"] == []
+        assert _run_legend_pack(980, 1198, [])["pane"]["h"] > _run_legend_pack(
+            980, 1033, [])["pane"]["h"], (
+            "the taller window gives the pane more of the strip, not a taller page"
+        )
+        assert _run_legend_layout(980, 1198, [], _SYNTH_PANEL_SIZES * 4)["placed"]
+
+    def test_the_pane_inner_reaches_the_last_panel_in_it(self):
+        """Scroll length is the content, not the viewport, or the tail is lost."""
+        layout = _function_body(_js(), "PCAPlot.prototype._layoutLegend = function")
+        assert "host.appendChild(b.panel)" in layout, (
+            "a panel the layout puts in the pane has to be moved into it, or the "
+            "pane is an empty box over a panel that does not scroll"
+        )
+        # Appending to *a* host is not the same as appending to the right one: an
+        # inverted test here left every pane panel in the layer at its inner-box
+        # coordinates, which reads as a legend piled over the axis labels.
+        assert "b.box.r === 2 ? inner : layer" in layout, (
+            "the pane's own child is the only host that scrolls with it"
+        )
+        assert "? pane.x : 0" in layout and "? pane.y : 0" in layout, (
+            "a pane panel answers to the inner box, so its layer coordinates have "
+            "to have the pane's own origin taken off them"
+        )
+        assert "content = Math.max(content, b.box.y + b.box.h)" in layout
+        assert layout.index("content = Math.max(content") < layout.index(
+            "inner.style.height"), (
+            "the inner box is measured before it is written"
+        )
+        assert "Math.max(0, content - pane.y)" in layout, (
+            "the inner height is relative to the pane, not to the page, or a pane "
+            "that starts 800 px down asks for 800 px of scroll"
+        )
+        # The strings above were all in place while the pane measured 0 px in a
+        # real browser, because the boxes the packer hands back carried no height
+        # and the write became ``style.height = "NaNpx"``.  So: run the same
+        # arithmetic the page runs, over more panels than one strip can hold.
+        lay = _run_legend_layout(980, 1033, [], _SYNTH_PANEL_SIZES * 4)
+        inPane = [b for b in lay["placed"] if b["r"] == 2]
+        assert inPane, "nothing was put in the pane, so this proves nothing"
+        scroll = max(b["y"] + b["h"] for b in inPane) - lay["pane"]["y"]
+        assert scroll > lay["pane"]["h"], (
+            f"the pane shows {lay['pane']['h']} px and was asked to scroll "
+            f"{scroll} px"
+        )
+
+    def test_a_dragged_panel_moves_in_its_own_parent(self):
+        """Two hosts, one arithmetic: delta from where the panel started.
+
+        The viewport-anchored version (clientX minus offsetLeft) silently assumed
+        the panel's parent sits at the viewport origin, so on a page taller than
+        the window every drag put the panel under the cursor by the scroll offset —
+        and inside a scrolled pane it would jump the moment it moved.
+        """
+        drag = _function_body(_js(), "function makeDraggable")
+        assert "elm.parentNode" in drag
+        assert "start.x + ev.clientX" in drag and "start.y + ev.clientY" in drag
+        assert "elm.offsetLeft" not in drag and "elm.offsetTop" not in drag, (
+            "measuring the panel against the viewport again reintroduces the jump"
+        )
+        assert "host.clientWidth" in drag and "dragLimitY(host)" in drag, (
+            "a drop outside the area that shows the panel is clipped by the section"
+        )
+        assert "panelPagePos(elm)" in drag, (
+            "lg= holds layer coordinates so a link means the same thing whatever "
+            "the pane was scrolled to when it was copied"
+        )
+
+    def test_a_layer_panel_cannot_be_dropped_under_the_scroller(self):
+        """The pane eats every pointer event in its box, so a panel under it is lost.
+
+        Measured before the clamp: dragging ``Han`` — a layer child, 139 px tall —
+        down to ``top: 919.003px`` put it wholly inside the pane's 867.7–1029 strip,
+        and ``elementFromPoint`` at its centre answered ``DIV.legendPaneInner``.  The
+        panel could not be grabbed again until the window was resized, because the
+        only thing that ever moved it was the layout.
+        """
+        limit = _free_function("dragLimitY")
+        assert "host.id !== 'legend'" in limit, (
+            "only a layer child has a strip to stay out of: a pane panel's host is "
+            "the inner box, which *is* the pane's content"
+        )
+        assert "parseFloat(pane.style.top)" in limit and "Math.min(bottom" in limit
+        assert "return bottom" in limit, "no pane, no new limit"
+        drag = _function_body(_js(), "function makeDraggable")
+        assert "dragLimitY(host)" in drag
+        assert "host.clientHeight" not in drag, (
+            "the layer reaches below the pane's top; clamping against the layer "
+            "is exactly what parked a panel where nothing could reach it"
+        )
+        assert 'querySelector(\'.legendPane\')' in limit
+
+    def test_the_export_describes_the_layout_not_the_scroll(self):
+        """Pane children answer to two hosts up, so walk the whole chain.
+
+        The inner box sits at 0,0 inside the pane, so a helper that unwrapped
+        only the inner box handed back the panel's place inside the scroll: the
+        exported figure stacked every pane panel near its own top-left, and an
+        ``lg=`` link put it over the points on reload.
+        """
+        pos = _free_function("panelPagePos")
+        assert "offsetParent" in pos and "node.id !== 'legend'" in pos, (
+            "one known host is not the whole chain: the pane's own top is a "
+            "second step a pane panel has to add"
+        )
+        assert "legendPaneInner" not in pos, (
+            "the walk must not branch on which host it is — both hosts answer "
+            "the same question now"
+        )
+        assert "scrollTop" not in pos, (
+            "the exported figure shows the whole legend; subtracting where the "
+            "reader happened to scroll would cut half of it out"
+        )
+        for decl in ("PCAPlot.prototype._currentLayoutSvgString",
+                     "function panelToSvg",
+                     "PCAPlot.prototype._drawLegendPanelOnCanvas"):
+            body = (_function_body(_js(), decl) if decl.startswith("PCAPlot")
+                    else _free_function(decl.split()[1]))
+            assert "panelPagePos" in body, f"{decl} still reads the raw offset"
+            assert "offsetLeft" not in body and "offsetTop" not in body, (
+                f"{decl} would place a pane panel at its inner-box coordinates, "
+                "back at the top of the figure"
+            )
 
 
 class TestVisualHierarchy:
@@ -1607,8 +1849,26 @@ class TestFrameCacheAndCoalescedRedraw:
         )
         assert "self._requestDraw()" in pan, "pan still renders per mousemove"
         assert "self.draw()" not in pan
-        assert _js().count("this._requestDraw.bind(this))") >= 1, (
+        resize = _span_around(_js(), "addEventListener('resize'", before=40, after=260)
+        assert "this._requestDraw()" in resize, (
             "the window resize handler must coalesce too"
+        )
+        assert "this.draw()" not in resize
+        assert "this._relayoutLegend()" in resize, (
+            "the pane's box is a function of the drawing area, so a window that "
+            "changes shape has to be told where the plot now ends"
+        )
+
+    def test_resizing_relay_outs_the_legend_without_rebuilding_it(self):
+        """The strip moves with the box; the reader's scroll and pins stay put."""
+        relay = _js_method("_relayoutLegend")
+        assert "layer.dataset.ready !== '1'" in relay, (
+            "a layer that is not built yet is laid out by the build, and calling "
+            "through here first would pack against an empty box"
+        )
+        assert "this._layoutLegend(layer)" in relay
+        assert "innerHTML" not in relay and "legendUserPos" not in relay, (
+            "a resize must not throw away the arrangement he dragged"
         )
 
     def test_request_draw_renders_at_most_once_per_frame(self):

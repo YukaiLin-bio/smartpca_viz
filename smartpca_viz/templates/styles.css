@@ -303,11 +303,11 @@ section {
   box-shadow: 0 1px 3px rgba(0,0,0,.06);
   display: grid;
   grid-template-rows: 1fr auto;
-  /* One screenful is the default, and --legend-extra-height is what the legend
-     layout adds to it when the panels no longer fit in the bands around the
-     square.  The plot box itself is width-limited, so the extra height goes to
-     the legend and not to a bigger scatter. */
-  min-height: calc(100vh - 24px + var(--legend-extra-height, 0px));
+  /* One screenful, and nothing more: the legend used to ask for extra height
+     through --legend-extra-height when its panels no longer fit the bands, which
+     made a 1,983 px page in a 1,059 px window at 33 groups.  The overflow goes
+     into .legendPane below the plot and scrolls there. */
+  min-height: calc(100vh - 24px);
 }
 
 #plot {
@@ -431,6 +431,30 @@ section {
   cursor: move;
   font-size: 11px;
   pointer-events: auto;
+}
+
+/* The strip below the tick labels is where the legend's overflow goes: panels
+   side by side until the width runs out, then a scrollbar instead of a taller
+   page.  height is left auto and max-height is what the layout writes, so a
+   legend that needs 60 px does not sit in a 300 px hole.  Transparent, like the
+   panels themselves — the bar is the only thing that says there is more below. */
+.legendPane {
+  position: absolute;
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* The layer lets every pointer event through to the plot; inside the pane
+     they belong to the legend, and without this the wheel would not scroll it. */
+  pointer-events: auto;
+  /* Wheeling past the first or last panel must not hand the gesture to the
+     plot's pan or to the document. */
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+/* The coordinate space the pane's panels hang in, so a panel keeps its place
+   among its neighbours while the pane shows a different part of them. */
+.legendPaneInner {
+  position: relative;
 }
 
 /* ── Flow legend ── */

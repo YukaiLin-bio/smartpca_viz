@@ -1533,6 +1533,44 @@
     layer.dataset.ready = '';
   }
 
+  /* What colour does a legend row carry?  Whatever the points are coloured by
+     right now, because a row is a promise about the mark next to it.  Keeping
+     the group colour while the scatter has moved to per-population colours
+     points the reader at a hue no sample on the page wears. */
+  PCAPlot.prototype._legendRowColor = function (population, fallback) {
+    if (this.state.colorBy === 'population') {
+      var c = (this.p.populationColors || {})[population];
+      if (c) return c;
+    }
+    return fallback;
+  };
+
+  /* Repaint the rows already in the DOM.  A rebuild would re-flow the bands, and
+     the legend layout is the user's, so colour follows "Color by" without moving
+     a single panel: only the two paint attributes of each marker change. */
+  PCAPlot.prototype._syncLegendColors = function () {
+    var self = this;
+    document.querySelectorAll('#legend .legendPanel').forEach(function (panel) {
+      // Target rows are painted with the target colour by design, not the class
+      // colour, so they are not this switch's business.
+      if (panel.dataset.target === '1') return;
+      var base = panel.dataset.color || '#999';
+      var pops = [];
+      try { pops = JSON.parse(panel.dataset.populations || '[]'); } catch (e) { return; }
+      var rows = panel.querySelectorAll('.pop');
+      if (rows.length !== pops.length) return;
+      pops.forEach(function (p, i) {
+        var shape = rows[i].querySelector('.legendMarker > *');
+        if (!shape) return;
+        var col = self._legendRowColor(p.population, base);
+        // A cross and an x are strokes with nothing inside (see P93): painting
+        // their fill would fill them in.
+        if (shape.getAttribute('fill') !== 'none') shape.setAttribute('fill', col);
+        shape.setAttribute('stroke', col);
+      });
+    });
+  };
+
   PCAPlot.prototype._drawLegend = function () {
     var layer = document.getElementById('legend');
     if (layer.dataset.ready === '1') return;
@@ -1612,7 +1650,8 @@
         : '<div class="poplist" style="opacity:' + titleOpacity + '">'
           + g.populations.map(function (p) {
               return '<span class="pop">'
-                + legendMarkerHtml(p.symbol, g.color, g.target)
+                + legendMarkerHtml(p.symbol,
+                  self._legendRowColor(p.population, g.color), g.target)
                 + '<span>' + esc(p.population) + '</span></span>';
             }).join('<span class="sep">, </span>')
           + '</div>';
@@ -2829,6 +2868,7 @@
     // ── Button handlers ──
     document.getElementById('colorBy').onchange = function (e) {
       self.state.colorBy = e.target.value;
+      self._syncLegendColors();
       self.draw();
     };
 
@@ -3518,7 +3558,8 @@
       outH = Math.max(outH, p.offsetTop + scaledPanelHeight(p) + 16);
     });
     var plotText = this._exportPlotContent();
-    var legends = panels.map(function (p) { return panelToSvg(p); }).join('');
+    var self = this;
+    var legends = panels.map(function (p) { return panelToSvg(p, self); }).join('');
     return '<svg xmlns="http://www.w3.org/2000/svg" width="' + outW
       + '" height="' + outH + '" viewBox="0 0 ' + outW + ' ' + outH + '">'
       + '<rect width="' + outW + '" height="' + outH + '" fill="white"/>'
@@ -3535,7 +3576,7 @@
     return '<g>' + out.join('') + '</g>';
   };
 
-  function panelToSvg(panel) {
+  function panelToSvg(panel, plot) {
     var x = panel.offsetLeft, y = panel.offsetTop;
     var color = panel.dataset.color || '#999';
     var target = panel.dataset.target === '1';
@@ -3565,7 +3606,8 @@
       var yy = 38 + i * 17;
       rows.push(exportLegendMarker(
         p.symbol,
-        target ? (PAYLOAD.config.target_color || '#FFD400') : color,
+        target ? (PAYLOAD.config.target_color || '#FFD400')
+          : plot._legendRowColor(p.population, color),
         target, 14, yy - 4
       ));
       rows.push('<text x="28" y="' + yy + '" font-family="Arial,Helvetica,sans-serif"'
@@ -3862,6 +3904,7 @@
   };
 
   PCAPlot.prototype._drawLegendPanelOnCanvas = function (ctx, panel) {
+    var self = this;
     var x = panel.offsetLeft, y = panel.offsetTop;
     var s = this.state.legendScale || 1;
     var color = panel.dataset.color || '#999';
@@ -3908,9 +3951,10 @@
     pops.forEach(function (pop, i) {
       if (isBg) return;
       var yy = 38 + i * 17;
+      var rowCol = self._legendRowColor(pop.population, color);
       drawCanvasMarker(ctx, pop.symbol, 14, yy - 4, 5.5,
-        target ? (PAYLOAD.config.target_color || '#FFD400') : color,
-        target ? (PAYLOAD.config.target_outline_color || '#FF0000') : color,
+        target ? (PAYLOAD.config.target_color || '#FFD400') : rowCol,
+        target ? (PAYLOAD.config.target_outline_color || '#FF0000') : rowCol,
         1, true);
       ctx.font = '12px Arial, Helvetica, sans-serif';
       ctx.fillStyle = '#1b252e';

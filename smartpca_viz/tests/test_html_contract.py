@@ -863,6 +863,189 @@ class TestLegendPositionsSurviveRebuild:
         assert not offenders, f"{offenders} must call rebuildLegendLayer() instead"
 
 
+def _run_legend_recolor(panels: list[dict], color_by: str, colors: dict) -> dict:
+    """Run the page's own legend repaint under node, over a legend of plain objects.
+
+    The fake DOM answers exactly the four questions ``_syncLegendColors`` asks —
+    which panels exist, which rows they hold, and each marker's two paint
+    attributes — and nothing else.  So a version that reached for ``innerHTML``,
+    for ``panel.style.left`` or for the band packer would throw rather than
+    quietly re-arrange the panels the user dragged.
+    """
+    harness = "\n".join([
+        "var PCAPlot = function () {};",
+        _js_method("_legendRowColor") + ";",
+        _js_method("_syncLegendColors") + ";",
+        "var panels = JSON.parse(process.argv[2]);",
+        "var asked = [];",
+        "var made = panels.map(function (p) {",
+        "  return {",
+        "    dataset: { target: p.target, color: p.color, populations: p.popsRaw },",
+        "    querySelectorAll: function (what) {",
+        "      asked.push(what);",
+        "      return p.rows.map(function (r) {",
+        "        return { querySelector: function () { return {",
+        "          getAttribute: function (k) { return r[k]; },",
+        "          setAttribute: function (k, v) { r[k] = v; },",
+        "        }; } };",
+        "      });",
+        "    },",
+        "  };",
+        "});",
+        "global.document = { querySelectorAll: function (sel) {",
+        "  asked.push(sel);",
+        "  return sel === '#legend .legendPanel' ? made : [];",
+        "} };",
+        "var plot = new PCAPlot();",
+        "plot.state = { colorBy: JSON.parse(process.argv[3]) };",
+        "plot.p = { populationColors: JSON.parse(process.argv[4]) };",
+        "plot._syncLegendColors();",
+        "process.stdout.write(JSON.stringify({ panels: panels, asked: asked }));",
+    ])
+    return _run_node_legend(harness, [panels, color_by, colors])
+
+
+def _recolored(panels_spec: list[dict], color_by: str, colors: dict) -> dict:
+    """Row-by-row paint after one repaint, keyed ``group/row index``."""
+    out = {}
+    for panel in _run_legend_recolor(panels_spec, color_by, colors)["panels"]:
+        for i, row in enumerate(panel["rows"]):
+            out[f"{panel['group']}/{i}"] = (row["fill"], row["stroke"])
+    return out
+
+
+class TestLegendColorsFollowColorBy:
+    """A legend row wears the colour the mark next to it wears — without moving.
+
+    ``Color by`` moves the scatter from one colour per class to one per
+    population, and the legend kept the class colour: on the monk page 91 of the
+    95 painted rows disagreed with ``populationColors`` (the four that agreed
+    wear a class colour identical to their population colour), so those rows
+    pointed the reader at a hue no sample on the page wears.  Repainting through
+    ``_drawLegend`` was not an option: that path clears the layer and re-runs the
+    band packer, and the arrangement is the user's — dragged, and pinned in the
+    URL.  So the switch paints two attributes and touches nothing else.
+    """
+
+    # A population named SYNTH_p2 is deliberately left out of the colour map: an
+    # uncoloured row has to fall back to the class colour, not to the previous
+    # row's.
+    _SPEC = [
+        {"group": "SYNTH_filled", "color": "#111111",
+         "popsRaw": json.dumps([{"population": "SYNTH_p1"},
+                               {"population": "SYNTH_p1"},
+                               {"population": "SYNTH_p2"}]),
+         "rows": [{"pop": "SYNTH_p1", "fill": "#111111", "stroke": "#111111"},
+                  {"pop": "SYNTH_p1", "fill": "none", "stroke": "#111111"},
+                  {"pop": "SYNTH_p2", "fill": "#111111", "stroke": "#111111"}]},
+        {"group": "SYNTH_target", "target": "1", "color": "#222222",
+         "popsRaw": json.dumps([{"population": "SYNTH_p1"}]),
+         "rows": [{"pop": "SYNTH_p1", "fill": "#FFD400", "stroke": "#FF0000"}]},
+        {"group": "SYNTH_stale", "color": "#333333",
+         "popsRaw": json.dumps([{"population": "SYNTH_p1"},
+                               {"population": "SYNTH_p1"}]),
+         "rows": [{"pop": "SYNTH_p1", "fill": "#333333", "stroke": "#333333"}]},
+        {"group": "SYNTH_broken", "color": "#444444", "popsRaw": "{not json",
+         "rows": [{"pop": "SYNTH_p1", "fill": "#444444", "stroke": "#444444"}]},
+    ]
+    _COLORS = {"SYNTH_p1": "#AA0000"}
+
+    def test_population_mode_repaints_rows_and_keeps_hollow_ones_hollow(self):
+        if NODE is None:
+            pytest.skip("node is not installed")
+        after = _recolored(self._SPEC, "population", self._COLORS)
+        assert after["SYNTH_filled/0"] == ("#AA0000", "#AA0000"), after
+        # The cross and the x are strokes with nothing inside them (see P93).
+        assert after["SYNTH_filled/1"] == ("none", "#AA0000"), after
+        # SYNTH_p2 has no population colour, so its row stays the class colour
+        # instead of borrowing the row above it.
+        assert after["SYNTH_filled/2"] == ("#111111", "#111111"), after
+
+    def test_group_mode_leaves_the_class_colour_alone(self):
+        if NODE is None:
+            pytest.skip("node is not installed")
+        after = _recolored(self._SPEC, "group", self._COLORS)
+        assert after["SYNTH_filled/0"] == ("#111111", "#111111"), after
+        assert after["SYNTH_filled/1"] == ("none", "#111111"), after
+
+    def test_target_rows_are_not_this_switchs_business(self):
+        """A target row is painted with the target colour by design, not the class."""
+        if NODE is None:
+            pytest.skip("node is not installed")
+        for mode in ("group", "population"):
+            after = _recolored(self._SPEC, mode, self._COLORS)
+            assert after["SYNTH_target/0"] == ("#FFD400", "#FF0000"), (mode, after)
+
+    def test_a_panel_whose_dom_disagrees_with_its_data_is_not_painted(self):
+        """Row i must carry populations[i], or every colour below the gap shifts.
+
+        A half-painted legend is worse than an unpainted one: it looks like a
+        palette the reader can trust.
+        """
+        if NODE is None:
+            pytest.skip("node is not installed")
+        after = _recolored(self._SPEC, "population", self._COLORS)
+        assert after["SYNTH_stale/0"] == ("#333333", "#333333"), after
+        assert after["SYNTH_broken/0"] == ("#444444", "#444444"), after
+
+    def test_the_repaint_asks_the_dom_nothing_but_paint(self):
+        if NODE is None:
+            pytest.skip("node is not installed")
+        asked = _run_legend_recolor(self._SPEC, "population", self._COLORS)["asked"]
+        assert set(asked) == {"#legend .legendPanel", ".pop"}, asked
+
+    def test_the_repaint_is_not_a_rebuild(self):
+        """No re-flow, no re-layout: the positions are the user's."""
+        body = _function_body(_js(), "PCAPlot.prototype._syncLegendColors = function")
+        for banned in ("rebuildLegendLayer", "innerHTML", "createElement", "appendChild",
+                       "removeChild", "style.left", "style.top", "layoutLegendBands",
+                       "_layoutLegend", "offsetWidth", "offsetHeight"):
+            assert banned not in body, f"_syncLegendColors touches {banned}"
+
+    def test_one_rule_decides_every_legend_colour(self):
+        """Screen, SVG export and canvas export must not each re-decide it.
+
+        They used to: the build path and neither exporter knew about
+        ``colorBy``, so the page, the ``.svg`` and the ``.png`` could each show a
+        different promise for the same row.
+        """
+        js = _js()
+        users = {
+            "the repaint": "PCAPlot.prototype._syncLegendColors = function",
+            "the build path": "PCAPlot.prototype._drawLegend = function",
+            "the svg export": "function panelToSvg(",
+            "the canvas export": "PCAPlot.prototype._drawLegendPanelOnCanvas = function",
+        }
+        for label, decl in users.items():
+            assert "_legendRowColor(" in _function_body(js, decl), (
+                f"{label} picks its own legend colour again"
+            )
+        # panelToSvg is module-level, so it has to be handed the plot rather than
+        # re-read the switch itself.
+        assert "panelToSvg(p, self)" in _function_body(
+            js, "PCAPlot.prototype._currentLayoutSvgString = function"
+        )
+        rule = _function_body(js, "PCAPlot.prototype._legendRowColor = function")
+        assert "this.state.colorBy === 'population'" in rule
+        assert "this.p.populationColors" in rule
+
+    def test_colorby_switch_repaints_before_the_plot_redraws(self):
+        body = _function_body(
+            _js(), "document.getElementById('colorBy').onchange")
+        assert "self._syncLegendColors()" in body, body
+        assert body.index("self._syncLegendColors()") < body.index("self.draw()"), (
+            "draw() reads state.colorBy; a legend painted after it is one switch "
+            "behind for as long as the frame takes"
+        )
+
+    def test_no_other_control_rebuilds_the_legend_to_change_its_colour(self):
+        """A rebuild would re-pack the bands, and this switch must not move panels."""
+        js = _js()
+        body = _function_body(
+            js, "document.getElementById('colorBy').onchange")
+        assert "rebuildLegendLayer" not in body
+
+
 # Ten panels of roughly the sizes the monk page measures (a title line plus a
 # wrapped name run), used to ask the packer a geometric question rather than a
 # string-matching one.

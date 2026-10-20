@@ -1223,9 +1223,15 @@ class TestFlowLegendLayout:
     def test_the_flow_rules_wrap_names_but_never_a_name(self):
         css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
         flow = css[css.index(".legendPanel.flow {"):css.index("\n.legendTitle {")]
-        assert "min-width: 0" in flow, (
-            "the 150 px floor was sized for the old columns and would keep the "
-            "panels too wide for the bands"
+        assert "min-width: min-content" in flow, (
+            "the 200 px wrapping ceiling has to yield to the longest unbreakable "
+            "name: at 33 groups, China_Xinjiang_Shanpula_Historical_Sampula "
+            "measured 231 px of text inside a 186 px content box and the tail ran "
+            "into the panel 6 px to its right"
+        )
+        assert "min-width: 0" not in flow, (
+            "a zero floor put the whole width under the max-width ceiling again, "
+            "which is what let a name spill past its own lane"
         )
         assert "max-width: 200px" in flow
         assert ".legendPanel.flow .poplist" in flow and "white-space: normal" in flow
@@ -1492,12 +1498,29 @@ class TestVisualHierarchy:
             "points, until the group names were unreadable"
         )
 
-    def test_legend_panels_are_opaque_enough_to_read_over_points(self):
+    def test_legend_panels_carry_no_card_frame(self):
+        """Ruled out on 2026-10-20: at 33 groups the cards read as a wall of
+        boxes, and a long name ran straight through one of them.
+
+        This replaces ``test_legend_panels_are_opaque_enough_to_read_over_points``,
+        which pinned the translucent card as the answer to a real hazard — a legend
+        over a drifting point cloud is unreadable.  The hazard is not gone; what
+        changed is where the protection comes from: the bands pack above, below and
+        to the right of the plot frame, so a laid-out panel sits on white page, not
+        on data.  A panel the user drags onto the cloud now has no ground under its
+        text — registered as P99 rather than answered by putting the card back.
+        """
         css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
-        panel = css[css.index(".legendPanel {"):css.index(".legendPanel:hover")]
-        assert "rgba(255, 255, 255" in panel, (
-            "a transparent legend panel is unreadable once a cloud is dragged "
-            "underneath it"
+        start = css.index(".legendPanel {")
+        body = css[start:css.index("}", start) + 1]
+        for paint in ("background", "border:", "border-radius", "box-shadow"):
+            assert paint not in body, f"{paint} puts the card back"
+        assert ".legendPanel:hover" not in css, (
+            "the only hover rule was a border colour change on a border that is gone"
+        )
+        assert "cursor: move" in body and "pointer-events: auto" in body, (
+            "with no frame to grab, the drag affordance and the hit area are all "
+            "that says a legend panel can be moved"
         )
 
     def test_sidebar_groups_the_switches_separately_from_the_actions(self):

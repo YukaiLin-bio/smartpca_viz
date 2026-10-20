@@ -417,25 +417,20 @@ section {
   pointer-events: none;
 }
 
+/* The card was removed on 2026-10-20: with 33 groups the frames read as a wall
+   of boxes and a long population name ran straight past its own border.  The
+   hazard the old comment recorded — a transparent legend over a drifting point
+   cloud — is now handled by placement, not by paint: the bands pack above,
+   below and to the right of the plot frame.  Dragging a panel onto the data is
+   the case that loses readability; see P99. */
 .legendPanel {
   position: absolute;
-  /* A transparent panel over the plot is unreadable the moment a cloud drifts
-     under it — which is exactly what zooming does. A translucent card keeps the
-     data visible behind the swatches while giving the text a stable ground. */
-  background: rgba(255, 255, 255, .88);
-  border: 1px solid #dde4ea;
-  border-radius: 8px;
   padding: 6px 10px;
   min-width: 150px;
   max-width: 250px;
   cursor: move;
   font-size: 11px;
-  box-shadow: 0 1px 4px rgba(16, 32, 48, .10);
   pointer-events: auto;
-}
-
-.legendPanel:hover {
-  border-color: #b7c6d4;
 }
 
 /* ── Flow legend ── */
@@ -447,12 +442,18 @@ section {
    rows.  The names now run on like a paragraph — each .pop is one atomic inline
    box, so a marker and its name never split, but the block wraps — which makes a
    panel a few lines tall and leaves the rows all visible, exactly as before.
-   min-width goes to 0 because the 150 px floor was sized for the old columns. */
+   The 150 px floor was sized for the old columns, so it goes; in its place,
+   min-content makes a panel at least as wide as its longest unbreakable entry.
+   Without that, China_Xinjiang_Shanpula_Historical_Sampula measured 231 px of
+   text inside a 186 px content box and the tail ran into the next panel 6 px
+   away.  min beats max here on purpose: the 200 px ceiling still wraps every
+   list that can live with it, and only the panels holding a genuinely long name
+   widen. */
 .legendPanel.flow {
   padding: 4px 7px;
   font-size: 10.5px;
   line-height: 1.35;
-  min-width: 0;
+  min-width: min-content;
   max-width: 200px;
 }
 

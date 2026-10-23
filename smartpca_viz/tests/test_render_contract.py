@@ -1049,6 +1049,20 @@ class TestGroupEnvelopeLayer(_LayerFixture):
     sampled.
     """
 
+    @pytest.fixture(autouse=True)
+    def _reset_notice_dedup(self):
+        """Clear the once-per-process notice cache before every test in this class.
+
+        ``_notify`` dedups on a module global, and these tests assert on that
+        stderr line directly.  Any earlier test that renders the same empty layer
+        — the run.log tests in ``test_html_contract.py`` do — would otherwise
+        consume the message before the assertion sees it, so the line is reset to
+        a known-empty state rather than relying on collection order.
+        """
+        from smartpca_viz.render_matplotlib import _notified
+
+        _notified.clear()
+
     @staticmethod
     def _cloud(group, color, n, spread=0.1, modern=True):
         rows = []

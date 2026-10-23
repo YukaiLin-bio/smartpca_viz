@@ -361,6 +361,18 @@ def main(argv: list[str] | None = None) -> int:
             if config.get("pdf_style") == "nature" and config.get("publication_output_svg", True)
             else None,
         "modern_label_mode": config.get("modern_label_mode", "none"),
+        # The 95% envelope layer and this count are gated on the same flag, so a
+        # figure that drew no envelope can be explained from the log alone: zero
+        # here means the run was given no --modern-poplist to mark with.
+        "modern_background_samples": sum(
+            1 for row in merged if row.get("is_modern_background")
+        ),
+        # The same sentence the layer printed to stderr, but only for the runs
+        # where it drew nothing: a batch run that redirected stderr used to read an
+        # empty figure and a silent log and had no way to tell that apart from a
+        # broken switch.  The exporter drops a None key, so a run that drew its
+        # envelopes gets no extra line at all.
+        "group_envelope_notice": render_result.get("group_envelope_notice"),
         "modern_population_label_count": len(set(
             row["population"] for row in merged if row.get("is_modern_background")
         )),

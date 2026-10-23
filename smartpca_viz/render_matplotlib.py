@@ -456,7 +456,7 @@ def _add_group_envelopes(
     ax: Any,
     rows: list[dict[str, Any]],
     config: dict[str, Any],
-) -> None:
+) -> str | None:
     """Draw one summary per modern-background group: envelope, centroid, SD bars.
 
     Colour alone cannot carry 100+ groups — two palette colours close in Lab
@@ -469,11 +469,14 @@ def _add_group_envelopes(
     a handful of individuals placed *among* those clouds, and a 95% region
     around three of them reads as a claim about a population that is not being
     sampled.  With no modern background in the input the layer draws nothing,
-    and says so — a silently empty layer looks like a broken switch.
+    and says so — a silently empty layer looks like a broken switch.  The
+    sentence comes back as well as going to stderr, so the run log can carry it:
+    an automated run that redirected stderr would otherwise read an empty figure
+    and a silent log as a broken switch.
     """
     mode = str(config.get("group_envelope", "none") or "none").lower()
     if mode not in ("convex", "ellipse95"):
-        return
+        return None
 
     from matplotlib.patches import Ellipse, Polygon
 
@@ -489,11 +492,12 @@ def _add_group_envelopes(
         groups[g].append(row)
 
     if not order:
-        _notify(
+        notice = (
             f"[layers] group_envelope={mode}: nothing drawn — no sample is marked "
             f"modern background, so no group qualifies (needs --modern-poplist)."
         )
-        return
+        _notify(notice)
+        return notice
 
     skipped = 0
     drawn = 0
@@ -539,10 +543,15 @@ def _add_group_envelopes(
         drawn += 1
 
     if skipped:
-        _notify(
+        notice = (
             f"[layers] group_envelope={mode}: {skipped} group(s) with fewer than "
             f"3 samples were skipped ({drawn} summarised)."
         )
+        _notify(notice)
+        # The reason comes back only when the layer ended up empty: a partially
+        # drawn layer is not the case a reader mistakes for a broken switch.
+        return notice if not drawn else None
+    return None
 
 
 def _draw_target_inset(
@@ -1084,7 +1093,9 @@ def generate_publication_pdf_matplotlib(
 
     # Group summary layer (envelope + centroid + SD bars), under the points
     if str(config.get("group_envelope", "none") or "none").lower() != "none":
-        _add_group_envelopes(ax, rows, config)
+        notice = _add_group_envelopes(ax, rows, config)
+        if notice and metrics is not None:
+            metrics["group_envelope_notice"] = notice
 
     modern_rows = [row for row in rows if row["is_modern_background"] and not row["is_target"]]
     other_rows = [row for row in rows if not row["is_modern_background"] and not row["is_target"]]

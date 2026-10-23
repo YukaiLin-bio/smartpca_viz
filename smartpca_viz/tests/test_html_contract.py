@@ -25,6 +25,7 @@ import pytest  # noqa: E402
 from smartpca_viz.config import ENUMS  # noqa: E402
 from smartpca_viz.palette import SYMBOLS  # noqa: E402
 from smartpca_viz.render_html import _json_for_script  # noqa: E402
+from smartpca_viz.render_pdf import HAS_MATPLOTLIB  # noqa: E402
 
 
 TEMPLATE_DIR = Path(__file__).parent.parent / "templates"
@@ -2312,7 +2313,11 @@ def _run_state_round_trip(fragment: str) -> dict:
             # A <select> keeps the value only if it names an option; the stub has
             # to behave the same way or the test proves nothing.
             _free_function("pickSelect") + ";",
-            "var document = { getElementById: function (id) {"
+            # querySelectorAll is in the stub because _syncEllipseUi now asks the
+            # DOM for the per-row boxes; a harness that left it out would die on
+            # the state round trip, which is a UI test, not an ellipse test.
+            "var document = { querySelectorAll: function () { return []; },"
+            " getElementById: function (id) {"
             " if (!document._s) document._s = {};"
             " if (!document._s[id]) {"
             "   var el = { value: '', textContent: '', style: {},"
@@ -2333,12 +2338,13 @@ def _run_state_round_trip(fragment: str) -> dict:
             "var window = { __legendScale: 1 };",
             "var PCAPlot = function () {};",
             _js_method("_squareView") + ";",
+            *_js_ellipse_ui(),
             _js_method("_syncEllipseUi") + ";",
             _js_method("_encodeState") + ";",
             _js_method("_applyState") + ";",
             "var c = new PCAPlot();",
-            "c.p = { groups: ['Ancient', 'Modern', 'With, comma'], populations: ['P1', 'P2'],"
-            " config: { modern_background_alpha: 0.4 } };",
+            "c.p = { points: [], groups: ['Ancient', 'Modern', 'With, comma'],"
+            " populations: ['P1', 'P2'], config: { modern_background_alpha: 0.4 } };",
             # A view the page could actually be showing: the app keeps both axes
             # at one span, so the seed has to as well or the round trip is
             # legitimately allowed to square it.
@@ -2358,7 +2364,8 @@ def _run_state_round_trip(fragment: str) -> dict:
             "var encoded = c._encodeState();",
             "var d = new PCAPlot();",
             "var cfg = { modern_background_alpha: 0.35 };"
-            "d.p = { groups: c.p.groups, populations: c.p.populations, config: cfg };",
+            "d.p = { points: [], groups: c.p.groups,"
+            "  populations: c.p.populations, config: cfg };",
             "d.state = { view: c._squareView({ minX: -1, maxX: 1, minY: -1, maxY: 1 }),"
             " colorBy: 'group', labelMode: 'none',"
             " hiddenGroups: new Set(), hiddenPops: new Set(),"
@@ -2543,6 +2550,42 @@ def _js_constant(name: str) -> str:
 
 def _js_number(name: str) -> float:
     return float(_js_constant(name).split("=", 1)[1].rstrip(";").strip())
+
+
+def _js_statement(name: str) -> str:
+    """A module-level ``var NAME = ...;`` that may wrap across lines.
+
+    ``_js_constant`` above deliberately pins one-line numbers: a test comparing a
+    constant's text wants the whole statement on one line.  The tooltip sentences
+    are too long for that, and a harness running them needs their text verbatim,
+    so they are read as a statement instead — up to and including the line that
+    ends it.
+    """
+    lines = _js().splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.startswith(f"  var {name} = ")), None)
+    assert start is not None, f"app.js no longer defines {name}"
+    for end in range(start, len(lines)):
+        if lines[end].rstrip().endswith(";"):
+            return "\n".join(lines[start:end + 1])
+    raise AssertionError(f"{name} is never terminated in app.js")
+
+
+def _js_ellipse_ui() -> list[str]:
+    """Everything ``_syncEllipseUi`` needs, extracted as a set.
+
+    The method is not UI-only any more: to say which rows are dead it asks for the
+    class summaries, so a harness that splices the method alone now dies on
+    ``this._ellipseFillable`` — which is the honest signal that the sidebar and
+    the drawing read the same computation.  ``_js_frame`` above is the same idea.
+    """
+    return [
+        _js_constant("CHISQ_95_TWO_DOF"),
+        _js_constant("ELLIPSE_SCALE"),
+        _js_statement("BOX_NO_ELLIPSE"),
+        _js_statement("ELLIPSE_LAYER_HELP"),
+        *_js_methods("_pairEllipse", "_buildClassEllipses", "_ellipseFillable"),
+    ]
 
 
 def _rotation_of(transform: str) -> float:
@@ -2903,6 +2946,295 @@ class TestEllipseWiring:
         assert "stay with the 2D figure" not in js3d, (
             "the ellipse layer no longer stays in 2D; the note is a claim, "
             "not a comment")
+
+
+def _run_ellipse_ui(rows: list[dict], groups: list[str], pops: list[str],
+                    show_ellipses: bool = True) -> dict:
+    """Sync the sidebar's ellipse boxes under node, with the DOM stubbed out.
+
+    Each box comes back as the page would leave the real control: ``disabled``,
+    its tooltip and its tick state.  ``builds`` counts the class summaries the
+    sync asked for, so a claim about the cache is a measurement rather than a
+    reading of one line of source.
+    """
+    harness = "\n".join(
+        [
+            "var PCAPlot = function () {};",
+            "var toggles = [];",
+            "function setToggleState(id, on) { toggles.push([id, !!on]); }",
+            *_js_ellipse_ui(),
+            _js_method("_syncEllipseUi") + ";",
+            # The page's own builder, counted: the sync asks for both dimensions
+            # and asks once, and a cache removed would show up here as 4.
+            "var builds = 0;",
+            "var buildUnderneath = PCAPlot.prototype._buildClassEllipses;",
+            "PCAPlot.prototype._buildClassEllipses = function (dim) {",
+            "  builds++; return buildUnderneath.call(this, dim); };",
+            "var groups = JSON.parse(process.argv[3]);",
+            "var pops = JSON.parse(process.argv[4]);",
+            # One input.ellip per row, carrying the attribute _controls gives it
+            # and the title that row was created with — nothing else.
+            "function rowBox(attrs, name) { return {"
+            "  attrs: attrs, name: name, checked: true,"
+            "  title: '95% ellipse for ' + name,"
+            "  getAttribute: function (k) {"
+            "    return Object.prototype.hasOwnProperty.call(this.attrs, k)"
+            "      ? this.attrs[k] : null; } }; }",
+            "var boxes = groups.map(function (g) {"
+            "  return rowBox({ 'data-ellip-group': g }, g); })"
+            "  .concat(pops.map(function (p) {"
+            "  return rowBox({ 'data-ellip-pop': p }, p); }));",
+            "var lists = {};",
+            "var master = { title: '' };",
+            "var document = { querySelectorAll: function (sel) {"
+            "  return sel === 'input.ellip' ? boxes : []; },"
+            "  getElementById: function (id) {"
+            "    if (id === 'toggleEllipses') return master;"
+            "    if (id === 'groups' || id === 'populations') {"
+            "      if (!lists[id]) lists[id] = { classList: {"
+            "        marks: [], toggle: function (name, on) {"
+            "          this.marks.push([name, on]); } } };"
+            "      return lists[id]; }"
+            "    return null; } };",
+            "var c = new PCAPlot();",
+            "c.p = { points: JSON.parse(process.argv[2]), groups: groups,",
+            "  populations: pops };",
+            "c.state = { colorBy: 'group', showEllipses:"
+            " JSON.parse(process.argv[5]) };",
+            "c._syncEllipseUi();",
+            "c._syncEllipseUi();",
+            "process.stdout.write(JSON.stringify({",
+            "  enabled: boxes.filter(function (b) { return !b.disabled; })",
+            "    .map(function (b) { return b.name; }),",
+            "  disabled: boxes.filter(function (b) { return b.disabled; })",
+            "    .map(function (b) { return b.name; }),",
+            "  count: boxes.length,",
+            "  titled: boxes.filter(function (b) {"
+            "    return b.title.indexOf('draws nothing') < 0; })",
+            "    .map(function (b) { return b.name; }),",
+            "  reasons: boxes.filter(function (b) {"
+            "    return b.title.indexOf('draws nothing') >= 0; })",
+            "    .map(function (b) { return b.title; }),",
+            "  stillTicked: boxes.every(function (b) { return b.checked === true; }),",
+            "  master: master.title,",
+            "  masterDisabled: master.disabled === true,",
+            "  toggles: toggles,",
+            "  marks: lists.groups ? lists.groups.classList.marks : [],",
+            "  builds: builds",
+            "}));",
+        ]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name, json.dumps(rows), json.dumps(groups),
+             json.dumps(pops), json.dumps(show_ellipses)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+def _no_modern_rows() -> list[dict]:
+    """The ellipse fixture with the one flag that feeds the layer taken away.
+
+    This is a run without ``--modern-poplist``: every class still has samples,
+    most of them enough for an ellipse, and not one of them is marked modern
+    background — the case in which the whole sidebar used to look alive.
+    """
+    return [dict(row, is_modern_background=False) for row in _ellipse_payload()]
+
+
+_ELLIPSE_UI_GROUPS = ["Reference", "Modern", "Pair", "Single", "Ancient", "Ghost"]
+_ELLIPSE_UI_POPS = ["P1", "P2", "P3"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestEllipseUiTellsTheTruth:
+    """G93–G98: a box that can never draw says so, and nothing else changes.
+
+    The narrowed gate of G45 left a page whose 95% ellipse controls all worked and
+    none of them did anything.  The fix is allowed to be only that: the drawing
+    rule, the tick state and the URL fragment are all pinned elsewhere and must
+    stay exactly as they were, so these tests ask both halves — is the dead box
+    now dead, and is everything else untouched.
+    """
+
+    def test_a_page_with_nothing_to_mark_greys_every_box(self):
+        out = _run_ellipse_ui(_no_modern_rows(), _ELLIPSE_UI_GROUPS,
+                              _ELLIPSE_UI_POPS)
+        assert sorted(out["disabled"]) == sorted(_ELLIPSE_UI_GROUPS
+                                                 + _ELLIPSE_UI_POPS), out
+        assert out["enabled"] == []
+        # Every row says why, and says it in its own tooltip: a reader who hovers
+        # one box gets the reason for that box, not a generic warning.
+        assert len(out["reasons"]) == 9, out["reasons"]
+        assert all("no sample of this class is marked modern background" in r
+                   for r in out["reasons"]), out["reasons"]
+        assert "no sample is marked modern background" in out["master"]
+        assert "--modern-poplist" in out["master"]
+
+    def test_only_the_classes_the_layer_cannot_build_are_greyed(self):
+        out = _run_ellipse_ui(_ellipse_payload(), _ELLIPSE_UI_GROUPS,
+                              _ELLIPSE_UI_POPS)
+        assert sorted(out["enabled"]) == ["Modern", "P1", "P2", "Reference"], out
+        # Ancient has three well-spread samples and none of them is modern; Ghost
+        # has one that is, which is a dot, not a spread.  Both are refused, and
+        # Ghost is the one that pins the rule to byName rather than members: it is
+        # in the member buckets, so a cache read from those would grey nothing.
+        assert sorted(out["disabled"]) == ["Ancient", "Ghost", "P3", "Pair",
+                                           "Single"], out
+        assert out["titled"] == ["Reference", "Modern", "P1", "P2"], out["titled"]
+        assert all("draws nothing" in r and r.startswith("95% ellipse for ")
+                   for r in out["reasons"]), out["reasons"]
+
+    def test_the_grey_is_a_fact_about_the_data_not_the_toggle(self):
+        on = _run_ellipse_ui(_ellipse_payload(), _ELLIPSE_UI_GROUPS,
+                             _ELLIPSE_UI_POPS, show_ellipses=True)
+        off = _run_ellipse_ui(_ellipse_payload(), _ELLIPSE_UI_GROUPS,
+                              _ELLIPSE_UI_POPS, show_ellipses=False)
+        assert on["disabled"] == off["disabled"]
+        # The layer being off still dims the whole list by class — that is the
+        # old behaviour and it stays — but which rows are dead does not move.
+        assert off["marks"] == [["ellipses-off", True]] * 2, off["marks"]
+        assert on["marks"] == [["ellipses-off", False]] * 2, on["marks"]
+
+    def test_the_sync_leaves_the_preference_and_the_rows_alone(self):
+        out = _run_ellipse_ui(_ellipse_payload(), _ELLIPSE_UI_GROUPS,
+                              _ELLIPSE_UI_POPS)
+        assert out["count"] == 9, "no row was removed"
+        assert out["stillTicked"], "a greyed box keeps its tick, it is not reset"
+        assert out["masterDisabled"] is False, (
+            "the master stays switchable: it still changes the URL fragment")
+        assert out["toggles"] == [["toggleEllipses", True]] * 2
+
+    def test_the_answer_is_worked_out_once(self):
+        out = _run_ellipse_ui(_ellipse_payload(), _ELLIPSE_UI_GROUPS,
+                              _ELLIPSE_UI_POPS)
+        # Two syncs, two dimensions, two builds.  A fourth would mean the page
+        # re-accumulates every class on every click of the master switch.
+        assert out["builds"] == 2, out["builds"]
+
+    def test_the_master_keeps_its_explanation_alongside_the_counts(self):
+        out = _run_ellipse_ui(_ellipse_payload(), _ELLIPSE_UI_GROUPS,
+                              _ELLIPSE_UI_POPS)
+        assert "2 of 6 groups and 2 of 3 populations" in out["master"], out["master"]
+        # The tooltip is the only place this hint lives now, and the sentence is
+        # what tells a reader the small box at the right of a name is theirs to
+        # use.  Losing it with a counts-only tooltip would be its own regression.
+        assert "Leave one out with the small box" in out["master"], out["master"]
+
+
+class TestEllipseUiWiring:
+    """How the greying is written, since a look alone can be faked by CSS."""
+
+    def test_the_box_is_off_in_the_dom_not_only_in_the_stylesheet(self):
+        body = _function_body(_js(), "PCAPlot.prototype._syncEllipseUi = function")
+        assert "box.disabled = !can" in body, (
+            "opacity alone still lets a pointer set a preference that does nothing")
+        assert "box.checked" not in body, "the tick is not this method's business"
+        assert "master.disabled" not in body, (
+            "the master switch keeps working; only the rows are dead")
+
+    def test_the_dead_box_is_marked_in_the_stylesheet_too(self):
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        block = css[css.index(".item input.ellip:disabled"):]
+        block = block[:block.index("}")]
+        assert "cursor: not-allowed" in block
+        assert "opacity" in block
+
+    def test_the_tooltip_is_written_in_one_place(self):
+        """base.html no longer carries a copy of what the page overwrites.
+
+        ``_syncEllipseUi`` runs at the end of ``_controls``, so a title on the
+        button in the template is replaced before anyone can hover it: a second
+        wording there is dead text that drifts from the live one.
+        """
+        html = (TEMPLATE_DIR / "base.html").read_text(encoding="utf-8")
+        button = html[html.index('<button id="toggleEllipses"'):]
+        button = button[:button.index(">")]
+        assert "title=" not in button, button
+        assert "ELLIPSE_LAYER_HELP" in _function_body(
+            _js(), "PCAPlot.prototype._syncEllipseUi = function")
+
+
+class TestModernBackgroundFactsReachTheLog:
+    """G100–G101: the emptiness the page shows has to be readable without the page.
+
+    ``_notify`` prints the "nothing drawn" line to stderr only, which is why an
+    automated run that redirected it learned nothing (P78).  Both halves of the
+    fact now travel with the run: the count the sidebar was greyed from, and the
+    sentence the renderer already said out loud.
+    """
+
+    def _log(self, tmp_path, modern: bool) -> str:
+        from smartpca_viz.cli import main
+
+        evec = tmp_path / "s.evec"
+        evec.write_text(
+            "#evec_version: 1\n"
+            "#eigvals:\t1.5\t1.2\n"
+            "S1 0.1 0.2 pop0\n"
+            "S2 0.3 -0.4 pop1\n"
+            "S3 -0.5 0.6 pop0\n"
+            "S4 0.7 -0.1 pop1\n"
+            "S5 0.5 0.2 pop1\n",
+            encoding="utf-8",
+        )
+        meta = tmp_path / "m.poplist"
+        meta.write_text("====Old====\npop0\n====New====\npop1\n", encoding="utf-8")
+        # The envelope switched on in both runs, so the only thing that differs
+        # between them is whether the run was given anything to summarise — and a
+        # --config on one side only would make the two logs incomparable.
+        cfg = tmp_path / "c.yaml"
+        cfg.write_text("group_envelope: ellipse95\n", encoding="utf-8")
+        out = tmp_path / ("with" if modern else "without")
+        argv = ["--evec", str(evec), "--meta", str(meta), "--project", "t",
+                "--config", str(cfg), "--out", str(out)]
+        if modern:
+            poplist = tmp_path / "modern.poplist"
+            poplist.write_text("====New====\npop1\n", encoding="utf-8")
+            argv += ["--modern-poplist", str(poplist)]
+        assert main(argv) == 0
+        return (out / "t_run.log").read_text(encoding="utf-8")
+
+    def test_a_run_that_marked_nothing_says_zero(self, tmp_path):
+        log = self._log(tmp_path, False)
+        assert "modern_background_samples: 0" in log, log
+
+    def test_the_count_is_the_samples_not_the_groups(self, tmp_path):
+        log = self._log(tmp_path, True)
+        # Three of the five samples, i.e. the New group — the count is rows, so it
+        # answers "how much of my cloud is a reference population", not "did the
+        # flag appear on the command line".  Three is also the fewest that lets the
+        # envelope layer actually draw, so the same fixture proves both halves.
+        assert "modern_background_samples: 3" in log, log
+
+    @pytest.mark.skipif(
+        not HAS_MATPLOTLIB, reason="the notice is written by the matplotlib renderer"
+    )
+    def test_the_reason_the_layer_drew_nothing_is_in_the_log(self, tmp_path):
+        log = self._log(tmp_path, False)
+        assert "nothing drawn" in log, log
+        assert "no sample is marked modern background" in log, log
+        assert "--modern-poplist" in log, log
+
+    @pytest.mark.skipif(
+        not HAS_MATPLOTLIB, reason="the notice is written by the matplotlib renderer"
+    )
+    def test_a_layer_that_drew_stays_quiet_in_the_log(self, tmp_path):
+        log = self._log(tmp_path, True)
+        # The exporter leaves out a provenance key whose value is None, so what is
+        # being pinned is the line's absence: a run that drew its envelopes must
+        # not start reporting a problem in its log.
+        assert "group_envelope_notice" not in log, log
+        assert "nothing drawn" not in log, log
 
 
 def _ctx_payload(with_third_axis: bool = True) -> list[dict]:

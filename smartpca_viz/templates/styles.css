@@ -238,6 +238,14 @@ button.toggle.on::before {
   opacity: .3;
 }
 
+/* A box for a class the layer can never produce - no sample of it is marked
+   modern background - is switched off in the DOM as well as looking off, so it
+   cannot be ticked into a preference that does nothing. */
+.item input.ellip:disabled {
+  opacity: .18;
+  cursor: not-allowed;
+}
+
 /* ── Scale controls ── */
 
 .scaleControl {

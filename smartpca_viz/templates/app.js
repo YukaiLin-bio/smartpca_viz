@@ -977,6 +977,18 @@
   var ELLIPSE_STROKE_OPACITY = 0.50;
   var ELLIPSE_STROKE_WIDTH = 1;
   var ELLIPSE_DIM_OPACITY = 0.15;
+  /* The layer is built only over samples the run marked modern background, so a
+     page rendered without --modern-poplist has nothing to draw.  Until this
+     round it said so nowhere: every box looked ticked and not one of them could
+     change what was on the screen.  These are the two sentences that admit it —
+     the second is what the master switch is asked to show, in its own tooltip,
+     because the button itself still works. */
+  var BOX_NO_ELLIPSE = ' - draws nothing: no sample of this class is marked'
+    + ' modern background';
+  var ELLIPSE_LAYER_HELP = 'One 95% data ellipse per modern-background class of'
+    + ' the current colouring - the reference populations, not the ancient or'
+    + ' target samples.  Leave one out with the small box at the right of its'
+    + ' name.';
 
   /* The statistics of one class in the plane spanned by two coordinate arrays:
      the mean, the sample covariance, its two eigenvalues and the angle of the
@@ -2900,14 +2912,61 @@
   /* The per-row boxes mean nothing while the layer itself is off, so they are
      marked inactive.  The button handler and a restored fragment both come
      through here, so the two cannot disagree about what the sidebar looks like.
-     They stay clickable: ticking one records the preference, and the ellipses
-     appear as soon as the layer is switched on. */
+
+     A box whose class has no ellipse is a different case, and it used to look
+     exactly like a working one: the layer is built only over samples the run
+     marked modern background, so without --modern-poplist every box was ticked
+     and none of them could change what is on screen.  Those are now switched off
+     in the DOM rather than only dimmed, so they cannot be set into a preference
+     that does nothing, and both the row and the master say why. */
   PCAPlot.prototype._syncEllipseUi = function () {
     setToggleState('toggleEllipses', this.state.showEllipses);
     ['groups', 'populations'].forEach(function (id) {
       var el = document.getElementById(id);
       if (el) el.classList.toggle('ellipses-off', !this.state.showEllipses);
     }.bind(this));
+
+    var fillable = this._ellipseFillable();
+    var boxes = document.querySelectorAll('input.ellip');
+    for (var i = 0; i < boxes.length; i++) {
+      var box = boxes[i];
+      var group = box.getAttribute('data-ellip-group');
+      var dim = group !== null ? 'group' : 'population';
+      var name = group !== null ? group : box.getAttribute('data-ellip-pop');
+      var can = fillable[dim].has(name);
+      box.disabled = !can;
+      // The box that can draw already carries "95% ellipse for <name>", written
+      // when its row was built; only the dead one has to say more than its name.
+      if (!can) box.title = '95% ellipse for ' + name + BOX_NO_ELLIPSE;
+    }
+
+    var master = document.getElementById('toggleEllipses');
+    if (master) {
+      master.title = ELLIPSE_LAYER_HELP + '\n' + (
+        (fillable.group.size || fillable.population.size)
+          ? 'This page: ' + fillable.group.size + ' of ' + this.p.groups.length
+            + ' groups and ' + fillable.population.size + ' of '
+            + this.p.populations.length + ' populations have a modern-background'
+            + ' spread.  A greyed row draws nothing.'
+          : 'This page: no sample is marked modern background, so no class has a'
+            + ' spread to draw and every row is greyed.  Pass --modern-poplist to'
+            + ' the run to get them.');
+    }
+  };
+
+  /* Which classes the layer can actually produce, per dimension.  Taken from
+     the same build the drawing uses, so a greyed row and a missing ellipse can
+     never disagree about being the same fact; byName rather than members,
+     because a class with fewer than three points is in the latter and draws
+     nothing.  The answer depends only on the data, so it is worked out once. */
+  PCAPlot.prototype._ellipseFillable = function () {
+    if (!this._fillable) {
+      this._fillable = {
+        group: new Set(Object.keys(this._buildClassEllipses('group').byName)),
+        population: new Set(Object.keys(this._buildClassEllipses('population').byName))
+      };
+    }
+    return this._fillable;
   };
 
   /* Frame a set of samples.  One sample has no extent at all: the 6 % padding

@@ -90,6 +90,22 @@ def _function_body(js: str, declaration: str) -> str:
     return _block(js, js.index("{", js.index("function", start)))
 
 
+def _listener_body(declaration: str, nth: int = 0) -> str:
+    """Body of the ``nth`` listener registered with exactly ``declaration``.
+
+    app.js registers three ``pointermove`` handlers — the selection box, the hover
+    and the pan — and they are registered from one method, so their declaration
+    text is word for word identical.  A test that means the pan but reads the first
+    match would assert against the box instead and pass forever; the index is the
+    only way to say which gesture is under test.
+    """
+    js = _js()
+    start = -1
+    for _ in range(nth + 1):
+        start = js.index(declaration, start + 1)
+    return _block(js, js.index("{", js.index("function", start)))
+
+
 class TestTargetShapeInJS:
     """Target shape must be taken from config.target_shape, not hard-coded."""
 
@@ -521,6 +537,7 @@ def _run_view_math(points, width: int, height: int) -> dict:
             _js_method("_frame") + ";",
             _js_method("_sx") + ";",
             _js_method("_sy") + ";",
+            *_js_motion(),
             "var c = new PCAPlot();",
             "c.p = { points: JSON.parse(process.argv[2]) };",
             "c.svg = { clientWidth: Number(process.argv[3]),"
@@ -598,6 +615,40 @@ def _free_function(name: str) -> str:
     return js[start:js.index("{", start)] + _block(js, js.index("{", start))
 
 
+def _js_constant(name: str) -> str:
+    """A module-level ``var NAME = ...;`` line, verbatim from app.js.
+
+    The chi-square factor and the opacities are read out of the page rather than
+    re-typed here, so the numbers a test passes on are the numbers it draws with.
+    """
+    line = re.search(r"^  var " + name + r" = .*;$", _js(), re.M)
+    assert line, f"app.js no longer defines {name}"
+    return line.group(0)
+
+
+def _js_number(name: str) -> float:
+    return float(_js_constant(name).split("=", 1)[1].rstrip(";").strip())
+
+
+def _js_statement(name: str) -> str:
+    """A module-level ``var NAME = ...;`` that may wrap across lines.
+
+    ``_js_constant`` above deliberately pins one-line numbers: a test comparing a
+    constant's text wants the whole statement on one line.  The tooltip sentences
+    are too long for that, and a harness running them needs their text verbatim,
+    so they are read as a statement instead — up to and including the line that
+    ends it.
+    """
+    lines = _js().splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.startswith(f"  var {name} = ")), None)
+    assert start is not None, f"app.js no longer defines {name}"
+    for end in range(start, len(lines)):
+        if lines[end].rstrip().endswith(";"):
+            return "\n".join(lines[start:end + 1])
+    raise AssertionError(f"{name} is never terminated in app.js")
+
+
 def _js_methods(*names: str) -> list[str]:
     return [_js_method(n) + ";" for n in names]
 
@@ -610,6 +661,41 @@ def _js_frame() -> list[str]:
     page's arithmetic.  So the pair is always extracted together.
     """
     return [_js_method("_plotFrame") + ";", _free_function("plotFrameFromSize") + ";"]
+
+
+def _js_motion() -> list[str]:
+    """The travel / flick / edge module, extracted as a set.
+
+    ``_sx``/``_sy`` answer with the view *on screen*, which during a travel is a
+    different object from the ``state.view`` a gesture asked for, and the legend's
+    drag arithmetic now reads the same flick and edge constants the view glide
+    does.  A harness that splices the projections alone therefore dies on
+    ``this._viewNow`` — the same honest signal ``_js_frame`` was built to give for
+    ``plotFrameFromSize``, and the reason the set travels together rather than one
+    method at a time.  It is the whole set rather than a per-harness subset so a
+    test cannot pass against a copy of the arithmetic that has diverged from the
+    page.
+
+    Under node there is no ``requestAnimationFrame``, so ``_startViewTravel``
+    lands the view where it was asked to go and returns.  That is what keeps
+    every number below identical to the pre-spring page: the harness runs the
+    committed view, exactly as a browser with reduced motion does.  It is also
+    why ``_run_travel`` exists — a clock-less harness cannot see a travel that
+    never begins.
+    """
+    return [
+        _js_constant("VIEW_OMEGA"),
+        _js_constant("FLICK_DECELERATION"),
+        _js_constant("FLICK_WINDOW_MS"),
+        _js_constant("RUBBER_RESIST"),
+        _free_function("springStep") + ";",
+        _free_function("prefersReducedMotion") + ";",
+        _free_function("projectTravel") + ";",
+        _free_function("dragVelocity") + ";",
+        _free_function("rubberBand") + ";",
+        _free_function("dragBand") + ";",
+        *_js_methods("_viewNow", "_grabView", "_reduceMotion", "_startViewTravel"),
+    ]
 
 
 # The helpers the merged-cloud path needs, extracted and run under node with a
@@ -626,6 +712,7 @@ _BATCH_HELPERS = [
         "_plotFrame", "_frame", "_sx", "_sy",
         "_buildHitIndex", "_hitTest", "_drawBatchedBackground",
     ),
+    *_js_motion(),
 ]
 
 def _run_batch_math(n: int, colors: int = 3, queries: int = 200) -> dict:
@@ -1981,6 +2068,7 @@ def _zoom_harness(body: str) -> dict:
             _js_method("_invSx") + ";",
             _js_method("_invSy") + ";",
             _js_method("_zoomAbout") + ";",
+            *_js_motion(),
             "var c = new PCAPlot();",
             "c.p = { points: JSON.parse(process.argv[2]) };",
             "c.svg = { clientWidth: 1040, clientHeight: 805 };",
@@ -2080,6 +2168,530 @@ class TestCursorAnchoredZoom:
         # would zoom a different amount per browser.
         wheel = _function_body(_js(), "this.svg.addEventListener('wheel', function (ev)")
         assert "ev.deltaMode === 1 ? 16" in wheel
+
+
+def _run_motion_math(body: str) -> dict:
+    """Run the page's own spring, projection and edge maths under node.
+
+    The splice list is the zoom harness's plus ``_panGlide``: a glide is the other
+    half of a zoom — one keeps the centre and rescales the span, the other keeps
+    the span and moves the centre — and both have to be asked against one view.
+    """
+    harness = "\n".join([
+        "var PCAPlot = function () {};",
+        _js_method("_squareView") + ";",
+        _js_method("_ext") + ";",
+        *_js_frame(),
+        _js_method("_frame") + ";",
+        _js_method("_sx") + ";",
+        _js_method("_sy") + ";",
+        _js_method("_invSx") + ";",
+        _js_method("_invSy") + ";",
+        _js_method("_zoomAbout") + ";",
+        _js_method("_panGlide") + ";",
+        *_js_motion(),
+        "var c = new PCAPlot();",
+        "c.p = { points: JSON.parse(process.argv[2]) };",
+        "c.svg = { clientWidth: 1040, clientHeight: 805 };",
+        "c.state = { view: c._ext() };",
+        body,
+    ])
+    return json.loads(_node(harness, json.dumps(_FLAT_POINTS)))
+
+
+def _run_travel(body: str) -> dict:
+    """Run one real travel under node, with a frame clock the test turns by hand.
+
+    ``_run_motion_math`` has no ``requestAnimationFrame`` on purpose: it checks
+    the arithmetic and the reduced-motion answer.  But a travel that never
+    *starts* passes both, and that is not hypothetical — the first version of
+    ``_startViewTravel`` asked ``_viewNow()`` where it had begun *after* its
+    caller had committed ``state.view``, so ``from`` was the destination, every
+    gesture took the no-op branch, and the spring was dead in a real browser
+    while all of these stayed green.  This harness installs the queue, advances
+    it a fixed 60 Hz, and records the presented view the way ``draw()`` does.
+    """
+    harness = "\n".join([
+        "var PCAPlot = function () {};",
+        _js_method("_squareView") + ";",
+        _js_method("_ext") + ";",
+        *_js_frame(),
+        _js_method("_frame") + ";",
+        _js_method("_sx") + ";",
+        _js_method("_sy") + ";",
+        _js_method("_invSx") + ";",
+        _js_method("_invSy") + ";",
+        _js_method("_zoomAbout") + ";",
+        *_js_motion(),
+        "var c = new PCAPlot();",
+        "c.p = { points: JSON.parse(process.argv[2]) };",
+        "c.svg = { clientWidth: 1040, clientHeight: 805 };",
+        "c.state = { view: c._ext() };",
+        # draw()'s first line and nothing else of draw(): a frame records the view
+        # it shows — as a copy, because the step mutates the live object in place —
+        # and the DOM stays out of a maths harness.  It arrives through the same
+        # coalesced queue the page uses, so a step that asks for a frame does not
+        # paint it at the instant it asks.
+        "c._drawQueued = false;",
+        "c._requestDraw = function () {"
+        "  if (c._drawQueued) return;"
+        "  c._drawQueued = true;"
+        "  requestAnimationFrame(function () { c._drawQueued = false;"
+        "    var s = c._viewNow();"
+        "    c._presented = { minX: s.minX, maxX: s.maxX,"
+        "      minY: s.minY, maxY: s.maxY }; }); };",
+        "c._presented = { minX: c.state.view.minX, maxX: c.state.view.maxX,"
+        " minY: c.state.view.minY, maxY: c.state.view.maxY };",
+        "var queue = [], clock = 0, FRAME_MS = 1000 / 60;",
+        "global.requestAnimationFrame = function (cb) { queue.push(cb); return queue.length; };",
+        "global.cancelAnimationFrame = function (id) {"
+        " if (id >= 1 && id <= queue.length) queue[id - 1] = null; };",
+        # One batch = the callbacks in the order they were registered, and the step
+        # registers its own draw before re-queueing itself, so a batch is
+        # [draw, step]: the frame is painted from the value the *previous* step
+        # reached, and the model then runs one step ahead of the screen.  Recording
+        # the view at the end of the batch — or synchronously inside the step, as a
+        # plain ``c._presented = c._viewNow()`` stub does — makes the record and the
+        # live view agree every frame, which is the one arrangement that cannot see
+        # a grab starting a frame ahead of what the reader is looking at.
+        "c.frames = function (n) { for (var i = 0; i < n; i++) {"
+        " if (!queue.length) return i + 1;"
+        " var due = queue; queue = []; clock += FRAME_MS;"
+        " for (var j = 0; j < due.length; j++) { if (due[j]) due[j](clock); }"
+        " } return n; };",
+        "c.snapshot = function () { var v = c._viewNow();"
+        " return [v.minX, v.maxX, v.minY, v.maxY]; };",
+        "c.committed = function () { var v = c.state.view;"
+        " return [v.minX, v.maxX, v.minY, v.maxY]; };",
+        body,
+    ])
+    return json.loads(_node(harness, json.dumps(_FLAT_POINTS)))
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestInterruptibleMotion:
+    """G94: a gesture that starts a travel can be grabbed, reversed and thrown.
+
+    How the page moves is arithmetic, so the parts that decide it are run here
+    rather than read.  ``_run_motion_math`` lands ``_startViewTravel`` straight
+    on the asked view — no ``requestAnimationFrame`` under node, which is the
+    same answer a reduced-motion reader gets — so every number in those tests is
+    the number that path computes too.  The flights themselves, frame by frame,
+    are what ``_run_travel`` drives.
+    """
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_gesture_that_commits_then_travels_actually_travels(self):
+        out = _run_travel(
+            "var was = c.snapshot();"
+            "var ok = c._zoomAbout(0, 0, 0.5);"
+            "var asked = c.committed();"
+            "var travelling = c._anim !== null;"
+            "var traj = [];"
+            "while (c._anim && traj.length < 400) { c.frames(1); traj.push(c.snapshot()); }"
+            # The step that ended the flight queued its frame before it let go of
+            # the animation, so the landing is not *shown* until that callback runs
+            # — and a travel records where the screen came to rest, not where the
+            # spring stopped.
+            "c.frames(1);"
+            "var rested = [c._anim === null, c._animView === null, c._animVel === null];"
+            "var after = c.snapshot();"
+            # A gesture that asks for a view it already shows is a no-op, and a
+            # no-op must not leave a rate behind for the next one to inherit.
+            "c.state.view = { minX: after[0], maxX: after[1],"
+            " minY: after[2], maxY: after[3] };"
+            "c._animVel = { minX: 7, maxX: 7, minY: 7, maxY: 7 };"
+            "c._startViewTravel();"
+            "var noop = [c._anim === null, c._animView === null, c._animVel === null];"
+            "process.stdout.write(JSON.stringify({ ok: ok, was: was, asked: asked,"
+            " travelling: travelling, traj: traj, rested: rested, after: after,"
+            " noop: noop }));"
+        )
+        assert out["ok"] is True
+        assert out["travelling"] is True, (
+            "the gesture committed a new view and asked for a travel, but no travel "
+            "started — _startViewTravel is reading the destination as its own origin"
+        )
+        assert out["asked"] != out["was"]
+        frames1 = out["traj"][0]
+        for w, a, f in zip(out["was"], out["asked"], frames1):
+            assert (f - w) * (a - w) > 0, "the first frame moved away from the target"
+            assert abs(f - w) < abs(a - w), "the view arrived in one frame: it jumped"
+        for i, (w, a) in enumerate(zip(out["was"], out["asked"])):
+            for f in [t[i] for t in out["traj"]]:
+                assert (f - w) * (a - w) >= 0, "an edge moved backwards mid-flight"
+                assert (a - f) * (a - w) >= 0, "an edge slid past the view it was asked for"
+        assert len(out["traj"]) < 60, (
+            f"the flight took {len(out['traj'])} frames at 60 Hz — the settle the "
+            "stylesheet promises is a third of a second, not a crawl"
+        )
+        assert out["rested"] == [True, True, True]
+        assert out["after"] == out["asked"], "the flight did not land on the asked view"
+        assert out["noop"] == [True, True, True]
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_spring_is_solved_and_never_slides_past_its_target(self):
+        out = _run_motion_math(
+            "var p = 0, v = 0, peak = 0;"
+            "for (var i = 0; i < 400; i++) {"
+            "  var s = springStep(p, v, 1, 1 / 240, VIEW_OMEGA);"
+            "  p = s.value; v = s.vel; if (p > peak) peak = p;"
+            "}"
+            "var one = springStep(0, 0, 1, 1 / 30, VIEW_OMEGA);"
+            "var a = springStep(0, 0, 1, 1 / 60, VIEW_OMEGA);"
+            "var two = springStep(a.value, a.vel, 1, 1 / 60, VIEW_OMEGA);"
+            "var hold = springStep(0.2, 3, 1, 0, VIEW_OMEGA);"
+            "process.stdout.write(JSON.stringify({"
+            "  peak: peak, end: p, endVel: v,"
+            "  gap: one.value - two.value, velGap: one.vel - two.vel,"
+            "  holdValue: hold.value, holdVel: hold.vel"
+            "}));"
+        )
+        assert out["end"] == pytest.approx(1, abs=1e-12), out
+        assert abs(out["endVel"]) < 1e-9
+        # ζ = 1: it arrives, it does not come back the other way.  A view that
+        # overshot would slide past the cluster a reader just framed.
+        assert out["peak"] <= 1 + 1e-12, out["peak"]
+        # Two half-steps must equal one whole step.  This is what fails if the
+        # velocity is the position's rule with a decay bolted onto the whole
+        # expression instead of its derivative — and a frame-rate-dependent spring
+        # settles differently on a 60 Hz laptop and a 120 Hz one.
+        assert abs(out["gap"]) < 1e-12 and abs(out["velGap"]) < 1e-12, out
+        assert out["holdValue"] == pytest.approx(0.2, abs=1e-12)
+        assert out["holdVel"] == pytest.approx(3, abs=1e-12)
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_travel_settles_in_the_time_the_stylesheet_claims(self):
+        out = _run_motion_math(
+            "var p = 0, v = 0, i = 0;"
+            "while (Math.abs(1 - p) > 0.01 && i < 100000) {"
+            "  var s = springStep(p, v, 1, 1 / 240, VIEW_OMEGA);"
+            "  p = s.value; v = s.vel; i++;"
+            "}"
+            "process.stdout.write(JSON.stringify({ ms: i / 240 * 1000 }));"
+        )
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        claimed = re.search(r"--settle:\s*(\d+)ms", css)
+        assert claimed, "styles.css no longer states one settle duration"
+        assert abs(out["ms"] - float(claimed.group(1))) < 20, (
+            f"the view travels for {out['ms']:.0f} ms but the panels arrive in "
+            f"{claimed.group(1)} ms — two rhythms where the page claims one"
+        )
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_grab_adopts_the_shown_view_without_moving_it(self):
+        out = _run_motion_math(
+            "c.state.view = { minX: -1, maxX: 1, minY: -1, maxY: 1 };"
+            "c._anim = { last: 0 };"
+            "c._animView = { minX: -0.5, maxX: 0.7, minY: -0.3, maxY: 0.9 };"
+            "c._animVel = { minX: 0, maxX: 0, minY: 0, maxY: 0 };"
+            "var shown = c._animView, asked = c.state.view;"
+            "var before = c._sx(0);"
+            "var grabbed = c._grabView();"
+            "var after = c._sx(0);"
+            "shown.minX = -99;"
+            "process.stdout.write(JSON.stringify({"
+            "  before: before, after: after,"
+            "  anim: [c._anim === null, c._animView === null, c._animVel === null],"
+            "  adopted: [grabbed.minX, grabbed.maxX, grabbed.minY, grabbed.maxY],"
+            "  notAliased: c.state.view.minX,"
+            "  distinct: asked !== grabbed"
+            "}));"
+        )
+        assert out["after"] == pytest.approx(out["before"], abs=1e-12), (
+            "grabbing a travelling view teleported the cloud to where the last "
+            "gesture was heading instead of keeping the pixels on screen"
+        )
+        assert out["anim"] == [True, True, True]
+        assert out["adopted"] == [-0.5, 0.7, -0.3, 0.9]
+        assert out["notAliased"] == -0.5, "_grabView handed back the animation object"
+        assert out["distinct"]
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_grab_mid_flight_adopts_the_painted_frame(self):
+        """The frame the reader is looking at, not the one the step just reached.
+
+        ``_run_motion_math`` has no clock, so it can only ever show a grab taking
+        ``_animView`` at rest.  This drives four real frames and then grabs, with
+        the batch ordered the way a browser orders it — the draw the previous step
+        queued runs before the step re-queued itself, so the model is always one
+        step ahead of the screen.
+        """
+        out = _run_travel(
+            "var was = c.committed();"
+            "c.state.view = { minX: was[0] + 0.4, maxX: was[1] + 0.4,"
+            " minY: was[2], maxY: was[3] };"
+            "c._startViewTravel();"
+            "c.frames(4);"
+            "var lead = c.snapshot();"
+            "var painted = [c._presented.minX, c._presented.maxX,"
+            "  c._presented.minY, c._presented.maxY];"
+            # Project the painted view through the real _sx by making it the view
+            # the travel is showing — _anim has to stay set, or _viewNow() answers
+            # with the destination and the measurement means nothing.
+            "var v = c._animView;"
+            "c._animView = c._presented;"
+            "var pxShown = c._sx(1);"
+            "c._animView = v;"
+            "var pxLeading = c._sx(1);"
+            "var wasAnimating = c._anim !== null;"
+            "c._grabView();"
+            "var pxAfter = c._sx(1);"
+            "process.stdout.write(JSON.stringify({"
+            "  painted: painted, adopted: c.committed(), lead: lead,"
+            "  gapUnits: lead[0] - painted[0], wasAnimating: wasAnimating,"
+            "  pxShown: pxShown, pxLeading: pxLeading, pxAfter: pxAfter,"
+            "  anim: [c._anim === null, c._animView === null, c._animVel === null],"
+            "  aliased: c._presented === c.state.view"
+            "    || c._presented === c._animView"
+            "}));"
+        )
+        assert out["wasAnimating"] is True, out
+        assert out["gapUnits"] > 1e-4, (
+            f"the model led the screen by only {out['gapUnits']} units — a frame "
+            "clock that advances nothing cannot tell a painted view from a live one"
+        )
+        assert out["adopted"] == pytest.approx(out["painted"], abs=1e-12), out
+        assert abs(out["pxAfter"] - out["pxShown"]) < 1e-9, (
+            "grabbing a travelling view moved the figure by one frame of travel: "
+            "_grabView adopted where the spring has got to, not what is on screen"
+        )
+        assert abs(out["pxLeading"] - out["pxShown"]) > 1, (
+            "the leading view and the painted one project to the same pixel, so "
+            "this test cannot tell them apart"
+        )
+        assert out["anim"] == [True, True, True]
+        assert not out["aliased"], "draw() records the live object instead of a copy"
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_hit_test_answers_against_the_shown_view(self):
+        out = _run_motion_math(
+            "c.state.view = { minX: 0, maxX: 2, minY: 0, maxY: 2 };"
+            "c._anim = { last: 0 };"
+            "c._animView = { minX: -1, maxX: 1, minY: -1, maxY: 1 };"
+            "var f = c._plotFrame();"
+            "process.stdout.write(JSON.stringify({"
+            "  sx0: c._sx(0), sy0: c._sy(0),"
+            "  midX: f.left + (f.right - f.left) / 2,"
+            "  midY: f.top + (f.bottom - f.top) / 2,"
+            "  left: f.left,"
+            "  inv: c._invSx(f.left + (f.right - f.left) / 2)"
+            "}));"
+        )
+        # 0 sits in the middle of the shown view and on the left edge of the asked
+        # one, so the two answers cannot be confused for each other.
+        assert out["sx0"] == pytest.approx(out["midX"], abs=1e-9), out
+        assert out["sy0"] == pytest.approx(out["midY"], abs=1e-9)
+        assert out["inv"] == pytest.approx(0, abs=1e-9)
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_glide_carries_the_span_it_was_given(self):
+        out = _run_motion_math(
+            "var v0 = c.state.view;"
+            "var s = [{ t: 0, x: v0.minX, y: v0.minY },"
+            "           { t: 40, x: v0.minX + 0.008, y: v0.minY - 0.004 }];"
+            "var ok = c._panGlide(s);"
+            "var v = c.state.view;"
+            "process.stdout.write(JSON.stringify({"
+            "  ok: ok,"
+            "  shiftX: v.minX - v0.minX,"
+            "  wantX: projectTravel(0.008 * 1000 / 40, FLICK_DECELERATION),"
+            "  spanWas: v0.maxX - v0.minX, spanNow: v.maxX - v.minX,"
+            "  pxX: c._sx(1) - c._sx(0), pxY: c._sy(0) - c._sy(1)"
+            "}));"
+        )
+        assert out["ok"]
+        assert out["shiftX"] == pytest.approx(out["wantX"], rel=1e-12), out
+        # A pan glides, it never zooms: the projection shifts every edge by the same
+        # amount rather than rescaling, so 1:1 survives the flight.
+        assert out["spanNow"] == pytest.approx(out["spanWas"], abs=1e-12)
+        assert out["pxX"] == pytest.approx(out["pxY"], rel=1e-12)
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_drag_that_already_stopped_hands_over_nothing(self):
+        out = _run_motion_math(
+            "var v0 = c.state.view;"
+            "var before = [v0.minX, v0.maxX, v0.minY, v0.maxY];"
+            "var stale = c._panGlide([{ t: 0, x: v0.minX, y: v0.minY },"
+            "  { t: 400, x: v0.minX + 0.5, y: v0.minY }]);"
+            "var frozen = c._panGlide([{ t: 0, x: v0.minX, y: v0.minY },"
+            "  { t: 40, x: v0.minX, y: v0.minY }]);"
+            "var solo = c._panGlide([{ t: 0, x: v0.minX + 1, y: v0.minY }]);"
+            "var none = c._panGlide([]);"
+            "var v = c.state.view;"
+            "process.stdout.write(JSON.stringify({"
+            "  calls: [stale, frozen, solo, none],"
+            "  unchanged: [v.minX, v.maxX, v.minY, v.maxY].every(function (n, i) {"
+            "    return n === before[i]; })"
+            "}));"
+        )
+        assert out["calls"] == [False, False, False, False], out
+        assert out["unchanged"]
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_flick_projects_the_way_a_scroll_view_does(self):
+        out = _run_motion_math(
+            "process.stdout.write(JSON.stringify({"
+            "  normal: projectTravel(1000, FLICK_DECELERATION),"
+            "  snappy: projectTravel(1000, 0.99),"
+            "  still: projectTravel(0, FLICK_DECELERATION),"
+            "  rate: FLICK_DECELERATION"
+            "}));"
+        )
+        # The exponential-decay form Apple ships, not the textbook v²/2a: at 0.998
+        # a 1,000 unit/s flick travels 499 units.  A snappier constant is a shorter
+        # flight, and the constant is the whole feel — nothing else changes.
+        assert out["rate"] == 0.998
+        assert out["normal"] == pytest.approx(499, abs=0.01), out
+        assert out["snappy"] == pytest.approx(99, abs=0.01)
+        assert out["still"] == 0
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_edge_resists_rather_than_stops(self):
+        out = _run_motion_math(
+            "process.stdout.write(JSON.stringify({"
+            "  inside: dragBand(120, 0, 200),"
+            "  o10: dragBand(210, 0, 200), o20: dragBand(220, 0, 200),"
+            "  o30: dragBand(230, 0, 200), far: dragBand(1200, 0, 200),"
+            "  minus: dragBand(-10, 0, 200), noRoom: dragBand(50, 0, 0),"
+            "  resist: RUBBER_RESIST"
+            "}));"
+        )
+        assert out["inside"] == 120, "inside its host a panel must stay 1:1"
+        assert out["resist"] == 0.55
+        assert 200 < out["o10"] < 210, out
+        assert 200 < out["o20"] < 220 and 200 < out["o30"] < 230
+        assert -200 < out["minus"] < 0
+        # Progressive, not linear: another 10 px of pointer buys a *smaller* 10 px
+        # of panel each time, which is what reads as "there is nothing more here".
+        assert (out["o20"] - out["o10"]) > (out["o30"] - out["o20"]), out
+        assert out["far"] < 200 + 200 / out["resist"], "the bound can be run past"
+        assert out["minus"] == pytest.approx(200 - out["o10"], abs=1e-9)
+        assert out["noRoom"] == 0, "a panel with nowhere to go must not move"
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_the_velocity_history_reads_only_a_recent_window(self):
+        assert _js_number("FLICK_WINDOW_MS") == 90
+        out = _run_motion_math(
+            "process.stdout.write(JSON.stringify({"
+            "  fast: dragVelocity([{ t: 1000, x: 50, y: 0 },"
+            "                        { t: 1050, x: 150, y: -50 }]),"
+            "  stale: dragVelocity([{ t: 0, x: 0, y: 0 }, { t: 100, x: 40, y: 0 }]),"
+            "  solo: dragVelocity([{ t: 0, x: 0, y: 0 }]),"
+            "  none: dragVelocity(null)"
+            "}));"
+        )
+        assert out["fast"] == {"x": pytest.approx(2000), "y": pytest.approx(-1000)}, out
+        assert out["stale"] == {"x": 0, "y": 0}, (
+            "a stale window is the record of a drag that stopped of its own accord; "
+            "projecting from it resurrects a flick the reader already ended"
+        )
+        assert out["solo"] == {"x": 0, "y": 0} and out["none"] == {"x": 0, "y": 0}
+
+    def test_every_view_gesture_can_be_grabbed_mid_flight(self):
+        # A gesture that only wrote state.view would be a script the reader has to
+        # wait out.  Each one hands its target to the travel instead, and the travel
+        # re-reads state.view every frame, so a second scroll bends the first rather
+        # than queueing behind it.
+        for decl in (
+            "PCAPlot.prototype._focus = function",
+            "PCAPlot.prototype._zoomAbout = function",
+            "document.getElementById('resetView').onclick",
+            "this.svg.addEventListener('dblclick', function ()",
+            "this.svg.addEventListener('keydown', function (ev)",
+        ):
+            assert "_startViewTravel()" in _function_body(_js(), decl), decl
+        assert "_startViewTravel()" in _listener_body(
+            "this.svg.addEventListener('pointerup', function (ev)", 0)
+
+    def test_only_the_screen_reads_the_presented_view(self):
+        for name in ("_sx", "_sy", "_invSx", "_invSy", "_ellipsePixelScale",
+                     "_tickPositions", "_updateStatusBar"):
+            assert "this._viewNow()" in _js_method(name), name
+        # The split the whole round rests on: writers still commit the asked-for view
+        # synchronously, so the URL fragment, the analysis context and the export
+        # paths never see a frame that is still in transit.
+        assert "this.state.view" not in _js_method("_sx")
+        assert "state.view = " in _js_method("_zoomAbout")
+        assert "state.view = " in _js_method("_focus")
+        # draw() is what records the presented view; a travel reads that record and
+        # must not ask _viewNow(), because by then the caller has committed the
+        # destination and the two are the same object.
+        assert "var shown = this._viewNow();" in _js_method("draw")
+        assert "this._presented = {" in _js_method("draw")
+        assert "minX: shown.minX, maxX: shown.maxX" in _js_method("draw")
+        assert "this._presented = this._viewNow();" not in _js_method("draw"), (
+            "draw() records the live animation object, so the step that runs after "
+            "it moves the record off the painted frame"
+        )
+        # The grab reads the same record, for the same reason: a position a step
+        # reached but no frame has drawn is a position nobody is looking at.
+        assert "var on = this._presented || this._viewNow();" in _js_method("_grabView")
+        assert "this._presented" in _js_method("_startViewTravel")
+        assert "this._viewNow()" not in _js_method("_startViewTravel")
+
+    def test_a_pan_grabs_on_press_and_glides_on_release(self):
+        press = _listener_body("this.svg.addEventListener('pointerdown', function (ev)", 1)
+        assert "var live = self._grabView();" in press
+        assert "viewStart: { minX: live.minX" in press
+        assert "samples: [{ t: ev.timeStamp" in press
+        move = _listener_body("this.svg.addEventListener('pointermove', function (ev)", 2)
+        release = _listener_body("this.svg.addEventListener('pointerup', function (ev)", 1)
+        assert "var flick = self._panGlide(panState.samples);" in release
+        assert "if (flick) self._requestDraw();" in release
+        assert "hist.push({ t: ev.timeStamp, x: self.state.view.minX" in move
+        # While the finger is down there is nothing to animate towards: the view
+        # tracks it 1:1, and starting a travel per move would fight the pointer.
+        assert "_startViewTravel" not in move
+
+    def test_a_box_drag_freezes_the_pixels_it_measures(self):
+        # Below the 3 px threshold a tap on a moving figure stays a tap and the
+        # travel carries on; above it the box needs frozen pixels, or it selects
+        # whatever happened to slide underneath by the time the pointer comes up.
+        move = _listener_body("this.svg.addEventListener('pointermove', function (ev)", 0)
+        assert "self._grabView()" in move
+        assert "Math.abs(x - drag.x0) > 3 || Math.abs(y - drag.y0) > 3" in move
+
+    def test_the_legend_panel_gets_the_same_physics(self):
+        drag = _free_function("makeDraggable")
+        assert "settle = null" in drag
+        assert "dragBand(start.x + ev.clientX - sx, 0, max.x)" in drag
+        assert "hist.push({ t: ev.timeStamp, x: last.x, y: last.y });" in drag
+        assert "var vel = dragVelocity(hist);" in drag
+        assert "Math.max(0, Math.min(last.x + projectTravel(" in drag
+        assert "prefersReducedMotion()" in drag
+        assert "springStep(s.pos.x, s.vel.x, to.x, dt, VIEW_OMEGA)" in drag
+        # One commit closure, the only writer of the pinned position, called at the
+        # release, on a reduced-motion snap and again at rest: lg= holds where the
+        # panel came to, never a mid-flight value, so the layout stays a position the
+        # next reader can actually reach.
+        assert drag.count("legendUserPos[elm.dataset.group] =") == 1
+        assert drag.count("var commit = function () {") == 1
+        assert drag.count("commit();") == 3
+
+    def test_reduced_motion_is_wired_on_both_sides(self):
+        assert "_reduceMotion()" in _js_method("_panGlide")
+        assert "_reduceMotion()" in _js_method("_startViewTravel")
+        assert "prefers-reduced-motion: reduce" in _free_function("prefersReducedMotion")
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        for query in ("prefers-reduced-motion: reduce",
+                      "prefers-reduced-transparency: reduce",
+                      "prefers-contrast: more"):
+            assert f"@media ({query})" in css, query
+        motion = _block(css, css.index("{", css.index("@media (prefers-reduced-motion")))
+        assert "transform: none" in motion and "animation: none" in motion
+        # Movement drops, colour stays: the 100 ms paint transitions are deliberately
+        # left in, so a switch that flips still visibly flips.
+        assert "transition: none" not in motion
+
+    def test_every_translucent_surface_has_the_webkit_pair(self):
+        # Safari below 18 ignores an unprefixed backdrop-filter, and a chrome strip
+        # that quietly stops blurring is a hierarchy regression nobody can spot in a
+        # stylesheet diff.
+        css = (TEMPLATE_DIR / "styles.css").read_text(encoding="utf-8")
+        plain = re.findall(r"^\s+backdrop-filter:", css, re.M)
+        prefixed = re.findall(r"^\s+-webkit-backdrop-filter:", css, re.M)
+        assert plain and len(plain) == len(prefixed), (len(plain), len(prefixed))
 
 
 class TestPointerDragAndKeyboard:
@@ -2537,40 +3149,6 @@ def _ellipse_payload() -> list[dict]:
     return rows
 
 
-def _js_constant(name: str) -> str:
-    """A module-level ``var NAME = ...;`` line, verbatim from app.js.
-
-    The chi-square factor and the opacities are read out of the page rather than
-    re-typed here, so the numbers a test passes on are the numbers it draws with.
-    """
-    line = re.search(r"^  var " + name + r" = .*;$", _js(), re.M)
-    assert line, f"app.js no longer defines {name}"
-    return line.group(0)
-
-
-def _js_number(name: str) -> float:
-    return float(_js_constant(name).split("=", 1)[1].rstrip(";").strip())
-
-
-def _js_statement(name: str) -> str:
-    """A module-level ``var NAME = ...;`` that may wrap across lines.
-
-    ``_js_constant`` above deliberately pins one-line numbers: a test comparing a
-    constant's text wants the whole statement on one line.  The tooltip sentences
-    are too long for that, and a harness running them needs their text verbatim,
-    so they are read as a statement instead — up to and including the line that
-    ends it.
-    """
-    lines = _js().splitlines()
-    start = next((i for i, line in enumerate(lines)
-                  if line.startswith(f"  var {name} = ")), None)
-    assert start is not None, f"app.js no longer defines {name}"
-    for end in range(start, len(lines)):
-        if lines[end].rstrip().endswith(";"):
-            return "\n".join(lines[start:end + 1])
-    raise AssertionError(f"{name} is never terminated in app.js")
-
-
 def _js_ellipse_ui() -> list[str]:
     """Everything ``_syncEllipseUi`` needs, extracted as a set.
 
@@ -2623,6 +3201,7 @@ def _run_ellipse_math(dim: str = "group", hidden: list | None = None,
             *_js_frame(),
             _js_method("_sx") + ";",
             _js_method("_sy") + ";",
+            *_js_motion(),
             "var drawn = [];",
             "var c = new PCAPlot();",
             "c.p = { points: JSON.parse(process.argv[2]) };",
@@ -3820,6 +4399,7 @@ def _run_focus_math(points: list, pick: int) -> dict:
             _js_method("_squareView") + ";",
             _js_method("_ext") + ";",
             _js_method("_focus") + ";",
+            *_js_motion(),
             "var drawn = 0;",
             "PCAPlot.prototype.draw = function () { drawn++; };",
             "var c = new PCAPlot();",

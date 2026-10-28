@@ -545,6 +545,235 @@
     };
   };
 
+  /* ---------------------------------------------------------------
+     View travel
+     --------------------------------------------------------------- */
+
+  /* The page's one spring constant, in the sense Apple means: ζ = 1, critically
+     damped, so a view never slides past the cluster you framed and comes back —
+     there is nothing in a distance diagram to overshoot *for*.  ω = 19 rad/s puts
+     the 1 % settle near 0.35 s: long enough that the eye reads a travel instead
+     of a jump, short enough that it never sits between you and the next gesture.
+     styles.css states the same figure as --settle so the panel arrivals and this
+     travel visibly share one rhythm rather than each inventing a duration. */
+  var VIEW_OMEGA = 19;
+
+  /* The two numbers the flick and the edge are made of.  0.998 is Apple's normal
+     scroll deceleration; 0.55 is the rubber-band constant shipped in the same
+     sample code.  A release is only a flick if the last FLICK_WINDOW_MS of it are
+     still moving — a drag that was already slowing to a stop hands over nothing. */
+  var FLICK_DECELERATION = 0.998;
+  var FLICK_WINDOW_MS = 90;
+  var RUBBER_RESIST = 0.55;
+
+  /* One exact step of that spring: e(t) = (e0 + (v0 + ω·e0)·t)·e^(−ω·t), solved
+     rather than approximated, so the motion does not depend on the frame rate and
+     a dropped frame cannot make it run away.  The velocity is the derivative of
+     the same expression, B·e^(−ωt) − ω·e(t) — not the position's rule with a
+     decay bolted onto the whole thing, which is a slip that only shows up when
+     two half-steps are compared with one whole one.  The legend settle uses it
+     too, on pixels instead of PC units. */
+  function springStep(pos, vel, target, dt, omega) {
+    var decay = Math.exp(-omega * dt);
+    var b = vel + omega * (pos - target);
+    var err = (pos - target + b * dt) * decay;
+    return { value: target + err, vel: b * decay - omega * err, error: err };
+  }
+
+  /* The one place that decides whether anything travels at all.  CSS has no
+     integrator, so the stylesheet's degradation block and this have to read the
+     same key — or a reader who asked for less motion would still find the figure
+     sliding about under a button that obeyed. */
+  function prefersReducedMotion() {
+    return typeof matchMedia === 'function'
+      && matchMedia('(prefers-reduced-motion: reduce)').matches === true;
+  }
+
+  /* Where a flicked thing would come to rest if its velocity decayed the way a
+     scroll view's does — Apple's own exponential form, not the textbook v²/2a.
+     With rate 0.998 a 1,000 unit/s flick travels 499 units; the same flick at
+     0.99 travels 99, so a snappier constant is a shorter flight and the number
+     is the whole feel. */
+  function projectTravel(velocity, rate) {
+    return (velocity / 1000) * rate / (1 - rate);
+  }
+
+  /* The velocity a short history of positions says a gesture ended with, or zero
+     when there is nothing to hand over: one sample cannot be a rate, and a window
+     that has gone stale is the record of a drag that already stopped of its own
+     accord.  Both a panned view and a dragged panel are measured in their own
+     units, so this works in whatever unit the samples are in. */
+  function dragVelocity(samples) {
+    if (!samples || samples.length < 2) return { x: 0, y: 0 };
+    var a = samples[0], b = samples[samples.length - 1];
+    var ms = b.t - a.t;
+    if (ms <= 0 || ms > FLICK_WINDOW_MS) return { x: 0, y: 0 };
+    return { x: (b.x - a.x) * 1000 / ms, y: (b.y - a.y) * 1000 / ms };
+  }
+
+  /* How far past an edge a dragged thing may be pulled: it follows, but less and
+     less the further it goes, and it can never be taken past the bound.  A hard
+     stop reads as "the page has frozen"; this reads as "there is nothing more
+     here" — and it is the only boundary feedback a legend panel can give, since
+     the layer clips what goes past it. */
+  function rubberBand(overshoot, dimension) {
+    return overshoot * dimension * RUBBER_RESIST
+      / (dimension + RUBBER_RESIST * Math.abs(overshoot));
+  }
+
+  /* The rubber-banded position for one axis: untouched inside the range, and
+     resisting outside it.  dimension 0 means the thing has no room to move at
+     all, and then it does not — the formula answers 0 rather than dividing by
+     nothing. */
+  function dragBand(pos, min, max) {
+    if (pos < min) return min - rubberBand(min - pos, max - min);
+    if (pos > max) return max + rubberBand(pos - max, max - min);
+    return pos;
+  }
+
+  /* The same key the stylesheet's first degradation block reads, asked through
+     the one helper the page has for it — the legend's own settle is not a PCAPlot
+     method and has to answer the same question. */
+  PCAPlot.prototype._reduceMotion = function () {
+    return prefersReducedMotion();
+  };
+
+  /* What the screen is showing, which during a travel is not what was asked for.
+     Every writer still commits state.view synchronously — the URL fragment, the
+     analysis context and the contract tests all read the value a gesture asked
+     for, exactly as before — and only the projections, the tick positions, the
+     ellipse scale and the status bar read this.  That split is what makes a
+     travel interruptible rather than a script that has to finish: the second
+     scroll of a wheel starts from the box you can see, not from the one the
+     first scroll was heading for. */
+  PCAPlot.prototype._viewNow = function () {
+    return (this._anim && this._animView) ? this._animView : this.state.view;
+  };
+
+  /* Adopt the on-screen view as the real one and stop travelling — the way a
+     gesture *grabs* a moving figure instead of snapping it.  A drag measures
+     from state.view, so if a travel were still running while a pointer went
+     down, the first move would teleport the cloud from the pixels the reader saw
+     to the destination the previous gesture had asked for.  It reads _presented
+     rather than _viewNow() because a step that has run but not yet drawn is a
+     position nobody has seen: grabbing it would jump the figure by exactly one
+     frame of travel, which at a fast flick is sixty-odd pixels.  Returns a copy. */
+  PCAPlot.prototype._grabView = function () {
+    var on = this._presented || this._viewNow();
+    this._anim = null;
+    this._animView = null;
+    this._animVel = null;
+    this.state.view = {
+      minX: on.minX, maxX: on.maxX, minY: on.minY, maxY: on.maxY
+    };
+    return this.state.view;
+  };
+
+  /* Begin travelling towards state.view.  Called *after* a gesture has committed
+     its target, and it deliberately draws nothing: the caller already knows how
+     to render, so a method that both started the animation and forced a frame
+     would double the first one — and would hand the node harnesses a DOM to
+     stub.  A travel that is already running is retargeted rather than replaced:
+     _animVel carries over, so reversing mid-flight blends through the velocity
+     instead of meeting a wall. */
+  PCAPlot.prototype._startViewTravel = function () {
+    var to = this.state.view;
+    // Not _viewNow(): the caller has already committed state.view, so that would
+    // answer with the destination.  _presented is the view the last frame showed.
+    var from = this._presented || this.state.view;
+    if (typeof requestAnimationFrame !== 'function' || this._reduceMotion()) {
+      // No frame clock to animate against (a node harness, an old engine), or a
+      // reader who asked for less motion: then the target simply *is* the view.
+      this._anim = null;
+      this._animView = null;
+      this._animVel = null;
+      return;
+    }
+    if (from.minX === to.minX && from.maxX === to.maxX
+      && from.minY === to.minY && from.maxY === to.maxY) {
+      this._anim = null;
+      this._animView = null;
+      // Dropping the velocity here matters as much as the flag: a travel that
+      // turned out to be a no-op must not leave a rate behind for the next
+      // gesture to inherit out of nowhere.
+      this._animVel = null;
+      return;
+    }
+    this._animView = {
+      minX: from.minX, maxX: from.maxX, minY: from.minY, maxY: from.maxY
+    };
+    if (!this._animVel) {
+      this._animVel = { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+    }
+    this._anim = { last: 0 };
+    var self = this;
+    var edges = ['minX', 'maxX', 'minY', 'maxY'];
+    requestAnimationFrame(function step(now) {
+      var a = self._anim, v = self._animView;
+      if (!a || !v) return;
+      // The destination is re-read every frame, not captured: a gesture that
+      // commits again while this runs just changes where the same loop heads.
+      var t = self.state.view;
+      var dt = a.last ? (now - a.last) / 1000 : 1 / 60;
+      a.last = now;
+      if (dt >= 0.2) {
+        // A hidden tab, or a machine that could not give a frame for a fifth of a
+        // second.  Do not replay a travel nobody saw begin: land.
+        self._anim = null;
+        self._animView = null;
+        self._animVel = null;
+        self._requestDraw();
+        return;
+      }
+      var worst = 0;
+      for (var i = 0; i < 4; i++) {
+        var k = edges[i];
+        var s = springStep(v[k], self._animVel[k], t[k], dt, VIEW_OMEGA);
+        v[k] = s.value;
+        self._animVel[k] = s.vel;
+        if (Math.abs(s.error) > worst) worst = Math.abs(s.error);
+      }
+      // A quarter of a pixel at any sane box, measured against the span rather
+      // than in absolute PC units so a zoomed-in view does not crawl forever.
+      if (worst <= Math.abs(t.maxX - t.minX) / 4000) {
+        self._anim = null;
+        self._animView = null;
+        self._animVel = null;
+      }
+      self._requestDraw();
+      if (self._anim) requestAnimationFrame(step);
+    });
+  };
+
+  /* The seam between letting go and the cloud carrying on.  While the pointer is
+     down the view tracks it 1:1; at release the last FLICK_WINDOW_MS of view
+     positions give the hand-off velocity, and the destination is where Apple's
+     decaying-velocity projection says it would come to rest — not wherever the
+     finger happened to stop.  Every edge is shifted by the same amount, so the
+     span is carried over untouched: a pan glides, it never zooms, and the 1:1
+     property is a property of the view rather than of the frame rate.
+     A drag that was already at rest hands over nothing (the window is stale), and
+     so does a reader who asked for less motion — that one lands where the finger
+     left it, exactly as before. */
+  PCAPlot.prototype._panGlide = function (samples) {
+    if (this._reduceMotion()) return false;
+    var vel = dragVelocity(samples);
+    var shiftX = projectTravel(vel.x, FLICK_DECELERATION);
+    var shiftY = projectTravel(vel.y, FLICK_DECELERATION);
+    var v = this._viewNow();
+    // Half a pixel of travel is not worth a frame of it: below that the reader
+    // has stopped, whatever the last two samples say.
+    if (Math.abs(shiftX) + Math.abs(shiftY) < Math.abs(v.maxX - v.minX) / 2000) {
+      return false;
+    }
+    this.state.view = {
+      minX: v.minX + shiftX, maxX: v.maxX + shiftX,
+      minY: v.minY + shiftY, maxY: v.maxY + shiftY
+    };
+    this._startViewTravel();
+    return true;
+  };
+
   /* The rectangle the KDE PNG actually covers: compute_kde_base64() grids over
      the un-padded bounds of every sample, so the overlay has to be placed by
      those numbers.  Using the (padded, and now square) view instead would smear
@@ -611,30 +840,38 @@
     return this._f;
   };
 
+  /* The four projections all read the view that is *on screen*, not the one a
+     gesture asked for: while a travel is in flight they are what makes the frame
+     move, and a hit test or a selection box has to answer against the same pixels
+     the reader is looking at. */
   PCAPlot.prototype._sx = function (x) {
     var f = this._frame();
-    return f.left + (x - this.state.view.minX)
-      / (this.state.view.maxX - this.state.view.minX)
+    var v = this._viewNow();
+    return f.left + (x - v.minX)
+      / (v.maxX - v.minX)
       * (f.right - f.left);
   };
 
   PCAPlot.prototype._sy = function (y) {
     var f = this._frame();
-    return f.bottom - (y - this.state.view.minY)
-      / (this.state.view.maxY - this.state.view.minY)
+    var v = this._viewNow();
+    return f.bottom - (y - v.minY)
+      / (v.maxY - v.minY)
       * (f.bottom - f.top);
   };
 
   PCAPlot.prototype._invSx = function (x) {
     var f = this._frame();
-    return this.state.view.minX + (x - f.left) / (f.right - f.left)
-      * (this.state.view.maxX - this.state.view.minX);
+    var v = this._viewNow();
+    return v.minX + (x - f.left) / (f.right - f.left)
+      * (v.maxX - v.minX);
   };
 
   PCAPlot.prototype._invSy = function (y) {
     var f = this._frame();
-    return this.state.view.maxY - (y - f.top) / (f.bottom - f.top)
-      * (this.state.view.maxY - this.state.view.minY);
+    var v = this._viewNow();
+    return v.maxY - (y - f.top) / (f.bottom - f.top)
+      * (v.maxY - v.minY);
   };
 
   /* ---------------------------------------------------------------
@@ -1090,7 +1327,7 @@
      screen y grows downwards. */
   PCAPlot.prototype._ellipsePixelScale = function () {
     var f = this._frame();
-    var v = this.state.view;
+    var v = this._viewNow();
     return (f.right - f.left) / (v.maxX - v.minX);
   };
 
@@ -1183,6 +1420,23 @@
 
 
   PCAPlot.prototype.draw = function () {
+    // The view this frame puts on screen, recorded before anything is projected.
+    // A gesture that starts a travel cannot ask _viewNow() where it began — by
+    // then it has already committed state.view, so _viewNow() answers with the
+    // destination and the travel finds nothing left to cross.  It reads this
+    // instead, which is why the first wheel of a session travels rather than
+    // jumps.  A page that has not drawn yet has no presented view and a load
+    // therefore falls straight into place, which is right: there was nothing on
+    // screen to move away from.
+    // Copied, not aliased.  _viewNow() answers with the live animation object and
+    // the step mutates it in place, so a reference here would record where the
+    // frame is *going* the moment the step runs after this draw — and a grab that
+    // started from it would begin a frame ahead of the pixels it was meant to
+    // match.  One object per render, next to the frame cache below.
+    var shown = this._viewNow();
+    this._presented = {
+      minX: shown.minX, maxX: shown.maxX, minY: shown.minY, maxY: shown.maxY
+    };
     this._clear();
     // One forced layout per render, not per point (see _frame).
     var f = this._plotFrame();
@@ -1377,7 +1631,7 @@
   };
 
   PCAPlot.prototype._tickPositions = function () {
-    var v = this.state.view;
+    var v = this._viewNow();
     return { xs: this._ticks(v.minX, v.maxX), ys: this._ticks(v.minY, v.maxY) };
   };
 
@@ -2051,8 +2305,16 @@
      from the parent also means a drop is clamped to the area that shows it, so
      a panel cannot be dragged into the part of the layer overflow:hidden clips. */
   function makeDraggable(elm) {
+    /* This panel's own return flight.  One slot per panel, because makeDraggable
+       is called per panel: two panels settling at once are two gestures that
+       happen to look alike, and neither may cancel the other. */
+    var settle = null;
     elm.onpointerdown = function (e) {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      // Drop the flight, keep the pixels: `start` is read from the live style
+      // below, so a panel grabbed on its way home continues from where the reader
+      // sees it rather than jumping to where it was headed.
+      settle = null;
       var host = elm.parentNode;
       var start = {
         x: parseFloat(elm.style.left) || 0,
@@ -2063,17 +2325,26 @@
         y: Math.max(0, dragLimitY(host) - scaledPanelHeight(elm))
       };
       var sx = e.clientX, sy = e.clientY;
+      var last = { x: start.x, y: start.y };
+      var hist = [{ t: e.timeStamp, x: start.x, y: start.y }];
       e.preventDefault();
       e.stopPropagation();
       try { elm.setPointerCapture(e.pointerId); } catch (err) { /* no capture */ }
       var move = function (ev) {
-        elm.style.left = Math.max(0, Math.min(start.x + ev.clientX - sx, max.x)) + 'px';
-        elm.style.top = Math.max(0, Math.min(start.y + ev.clientY - sy, max.y)) + 'px';
+        /* Inside its host the panel is under the cursor, 1:1, exactly as it was.
+           Past an edge it still follows, but less and less — the layer clips what
+           goes there, so the resistance is the only way the boundary can say it is
+           a boundary rather than a wall the panel ran into. */
+        last = {
+          x: dragBand(start.x + ev.clientX - sx, 0, max.x),
+          y: dragBand(start.y + ev.clientY - sy, 0, max.y)
+        };
+        elm.style.left = last.x + 'px';
+        elm.style.top = last.y + 'px';
+        hist.push({ t: ev.timeStamp, x: last.x, y: last.y });
+        while (hist.length > 2 && ev.timeStamp - hist[0].t > FLICK_WINDOW_MS) hist.shift();
       };
-      var up = function () {
-        elm.removeEventListener('pointermove', move);
-        elm.removeEventListener('pointerup', up);
-        elm.removeEventListener('pointercancel', up);
+      var commit = function () {
         // Recorded in the layer's coordinates even for a panel that lives in the
         // scrolling pane, so lg= means the same thing it did before the pane and
         // a link survives being read at a different scroll position.
@@ -2082,6 +2353,56 @@
           left: at.x + 'px', top: at.y + 'px'
         };
         if (window.plot) window.plot._scheduleHashWrite();
+      };
+      var up = function () {
+        elm.removeEventListener('pointermove', move);
+        elm.removeEventListener('pointerup', up);
+        elm.removeEventListener('pointercancel', up);
+        commit();
+        var vel = dragVelocity(hist);
+        /* Where it belongs: as far along as the flick would carry it, then clamped
+           home.  Clamped *after* the projection, so a hard throw at the edge is
+           answered by the edge instead of by a longer flight — a position that
+           goes into the URL fragment has to be one the next reader can reach.
+           pointercancel lands here too, which is the point: a gesture the system
+           took back must not leave a panel parked outside its host. */
+        var to = {
+          x: Math.max(0, Math.min(last.x + projectTravel(vel.x, FLICK_DECELERATION), max.x)),
+          y: Math.max(0, Math.min(last.y + projectTravel(vel.y, FLICK_DECELERATION), max.y))
+        };
+        if (to.x === last.x && to.y === last.y) return;
+        if (prefersReducedMotion()) {
+          elm.style.left = to.x + 'px';
+          elm.style.top = to.y + 'px';
+          commit();
+          return;
+        }
+        /* Critically damped, on purpose: a panel that bounced past its host and
+           back would be showing the reader a position it cannot be left in. */
+        settle = { pos: last, vel: vel, to: to, at: 0 };
+        requestAnimationFrame(function step(now) {
+          var s = settle;
+          if (!s) return;
+          if (!elm.parentNode) { settle = null; return; }
+          var dt = s.at ? (now - s.at) / 1000 : 1 / 60;
+          s.at = now;
+          if (dt >= 0.2) dt = 1 / 60;   // a hidden tab: no flight to resume
+          var nx = springStep(s.pos.x, s.vel.x, to.x, dt, VIEW_OMEGA);
+          var ny = springStep(s.pos.y, s.vel.y, to.y, dt, VIEW_OMEGA);
+          s.pos = { x: nx.value, y: ny.value };
+          s.vel = { x: nx.vel, y: ny.vel };
+          elm.style.left = s.pos.x + 'px';
+          elm.style.top = s.pos.y + 'px';
+          if (Math.abs(nx.error) < 0.5 && Math.abs(ny.error) < 0.5
+            && Math.abs(s.vel.x) < 20 && Math.abs(s.vel.y) < 20) {
+            settle = null;
+            elm.style.left = to.x + 'px';
+            elm.style.top = to.y + 'px';
+            commit();   // the asset holds the resting place, not the release
+            return;
+          }
+          requestAnimationFrame(step);
+        });
       };
       elm.addEventListener('pointermove', move);
       elm.addEventListener('pointerup', up);
@@ -2984,6 +3305,7 @@
       minX: cx - span / 2, maxX: cx + span / 2,
       minY: cy - span / 2, maxY: cy + span / 2
     });
+    this._startViewTravel();
     this.draw();
   };
 
@@ -2995,7 +3317,12 @@
      what stops a long scroll from collapsing the span onto one sample (which
      looked like an empty plot) or flying out to a speck. */
   PCAPlot.prototype._zoomAbout = function (dataX, dataY, factor) {
-    var v = this.state.view;
+    // The anchor maths work from the view *on screen*, not the one a previous
+    // gesture asked for.  Wheeling while the plot is still travelling then
+    // re-targets from where the reader's cursor actually is — the current value
+    // and current velocity carry into the new destination instead of being cut
+    // off against it.
+    var v = this._viewNow();
     var g = this._ext();
     var globalSpan = g.maxX - g.minX;
     var span = (v.maxX - v.minX) * factor;
@@ -3008,6 +3335,7 @@
       minY: dataY - (dataY - v.minY) * k,
       maxY: dataY + (v.maxY - dataY) * k
     };
+    this._startViewTravel();
     return true;
   };
 
@@ -3069,6 +3397,7 @@
       self.svg.style.cursor = '';
       document.getElementById('searchBox').value = '';
       document.getElementById('searchMsg').textContent = '';
+      self._startViewTravel();
       self.draw();
     });
 
@@ -3470,6 +3799,7 @@
       } else if (ev.key === '0') {
         ev.preventDefault();
         self.state.view = self._ext();
+        self._startViewTravel();
         self.draw();
       }
     });
@@ -3520,6 +3850,14 @@
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
       var y = ev.clientY - r.top;
+      // A drag becomes a real gesture at the threshold, so that is where a
+      // travel is handed over rather than at pointerdown: a tap on a moving
+      // figure stays a tap on the figure and the zoom keeps going, while a box
+      // being drawn needs frozen pixels — otherwise it would select whatever
+      // happened to slide underneath when the pointer came up.
+      if (self._anim && (Math.abs(x - drag.x0) > 3 || Math.abs(y - drag.y0) > 3)) {
+        self._grabView();
+      }
       if (self.state.zoomMode) {
         // Draw the box the zoom can actually deliver: the view stays 1:1, so a
         // rectangle drag would show a frame that is not the one that lands.
@@ -3567,6 +3905,7 @@
             minY: zy1 - dy * 0.06, maxY: zy2 + dy * 0.06
           });
           self.state.selected.clear();
+          self._startViewTravel();
           self.draw();
         } else {
           self._updateStatusBar();
@@ -3622,6 +3961,7 @@
     this.svg.addEventListener('dblclick', function () {
       self.state.view = self._ext();
       self.state.selected.clear();
+      self._startViewTravel();
       self.draw();
     });
 
@@ -3654,11 +3994,19 @@
       ev.stopImmediatePropagation();
       try { self.svg.setPointerCapture(ev.pointerId); } catch (e) { /* older engines */ }
       var r = self.svg.getBoundingClientRect();
+      // Grab the view the reader *sees* — a pan interrupts a travel in flight.
+      // The two objects below must stay distinct: the move handler writes
+      // state.view in place, and viewStart has to remain the span it began from.
+      var live = self._grabView();
       panState = {
         pointerId: ev.pointerId,
         startX: ev.clientX - r.left,
         startY: ev.clientY - r.top,
-        viewStart: { minX: self.state.view.minX, maxX: self.state.view.maxX, minY: self.state.view.minY, maxY: self.state.view.maxY }
+        viewStart: { minX: live.minX, maxX: live.maxX, minY: live.minY, maxY: live.maxY },
+        // Recent history of where the *view* went, not where the cursor is: at
+        // release this is the velocity the cloud inherits.  In view units, so the
+        // glide comes out the same size however far the plot is zoomed in.
+        samples: [{ t: ev.timeStamp, x: live.minX, y: live.minY }]
       };
       self.svg.style.cursor = 'grabbing';
     }, true); // capture phase so it fires first
@@ -3678,14 +4026,20 @@
       self.state.view.maxX = panState.viewStart.maxX - dx * rx;
       self.state.view.minY = panState.viewStart.minY + dy * ry;
       self.state.view.maxY = panState.viewStart.maxY + dy * ry;
+      // The history the release reads: keep the window, never the whole drag.
+      var hist = panState.samples;
+      hist.push({ t: ev.timeStamp, x: self.state.view.minX, y: self.state.view.minY });
+      while (hist.length > 2 && ev.timeStamp - hist[0].t > FLICK_WINDOW_MS) hist.shift();
       self._requestDraw();
     });
     this.svg.addEventListener('pointerup', function (ev) {
       if (!panState) return;
       try { self.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already gone */ }
+      var flick = self._panGlide(panState.samples);
       panState = null;
       if (self._spaceDown) self.svg.style.cursor = 'grab';
       else if (!self.state.zoomMode) self.svg.style.cursor = '';
+      if (flick) self._requestDraw();
     });
     this.svg.addEventListener('pointercancel', function () {
       if (!panState) return;
@@ -3701,7 +4055,10 @@
   PCAPlot.prototype._updateStatusBar = function () {
     var total = this.p.points.length;
     var sel = this.state.selected.size;
-    var v = this.state.view;
+    // The on-screen view, so the px-per-unit number is the one a reader could
+    // verify with a ruler on the frame they are looking at — including while the
+    // frame is still moving, when the asked-for span is not the drawn one.
+    var v = this._viewNow();
     var el = document.getElementById('statusBar');
     if (!el) return;
     // The global view is cached, so this is one lookup, not a full scan of the

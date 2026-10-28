@@ -1,5 +1,29 @@
 /* smartpca_viz — interactive PCA plot styles */
-/* Modern, clean design with improved visual hierarchy */
+/* Surfaces are layered as materials (see the tokens below): the page is the
+   ground, the sidebar and the status bar are translucent chrome floating over
+   it, and the figure itself stays on solid white because a light translucent
+   surface stacked on a light translucent surface is how legibility dies. */
+
+/* Tokens, so a value is stated once and every rule that needs it agrees.  The
+   shadow scale is by surface area, not by importance: Apple's "bigger things
+   read as thicker" — a sidebar that overlaps nothing but is huge gets more blur
+   and a deeper shadow than a chip that is small and transient. */
+:root {
+  --ink: #1b2838;
+  --ink-2: #576c7e;
+  --hairline: rgba(27, 40, 56, .12);
+  --chrome: rgba(255, 255, 255, .72);
+  --chrome-edge: rgba(255, 255, 255, .68); /* light catching the top edge */
+  --lift-sm: 0 1px 2px rgba(16, 24, 40, .10);
+  --lift-md: 0 4px 14px rgba(16, 24, 40, .12);
+  --lift-lg: 0 12px 32px rgba(16, 24, 40, .16);
+  /* The page's one settle time: how long the view spring in app.js takes to be
+     within 1 % of where it was told to go.  It is a *spring*, so it has no
+     duration of its own — this number is the consequence of VIEW_OMEGA (≈19
+     rad/s, critically damped), stated here so the CSS arrivals and the view
+     travel visibly share one rhythm rather than each picking a value. */
+  --settle: 350ms;
+}
 
 * {
   box-sizing: border-box;
@@ -9,10 +33,17 @@ body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
     Helvetica, Arial, sans-serif;
-  color: #1b2838;
-  background: #e8ecf0;
+  color: var(--ink);
+  background: linear-gradient(180deg, #eef1f4 0%, #e8ecf0 40%, #e2e7ec 100%)
+    fixed;
   font-size: 13px;
   line-height: 1.5;
+  /* Numbers that change — the status bar's px-per-unit, the slider readouts,
+     the coordinate rows in a tooltip — used to jitter horizontally as the
+     digits swapped, which reads as instability in a figure that is anything but.
+     Tabular figures cost nothing and stop that. */
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
 }
 
 main {
@@ -26,12 +57,20 @@ main {
 /* ── Sidebar ── */
 
 aside {
-  background: #ffffff;
-  border: 1px solid #d0d7de;
-  border-radius: 10px;
+  /* Translucent chrome.  It sits over a flat gradient and never over another
+     translucent layer, so the composite stays predictable: --chrome over the
+     darkest page tone is still ~#f6f8fa, and .muted measures 5.3:1 against
+     that, not the 5.6:1 the test can see against #ffffff. */
+  background: var(--chrome);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--hairline);
+  border-top-color: var(--chrome-edge);
+  border-radius: 14px;
   padding: 0;
   overflow-y: auto;
-  box-shadow: 0 1px 3px rgba(0,0,0,.06);
+  overscroll-behavior: contain;
+  box-shadow: var(--lift-lg);
 }
 
 aside > * {
@@ -43,27 +82,33 @@ aside > * {
 aside::before {
   content: '';
   display: block;
-  height: 4px;
+  height: 3px;
   background: linear-gradient(90deg, #4477aa, #66ccee, #228833);
-  border-radius: 10px 10px 0 0;
+  border-radius: 14px 14px 0 0;
   margin-bottom: 10px;
 }
 
+/* Tracking is size-specific, never one value for all sizes: the title is the
+   largest text on the page so it tightens, the section labels are 11 px and
+   uppercase so they open out. */
 h1 {
   font-size: 16px;
   margin: 0 14px 10px;
-  color: #1b2838;
+  color: var(--ink);
   font-weight: 700;
-  letter-spacing: -0.01em;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  font-optical-sizing: auto;
+  text-wrap: balance;
 }
 
 h2 {
   font-size: 11px;
-  margin: 14px 14px 6px;
-  color: #576c7e;
+  margin: 16px 14px 6px;
+  color: var(--ink-2);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  font-weight: 700;
+  letter-spacing: 0.06em;
+  font-weight: 600;
 }
 
 /* ── Buttons & inputs ── */
@@ -78,20 +123,42 @@ button {
   padding: 5px 10px;
   border: 1px solid #c9d1d9;
   background: #f6f8fa;
-  border-radius: 6px;
+  border-radius: 7px;
   cursor: pointer;
-  color: #1b2838;
+  color: var(--ink);
   font-size: 12px;
-  transition: background .12s, border-color .12s, box-shadow .12s;
+  /* The transition is deliberately only on paint and transform: a button never
+     needs to animate a size or a position, and those two are the properties the
+     compositor can change without asking the layout what it thinks. */
+  transition: background 100ms ease-out, border-color 100ms ease-out,
+    box-shadow 100ms ease-out, transform 100ms ease-out;
+  /* Motion is imminent only while the pointer is already here, so the compositor
+     hint lives on :hover — reserving a layer for all thirty-odd controls at once
+     would buy nothing and cost memory. */
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
 }
 
 button:hover {
   background: #eef1f5;
   border-color: #b0b8c1;
+  will-change: transform;
 }
 
+/* Feedback on press-down, not on release — waiting for the click is the moment
+   the feeling of directness falls off a cliff.  The scale is small on purpose:
+   at 0.97 a control reads as yielding, at 0.9 it reads as a toy. */
 button:active {
-  background: #e2e6ec;
+  background: #dfe5ec;
+  transform: scale(0.97);
+  transition-duration: 40ms;
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid #145aa0;
+  outline-offset: 1px;
 }
 
 /* Toggle buttons carry their own on/off state — see setToggleState() in
@@ -113,7 +180,10 @@ button.toggle::before {
   background: #c3ccd5;
   margin-right: 6px;
   vertical-align: middle;
-  transition: background .12s;
+  /* Same duration and curve as the button's own paint transition, so the dot
+     and the surface it sits on finish changing in the same frame — a lag between
+     the two is exactly what makes a switch look like it misfired. */
+  transition: background 100ms ease-out;
 }
 
 button.toggle.on {
@@ -121,10 +191,12 @@ button.toggle.on {
   border-color: #7ba3ce;
   color: #14406e;
   font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .8);
 }
 
 button.toggle.on::before {
   background: #2f6fad;
+  box-shadow: 0 0 0 3px rgba(47, 111, 173, .16);
 }
 
 /* Two-per-row grid for the layer switches: seven buttons in one wrapping row
@@ -139,9 +211,15 @@ button.toggle.on::before {
 .toggles button {
   margin: 0;
   text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* Was nowrap + ellipsis, which put the longest label in this row — "Modern as
+     background" — on screen as "Modern as backgrou…": two columns of a 300 px
+     sidebar give about 133 px each, and the label needs 150.  A switch whose
+     word is cut off is not simple, it is just short; let it take a second line.
+     The grid stretches every button in a row to the tallest, so the block stays
+     even when only one of the two wraps. */
+  min-width: 0;
+  white-space: normal;
+  line-height: 1.2;
 }
 
 .row {
@@ -159,10 +237,15 @@ button.toggle.on::before {
   max-height: 150px;
   overflow-y: auto;
   border: 1px solid #e1e7ed;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 4px 6px;
   margin: 0 14px 8px;
+  /* An inset well, not a card: this is content sitting *inside* the chrome, and
+     #fafbfc is the ground the contrast test measures .muted against — change it
+     and that number changes too. */
   background: #fafbfc;
+  box-shadow: inset 0 1px 2px rgba(16, 24, 40, .06);
+  scrollbar-width: thin;
 }
 
 .item {
@@ -176,12 +259,24 @@ button.toggle.on::before {
 
 .item span:last-child {
   cursor: pointer;
-  padding: 0 2px;
-  border-radius: 3px;
+  /* 2 px vertical, 3 px horizontal of padding paid for by a negative left
+     margin: the click target and the highlight grow, the name itself does not
+     move a pixel.  A 19 px line was thin to aim at, and it is the control that
+     isolates a whole class. */
+  padding: 2px 3px;
+  margin-left: -3px;
+  border-radius: 5px;
+  transition: background 100ms ease-out, box-shadow 100ms ease-out;
 }
 
 .item span:last-child:hover {
   background: #e8ecf0;
+}
+
+/* Paint, not scale: a word that shrinks under the finger reads as a rendering
+   glitch, whereas the row darkening reads as "this is what I pressed". */
+.item span:last-child:active {
+  background: #dbe4ec;
 }
 
 /* The name that is currently isolating a group has to look switched-on: without
@@ -257,23 +352,80 @@ button.toggle.on::before {
   margin: 4px 14px;
 }
 
+/* The slider used to be a 4 px strip: the visible track was also the entire hit
+   area, so grabbing the thumb meant aiming at four pixels.  The element is now
+   the touch target and the track is drawn inside it, the way a native control
+   does it — the 4 px line you could measure before is still 4 px tall. */
 .scaleControl input {
   width: 100%;
-  height: 4px;
+  height: 22px;
   -webkit-appearance: none;
   appearance: none;
+  background: transparent;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.scaleControl input::-webkit-slider-runnable-track {
+  height: 4px;
   background: #d0d7de;
   border-radius: 2px;
-  outline: none;
+  transition: background 100ms ease-out;
+}
+
+.scaleControl input:hover::-webkit-slider-runnable-track {
+  background: #c2ccd6;
 }
 
 .scaleControl input::-webkit-slider-thumb {
   -webkit-appearance: none;
   width: 14px;
   height: 14px;
+  /* -5 = (track 4 - thumb 14) / 2: the thumb is positioned from the track box,
+     so it needs lifting to sit on the middle of a 4 px line. */
+  margin-top: -5px;
   border-radius: 50%;
   background: #4477aa;
-  cursor: pointer;
+  cursor: grab;
+  border: 2px solid white;
+  box-shadow: 0 1px 3px rgba(0,0,0,.2);
+  transition: transform 100ms ease-out, box-shadow 100ms ease-out;
+}
+
+.scaleControl input:hover::-webkit-slider-thumb {
+  transform: scale(1.14);
+}
+
+/* Held: the ring is the "I own this value now" state, and it appears on
+   pointer-down rather than on the first move. */
+.scaleControl input:active {
+  cursor: grabbing;
+}
+
+.scaleControl input:active::-webkit-slider-thumb {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 6px rgba(68, 119, 170, .18), 0 1px 3px rgba(0,0,0,.2);
+}
+
+.scaleControl input:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px rgba(20, 90, 160, .35);
+}
+
+/* Not decoration: the element's own background used to *be* the track, and it is
+   transparent now, so a Gecko slider would render a thumb over nothing.  Same
+   geometry as the webkit rules above; not measured in a real Firefox, so the
+   parity is by construction, not by observation (see the P line). */
+.scaleControl input::-moz-range-track {
+  height: 4px;
+  background: #d0d7de;
+  border-radius: 2px;
+}
+
+.scaleControl input::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #4477aa;
   border: 2px solid white;
   box-shadow: 0 1px 3px rgba(0,0,0,.2);
 }
@@ -281,7 +433,7 @@ button.toggle.on::before {
 .scaleControl select {
   padding: 3px 5px;
   border: 1px solid #c9d1d9;
-  border-radius: 5px;
+  border-radius: 6px;
   background: white;
 }
 
@@ -304,17 +456,21 @@ button.toggle.on::before {
 
 section {
   background: white;
-  border: 1px solid #d0d7de;
-  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 14px;
   position: relative;
   overflow: hidden;
-  box-shadow: 0 1px 3px rgba(0,0,0,.06);
+  box-shadow: var(--lift-lg);
   display: grid;
   grid-template-rows: 1fr auto;
   /* One screenful, and nothing more: the legend used to ask for extra height
      through --legend-extra-height when its panels no longer fit the bands, which
      made a 1,983 px page in a 1,059 px window at 33 groups.  The overflow goes
-     into .legendPane below the plot and scrolls there. */
+     into .legendPane below the plot and scrolls there.
+     The geometry above this line — main's 300 px column, its gap and padding, and
+     this min-height — is what _layoutSizeFromSvg reads back out of svg.clientWidth
+     and feeds into every exported figure, so it is deliberately still in px and
+     deliberately not on a rem scale. */
   min-height: calc(100vh - 24px);
 }
 
@@ -330,16 +486,35 @@ section {
 .tooltip {
   position: absolute;
   pointer-events: none;
-  background: #16202a;
+  /* A dark, heavy material: a small transient overlay that has to read over a
+     busy point cloud without asking the cloud to move out of the way.  No
+     backdrop-filter here on purpose — at .92 alpha there is nothing left to see
+     through, and a blur that re-reads the whole figure on every hover-outcome is
+     a cost paid on the path where the page has to feel fastest. */
+  background: rgba(22, 32, 42, .92);
+  /* Light catching the top edge, the one thing that separates a floating sheet
+     from a rectangle painted on the page. */
+  border-top: 1px solid rgba(255, 255, 255, .16);
   color: #f0f2f5;
   padding: 8px 10px;
-  border-radius: 7px;
+  border-radius: 9px;
   font-size: 12px;
   display: none;
   z-index: 10;
   max-width: 300px;
   line-height: 1.55;
-  box-shadow: 0 4px 12px rgba(0,0,0,.25);
+  box-shadow: var(--lift-lg);
+  /* The sample it describes is at the box's top-left corner, so it grows away
+     from there and never towards the cursor. */
+  transform-origin: left top;
+  /* Only the arrival is animated.  left/top are still written one-for-one with
+     the pointer, so nothing about tracking the cursor gains a frame of lag. */
+  animation: tipIn 160ms cubic-bezier(.2, .8, .3, 1) both;
+}
+
+@keyframes tipIn {
+  from { opacity: 0; transform: scale(.94) translateY(-3px); }
+  to { opacity: 1; transform: none; }
 }
 
 /* Tooltip internals: the sample id is the headline, everything else is a
@@ -394,10 +569,11 @@ section {
   overflow-y: auto;
   white-space: pre;
   border: 1px solid #e1e7ed;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 6px 8px;
   margin: 0 14px 8px;
   background: #f8f9fa;
+  box-shadow: inset 0 1px 2px rgba(16, 24, 40, .06);
   font-family: "SF Mono", "Cascadia Code", "Consolas", monospace;
 }
 
@@ -406,7 +582,11 @@ section {
 .muted {
   /* Measured against the aside's #ffffff this was 4.65:1 — over the 4.5:1 line
      for body text by a hair, on the smallest text on the page. Darkened to
-     5.55:1 (5.36:1 where it falls on a #fafbfc list); still reads as secondary. */
+     5.55:1 (5.36:1 where it falls on a #fafbfc list); still reads as secondary.
+     Corrected 2026-10-28: the aside is no longer #ffffff but --chrome over the
+     page gradient, whose composite is ~#f7f9fa, so the real figure on that text
+     is ~5.3:1 — still clear of the line, still not the number the contract test
+     can see, because the test can only read the two hex values it knows. */
   color: #5c6a77;
   font-size: 11px;
   line-height: 1.5;
@@ -430,7 +610,16 @@ section {
    hazard the old comment recorded — a transparent legend over a drifting point
    cloud — is now handled by placement, not by paint: the bands pack above,
    below and to the right of the plot frame.  Dragging a panel onto the data is
-   the case that loses readability; see P99. */
+   the case that loses readability; see P99.
+   touch-action is the one thing that was actually broken rather than merely
+   plain: makeDraggable starts a pointer capture and then writes left/top, but
+   the browser decides whether a touch becomes a pan *before* that handler can
+   cancel it, and canceling pointerdown does not cancel a gesture that
+   touch-action allowed.  So on a touch device a panel could not be dragged at
+   all — the page scrolled or the pane scrolled and the drag got a
+   pointercancel.  Declaring none here is what hands the gesture to the panel.
+   The price: a touch that lands on a panel is no longer a scroll, so inside
+   .legendPane the gaps between panels are the only place left to flick. */
 .legendPanel {
   position: absolute;
   padding: 6px 10px;
@@ -439,6 +628,7 @@ section {
   cursor: move;
   font-size: 11px;
   pointer-events: auto;
+  touch-action: none;
 }
 
 /* The strip below the tick labels is where the legend's overflow goes: panels
@@ -577,12 +767,13 @@ textarea {
   font-size: 12px;
   padding: 5px 7px;
   border: 1px solid #c9d1d9;
-  border-radius: 6px;
+  border-radius: 7px;
   background: #fff;
-  color: #1b2838;
+  color: var(--ink);
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
+  transition: border-color 100ms ease-out, box-shadow 100ms ease-out;
 }
 
 .ailog {
@@ -590,8 +781,9 @@ textarea {
   max-height: 260px;
   overflow-y: auto;
   border: 1px solid #e1e7ed;
-  border-radius: 6px;
+  border-radius: 8px;
   background: #fafbfc;
+  box-shadow: inset 0 1px 2px rgba(16, 24, 40, .06);
   padding: 4px 6px;
 }
 
@@ -604,11 +796,21 @@ textarea {
   line-height: 1.45;
   padding: 4px 6px;
   margin: 2px 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: #fff;
   border: 1px solid #eaeef2;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  /* A reply can take seconds to arrive and gives no other warning.  Rising in
+     from the side the question came in on says "this is the answer to that"
+     without adding a word, and it runs once per message: the element is appended
+     and never reused, so nothing re-animates while the text streams in. */
+  animation: msgIn var(--settle) cubic-bezier(.2, .8, .3, 1) both;
+}
+
+@keyframes msgIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
 }
 
 .aimsg b {
@@ -644,6 +846,9 @@ textarea {
   /* The readouts are white-space:nowrap and the window can be narrower than
      their combined width; clip instead of giving the page a scrollbar. */
   overflow: hidden;
+  /* .82 and not lighter: the bar sits over the bottom of the figure, where a
+     reader's last scroll wheel went, and #c8d0d8 at .72 alpha over white is
+     4.33:1 — under the line for 11 px text.  At .82 the composite is 6.2:1. */
   background: rgba(22,32,42,.82);
   color: #c8d0d8;
   font-size: 11px;
@@ -651,8 +856,14 @@ textarea {
   align-items: center;
   padding: 0 16px;
   gap: 20px;
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  /* The heaviest material on the page after the sidebar: it is the full width of
+     the figure, so it earns the deep blur as well as the dark tint. */
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  /* Light catching the edge the figure scrolls under — the bar floats, and this
+     is what says so without a divider line. */
+  border-top: 1px solid rgba(255, 255, 255, .22);
+  box-shadow: 0 -4px 16px rgba(16, 24, 40, .18);
   z-index: 4;
   pointer-events: none;
   user-select: none;
@@ -684,40 +895,171 @@ textarea {
 #searchBox {
   padding: 4px 8px;
   border: 1px solid #c9d1d9;
-  border-radius: 6px;
+  border-radius: 7px;
   background: white;
   width: 180px;
+  transition: border-color 100ms ease-out, box-shadow 100ms ease-out;
 }
 
+/* The field draws its own ring, so it is the one control that wants :focus
+   rather than :focus-visible — it is the destination of the keyboard anyway, and
+   the previous 15 %-alpha halo was too faint to see on a bright screen. */
 #searchBox:focus {
   outline: none;
   border-color: #4477aa;
-  box-shadow: 0 0 0 2px rgba(68,119,170,.15);
+  box-shadow: 0 0 0 3px rgba(68, 119, 170, .32);
 }
 
 /* ── Scrollbar styling ── */
 
+/* All five scrollers on the page at one width.  The legend pane is in the list
+   because it was the odd one out — a default-width bar there both looked like a
+   different application and took 10 px more off clientWidth than the layout
+   gives it anywhere else, which is width the panels are packed with. */
 aside::-webkit-scrollbar,
 .list::-webkit-scrollbar,
-#selected::-webkit-scrollbar {
+#selected::-webkit-scrollbar,
+.ailog::-webkit-scrollbar,
+.legendPane::-webkit-scrollbar {
   width: 5px;
 }
 
 aside::-webkit-scrollbar-track,
 .list::-webkit-scrollbar-track,
-#selected::-webkit-scrollbar-track {
+#selected::-webkit-scrollbar-track,
+.ailog::-webkit-scrollbar-track,
+.legendPane::-webkit-scrollbar-track {
   background: transparent;
 }
 
 aside::-webkit-scrollbar-thumb,
 .list::-webkit-scrollbar-thumb,
-#selected::-webkit-scrollbar-thumb {
+#selected::-webkit-scrollbar-thumb,
+.ailog::-webkit-scrollbar-thumb,
+.legendPane::-webkit-scrollbar-thumb {
   background: #c9d1d9;
   border-radius: 3px;
 }
 
 aside::-webkit-scrollbar-thumb:hover,
 .list::-webkit-scrollbar-thumb:hover,
-#selected::-webkit-scrollbar-thumb:hover {
+#selected::-webkit-scrollbar-thumb:hover,
+.ailog::-webkit-scrollbar-thumb:hover,
+.legendPane::-webkit-scrollbar-thumb:hover {
   background: #a8b1bb;
+}
+
+/* ── Degradation ── */
+
+/* Three independent signals, kept in three independent blocks: a machine that
+   asks for less motion has said nothing about translucency, and answering all
+   three with one blunt "flat and grey" is how these keys get ignored in
+   practice.  Each block has to stand on its own. */
+
+@media (prefers-reduced-motion: reduce) {
+  /* Only what travels.  The 100 ms paint transitions stay on purpose: a switch
+     changing colour is comprehension, not motion, and the guidance is to drop
+     the movement and keep the colour.  Nothing here removes the tooltip's
+     position updates — those were never animated; they are the cursor. */
+  button:active {
+    transform: none;
+  }
+
+  .scaleControl input:hover::-webkit-slider-thumb,
+  .scaleControl input:active::-webkit-slider-thumb {
+    transform: none;
+  }
+
+  /* `both` fill would otherwise leave the arrival's start state stuck on a
+     reduced-motion page that never got to animate. */
+  .tooltip,
+  .aimsg {
+    animation: none;
+    transform: none;
+  }
+
+  /* The view spring reads this same key and lands on the target with no travel
+     — see prefersReducedMotion() in app.js, which is the one place that decides
+     it, so the CSS and the JS cannot disagree about who is moving. */
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  /* Frost the translucent chrome to solid.  This is also the case where the
+     contrast arithmetic in the .muted note becomes literally true again: on a
+     solid #ffffff aside the figure the test can read is the figure on screen. */
+  aside {
+    background: #ffffff;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .status-bar {
+    background: #16202a;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .tooltip {
+    background: #16202a;
+  }
+}
+
+@media (prefers-contrast: more) {
+  /* Near-solid grounds, a defined edge everywhere a shadow was doing the
+     separating, and heavier focus rings.  Done by retuning the tokens where
+     there are tokens to retune, so the rules above do not have to be repeated. */
+  :root {
+    --hairline: #3c4a57;
+    --chrome: #ffffff;
+    --chrome-edge: #ffffff;
+    --lift-sm: none;
+    --lift-md: none;
+    --lift-lg: none;
+  }
+
+  aside,
+  section {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  button,
+  .scaleControl select,
+  .scaleControl.aiField input,
+  #searchBox,
+  textarea,
+  .list,
+  #selected,
+  .ailog,
+  .aimsg {
+    border-color: #3c4a57;
+  }
+
+  .status-bar {
+    background: #0d141b;
+    color: #eef2f6;
+  }
+
+  .tooltip {
+    background: #0d141b;
+    border-top-color: rgba(255, 255, 255, .5);
+  }
+
+  .muted,
+  .note,
+  h2 {
+    color: #26313b;
+  }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  #plot:focus-visible {
+    outline-width: 3px;
+  }
+
+  #searchBox:focus {
+    outline: 2px solid #145aa0;
+    outline-offset: 1px;
+  }
 }

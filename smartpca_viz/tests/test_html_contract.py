@@ -360,7 +360,10 @@ class TestInteractionContract:
         assert int(limit.group(1)) >= 1000, (
             f"{limit.group(1)} would merge the demo-sized cloud and change its look"
         )
-        branch = js[js.index("if (bg.length >= BACKGROUND_BATCH_LIMIT)"):][:520]
+        # G112: the gate counts the full visible cloud (bgTotal), not the
+        # non-isolated remainder — isolating a class must not drop the rest
+        # under the threshold and explode it back into per-point nodes.
+        branch = js[js.index("if (bgTotal >= BACKGROUND_BATCH_LIMIT)"):][:520]
         assert "_drawBatchedBackground" in branch
         assert "self._hit = null" in branch, (
             "below the threshold no index may be consulted, or a stale one would "
@@ -4942,3 +4945,392 @@ class TestMotionLoopOwnership:
         """)
         assert out["finite"] is True, "Infinity - Infinity is NaN, not 1e-9"
         assert out["span"] > 0
+
+
+# ---------------------------------------------------------------------------
+# G112: legend-click isolate — the selected class keeps full opacity, gains a
+# dark ring and moves to a topmost clipped layer; everyone else keeps the 0.12
+# dim.  The page's own draw() and _drawPlotOnCanvas run under node against a
+# recording DOM and a recording 2D context, so the claims are about what the
+# page actually paints, not about substrings of its source.
+# ---------------------------------------------------------------------------
+
+_ISOLATE_DOM = """
+function makeNode(tag, attrs) {
+  return {
+    tag: tag, attrs: attrs || {}, children: [], textContent: '', parent: null,
+    setAttribute: function (k, v) { this.attrs[k] = v; },
+    appendChild: function (c) {
+      c.parent = this; this.children.push(c); return c;
+    },
+    insertBefore: function (n, ref) {
+      var i = ref ? this.children.indexOf(ref) : this.children.length;
+      if (i < 0) i = this.children.length;
+      n.parent = this; this.children.splice(i, 0, n); return n;
+    },
+    removeChild: function (c) {
+      var i = this.children.indexOf(c);
+      if (i >= 0) this.children.splice(i, 1);
+      c.parent = null; return c;
+    },
+    get firstChild() { return this.children[0] || null; },
+    get lastChild() { return this.children[this.children.length - 1] || null; },
+    get nextSibling() {
+      if (!this.parent) return null;
+      var i = this.parent.children.indexOf(this);
+      return this.parent.children[i + 1] || null;
+    }
+  };
+}
+"""
+
+# A recording 2D context.  save/restore really stack the paint state, because
+# the ring's full-opacity claim is exactly about what globalAlpha is when the
+# stroke lands — a no-op restore would measure the previous marker's alpha.
+_ISOLATE_CTX = """
+var strokes = [];
+var ctxStack = [];
+var CTX_KEYS = ['strokeStyle', 'fillStyle', 'lineWidth', 'globalAlpha'];
+var ctx = {
+  strokeStyle: '', fillStyle: '', lineWidth: 1, globalAlpha: 1,
+  font: '', textAlign: '', textBaseline: '', lineJoin: '',
+  save: function () {
+    var self = this;
+    ctxStack.push(CTX_KEYS.map(function (k) { return self[k]; }));
+  },
+  restore: function () {
+    var s = ctxStack.pop(), self = this;
+    if (s) CTX_KEYS.forEach(function (k, i) { self[k] = s[i]; });
+  },
+  beginPath: function () {}, closePath: function () {}, clip: function () {},
+  rect: function () {}, arc: function () {}, moveTo: function () {},
+  lineTo: function () {}, fill: function () {}, fillText: function () {},
+  strokeText: function () {}, strokeRect: function () {},
+  translate: function () {}, rotate: function () {},
+  setLineDash: function () {}, drawImage: function () {},
+  stroke: function () {
+    strokes.push({ s: this.strokeStyle, w: this.lineWidth,
+      a: this.globalAlpha, f: this.fillStyle });
+  }
+};
+"""
+
+_ISOLATE_HELPERS = [
+    "var PCAPlot = function () {};",
+    "var MUTED_STRENGTH = 0.42;",
+    _free_function("mutedColor") + ";",
+    _free_function("circleSubpath") + ";",
+    _free_function("starPoints") + ";",
+    _free_function("drawCanvasMarker") + ";",
+    _free_function("plotFrameFromSize") + ";",
+    _js_constant("BACKGROUND_BATCH_LIMIT"),
+    *_js_methods(
+        "_color", "_alpha", "_dim", "_highlighted", "_visible",
+        "_pointRadius", "_targetRadius", "_shapeForPoint", "_marker",
+        "_plotFrame", "_frame", "_sx", "_sy", "_clear",
+        "_buildHitIndex", "_hitTest", "_drawBatchedBackground",
+        "draw", "_drawPlotOnCanvas",
+    ),
+    *_js_motion(),
+]
+
+_ISOLATE_SUMMARY = """
+function kidDesc(ch) {
+  return { tag: ch.tag, fill: ch.attrs.fill, stroke: ch.attrs.stroke,
+    sw: ch.attrs['stroke-width'], op: ch.attrs.opacity, r: ch.attrs.r };
+}
+function isRing(k) {
+  return k && k.fill === 'none' && k.stroke === '#1b252e'
+    && k.sw === 2 && k.op === 1;
+}
+function summarize() {
+  var clipped = c.svg.children.filter(function (n) {
+    return n.attrs['clip-path'];
+  });
+  var layer = clipped[0], hlLayer = clipped[1] || null;
+  var baseIds = [], hlIds = [], hlRingOk = 0;
+  var hlMarkSample = [], baseMarkSample = [];
+  binds.forEach(function (b) {
+    var inHl = hlLayer && hlLayer.children.indexOf(b.node) >= 0;
+    (inHl ? hlIds : baseIds).push(b.id);
+    var kids = b.node.children.map(kidDesc);
+    if (inHl) {
+      if (kids.length === 2 && isRing(kids[1])) hlRingOk++;
+      if (hlMarkSample.length < 8) hlMarkSample.push({ id: b.id, kids: kids });
+    } else if (baseMarkSample.length < 8) {
+      baseMarkSample.push({ id: b.id, kids: kids });
+    }
+  });
+  var batchSub = 0;
+  layer.children.forEach(function (n) {
+    if (n.tag === 'path' && n.attrs.d) {
+      batchSub += (n.attrs.d.match(/M/g) || []).length;
+    }
+  });
+  var hitCount = null;
+  if (c._hit) {
+    hitCount = 0;
+    Object.keys(c._hit.map).forEach(function (k) {
+      hitCount += c._hit.map[k].length;
+    });
+  }
+  return {
+    layerIndex: c.svg.children.indexOf(layer),
+    hlIndex: hlLayer ? c.svg.children.indexOf(hlLayer) : -1,
+    nextAfterHl: hlLayer
+      ? (c.svg.children[c.svg.children.indexOf(hlLayer) + 1] || {}).tag
+      : null,
+    baseIds: baseIds, hlIds: hlIds, hlRingOk: hlRingOk,
+    hlMarkSample: hlMarkSample, baseMarkSample: baseMarkSample,
+    batchSub: batchSub, hitCount: hitCount,
+    selCircles: layer.children.filter(function (n) {
+      return n.tag === 'circle' && n.attrs['stroke-dasharray'];
+    }).length
+  };
+}
+function canvasSummary() {
+  strokes = [];
+  c._drawPlotOnCanvas(ctx);
+  function ring(s) { return s.s === '#1b252e' && s.w === 2 && s.a === 1; }
+  var rings = strokes.filter(ring);
+  // The isolated class is drawn last, each point as base marker then ring,
+  // so the tail of 2*rings strokes must alternate non-ring / ring and hold
+  // every ring — nothing that is not part of the isolate may come after it.
+  var tail = strokes.slice(strokes.length - 2 * rings.length);
+  return {
+    strokes: strokes.length, rings: rings.length,
+    hlTail: rings.length > 0
+      && tail.filter(ring).length === rings.length
+      && tail.every(function (s, i) {
+        return i % 2 === 1 ? ring(s) : !ring(s);
+      })
+  };
+}
+"""
+
+
+def _isolate_points() -> list[dict]:
+    """A tiny cloud with every marker family the ring has to dress.
+
+    Group A: circle / square / cross foreground, one star target, two bg.
+    Group B: triangle / x foreground, two bg.  Populations split A into A1/A2
+    so a population isolate is a strict subset of a group isolate.
+    """
+    rows = [
+        # id, group, pop, PC1, PC2, symbol, target, bg
+        ("S1", "A", "A1", -0.30, 0.10, "circle", False, False),
+        ("S2", "A", "A1", -0.10, 0.25, "square", False, False),
+        ("S3", "A", "A2", 0.05, -0.20, "cross", False, False),
+        ("T1", "A", "A1", 0.20, 0.30, "star", True, False),
+        ("B1", "A", "A1", -0.35, -0.30, "circle", False, True),
+        ("B2", "A", "A2", 0.30, -0.35, "circle", False, True),
+        ("S4", "B", "B1", 0.35, 0.15, "triangle", False, False),
+        ("S5", "B", "B1", -0.20, -0.05, "x", False, False),
+        ("B3", "B", "B1", 0.10, 0.05, "circle", False, True),
+        ("B4", "B", "B1", -0.05, -0.35, "circle", False, True),
+    ]
+    colors = {"A": "#E4572E", "B": "#2E86AB"}
+    return [
+        {
+            "sample_id": sid, "group": g, "population": pop,
+            "PC1": x, "PC2": y, "symbol": sym,
+            "is_target": tgt, "is_modern_background": bg,
+            "group_color": colors[g], "population_color": colors[g],
+            "target_label": sid if tgt else "",
+        }
+        for sid, g, pop, x, y, sym, tgt, bg in rows
+    ]
+
+
+def _run_isolate(
+    highlight_group: str | None = None,
+    highlight_pop: str | None = None,
+    batch: bool = False,
+    clear_after: bool = False,
+) -> dict:
+    """Draw the page under node with an isolate set, and report what it painted.
+
+    batch=True generates a 3600-sample background cloud inside the harness
+    (argv would blow the command-line limit), the size where the cloud merges
+    into paths — the isolate must pull its points out of the merge.
+    """
+    points_js = (
+        [
+            "var pts = [];",
+            "for (var i = 0; i < 3600; i++) {",
+            "  var g = i % 3;",
+            "  pts.push({ sample_id: 'C' + i, group: 'G' + g,"
+            " population: 'P' + g, PC1: (i % 60) / 60 * 0.8 - 0.4,"
+            " PC2: Math.floor(i / 60) / 60 * 0.8 - 0.4,"
+            " symbol: 'circle', is_target: false, is_modern_background: true,"
+            " group_color: ['#E4572E', '#2E86AB', '#3BA55D'][g],"
+            " population_color: ['#E4572E', '#2E86AB', '#3BA55D'][g],"
+            " target_label: '' });",
+            "}",
+            "pts.push({ sample_id: 'F1', group: 'G0', population: 'P0',"
+            " PC1: 0, PC2: 0, symbol: 'square', is_target: false,"
+            " is_modern_background: false, group_color: '#E4572E',"
+            " population_color: '#E4572E', target_label: '' });",
+        ]
+        if batch
+        else ["var pts = " + json.dumps(_isolate_points()) + ";"]
+    )
+    harness = "\n".join(
+        _ISOLATE_HELPERS
+        + [_ISOLATE_DOM, _ISOLATE_CTX, _ISOLATE_SUMMARY]
+        + points_js
+        + [
+            "var c = new PCAPlot();",
+            "c.p = { points: pts, kdeImage: null, xLabel: 'PC1', yLabel: 'PC2',"
+            " config: { point_size: 5, target_size_multiplier: 1.8,"
+            " modern_background_size_multiplier: 1,"
+            " modern_background_alpha: 0.35, target_color: '#FFD400',"
+            " target_outline_color: '#FF0000' } };",
+            "c.svg = makeNode('svg');",
+            "c.svg.clientWidth = 1040; c.svg.clientHeight = 805;",
+            "c.state = { view: { minX: -0.6, maxX: 0.6, minY: -0.6, maxY: 0.6 },"
+            " pointScale: 1, targetScale: 1, colorBy: 'group',"
+            " modernBackground: true, hiddenGroups: new Set(),"
+            " hiddenPops: new Set(), highlightGroup: "
+            + json.dumps(highlight_group) + ", highlightPop: "
+            + json.dumps(highlight_pop) + ","
+            " selected: new Set([0]), showTargetLabels: true,"
+            " showDensity: false };",
+            "c._el = makeNode;",
+            "var binds = [];",
+            "c._bindTooltip = function (node, p) {"
+            " binds.push({ node: node, id: p.sample_id }); };",
+            # Decoration that is pinned by its own tests elsewhere; here it
+            # would only add DOM noise between the markers under test.
+            "c._drawTicks = function () {};",
+            "c._drawClassEllipses = function () {};",
+            "c._drawPopulationCentroidLabels = function () {};",
+            "c._drawPointLabelSvg = function () {};",
+            "c._drawLegend = function () {};",
+            "c._applyHighlightClasses = function () {};",
+            "c._updateSelected = function () {};",
+            "c._scheduleHashWrite = function () {};",
+            "c._tickPositions = function () { return { xs: [], ys: [] }; };",
+            "c._drawClassEllipsesOnCanvas = function () {};",
+            "c._drawPopulationCentroidLabelsOnCanvas = function () {};",
+            "c._drawPointLabelCanvas = function () {};",
+            "c.draw();",
+            "var out = { screen: summarize(), canvas: canvasSummary() };",
+        ]
+        + (
+            [
+                "c.state.highlightGroup = null; c.state.highlightPop = null;",
+                "binds = [];",
+                "c.draw();",
+                "out.cleared = { screen: summarize(), canvas: canvasSummary() };",
+            ]
+            if clear_after
+            else []
+        )
+        + ["process.stdout.write(JSON.stringify(out));"]
+    )
+    fd = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False)
+    fd.write(harness)
+    fd.close()
+    try:
+        proc = subprocess.run(
+            [NODE, fd.name],  # type: ignore[list-item]
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+    finally:
+        Path(fd.name).unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_isolate_rings_the_selected_class_and_lifts_it_above_every_point():
+    out = _run_isolate(highlight_group="A")["screen"]
+    assert sorted(out["hlIds"]) == ["B1", "B2", "S1", "S2", "S3", "T1"]
+    assert sorted(out["baseIds"]) == ["B3", "B4", "S4", "S5"]
+    # One ring per highlighted marker, dark and thick at full opacity.
+    assert out["hlRingOk"] == 6, out
+    # The highlight layer sits directly above the data layer (so above the
+    # selection rings too) and below the plot border.
+    assert out["hlIndex"] == out["layerIndex"] + 1, out
+    assert out["nextAfterHl"] == "rect", out
+    assert out["selCircles"] == 1, "the selection ring stays in the data layer"
+    by_id = {m["id"]: m["kids"] for m in out["hlMarkSample"]}
+    # Filled shapes keep their own fill and hairline under the ring.
+    assert by_id["S1"][0]["op"] == 0.92 and by_id["S1"][0]["stroke"] == "#ffffff"
+    assert by_id["B1"][0]["op"] == 0.35, "a bg point keeps its own alpha"
+    assert by_id["T1"][0]["stroke"] == "#FF0000", "target keeps its red outline"
+    assert by_id["T1"][0]["sw"] == 1.4
+    # A line symbol has no fill to outline: its ring is a circle of r + 2.
+    assert by_id["S3"][1]["tag"] == "circle"
+    assert by_id["S3"][1]["r"] == pytest.approx(5 + 2)
+    # Everyone else keeps the isolate dim.
+    assert all(m["kids"][0]["op"] == 0.12 for m in out["baseMarkSample"])
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_without_an_isolate_the_picture_is_exactly_the_old_one():
+    out = _run_isolate()
+    screen = out["screen"]
+    assert screen["hlIndex"] == -1, "no highlight, no extra layer"
+    assert len(screen["baseIds"]) == 10 and screen["hlIds"] == []
+    assert all(len(m["kids"]) == 1 for m in screen["baseMarkSample"])
+    by_id = {m["id"]: m["kids"][0] for m in screen["baseMarkSample"]}
+    assert by_id["S1"]["stroke"] == "#ffffff" and by_id["S1"]["sw"] == 0.6
+    assert by_id["S1"]["op"] == 0.92
+    assert by_id["B1"]["sw"] == 0.4 and by_id["B1"]["op"] == 0.35
+    assert out["canvas"]["rings"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_a_population_isolate_rings_only_that_population():
+    out = _run_isolate(highlight_pop="A2")["screen"]
+    assert sorted(out["hlIds"]) == ["B2", "S3"]
+    assert out["hlRingOk"] == 2
+    assert len(out["baseIds"]) == 8
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_clearing_the_isolate_puts_every_point_back_in_the_base_layer():
+    out = _run_isolate(highlight_group="A", clear_after=True)
+    assert out["screen"]["hlRingOk"] == 6
+    cleared = out["cleared"]["screen"]
+    assert cleared["hlIndex"] == -1
+    assert len(cleared["baseIds"]) == 10 and cleared["hlIds"] == []
+    assert all(len(m["kids"]) == 1 for m in cleared["baseMarkSample"])
+    assert all(m["kids"][0]["op"] != 0.12 for m in cleared["baseMarkSample"])
+    assert out["cleared"]["canvas"]["rings"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_merged_cloud_hands_isolated_points_to_the_top_layer():
+    iso = _run_isolate(highlight_group="G1", batch=True)["screen"]
+    # 3600 bg samples, a third of them isolated: the merge keeps 2400 subpaths
+    # and the hit index 2400 samples; the 1200 isolated ones become real
+    # ringed markers above the cloud.
+    assert iso["batchSub"] == 2400, iso["batchSub"]
+    assert iso["hitCount"] == 2400, iso["hitCount"]
+    assert len(iso["hlIds"]) == 1200
+    assert iso["hlRingOk"] == 1200
+    assert iso["baseIds"] == ["F1"], "only the foreground stays in the base"
+    plain = _run_isolate(batch=True)["screen"]
+    assert plain["batchSub"] == 3600 and plain["hitCount"] == 3600
+    assert plain["hlIndex"] == -1
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_png_export_draws_the_rings_last_and_at_full_opacity():
+    out = _run_isolate(highlight_group="A")["canvas"]
+    # Six highlighted points, six rings — including the cross, whose ring is
+    # an explicit arc — drawn as the final base+ring pairs inside the clip.
+    assert out["rings"] == 6, out
+    assert out["hlTail"] is True, out
+
+
+def test_the_3d_view_still_only_follows_the_dim_this_round():
+    """Scope pin (his ruling: 2D only, 3D gets a P line, not code)."""
+    js = (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
+    assert "return plot._dim(p) ? DIM_ALPHA : plot._alpha(p);" in js
+    assert "_highlighted" not in js

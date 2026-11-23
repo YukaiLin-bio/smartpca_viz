@@ -938,6 +938,14 @@
     return false;
   };
 
+  /* The other half of isolate: the class the reader clicked.  _dim says who
+     fades; this says who gets the ring and the topmost layer. */
+  PCAPlot.prototype._highlighted = function (p) {
+    if (this.state.highlightGroup) return p.group === this.state.highlightGroup;
+    if (this.state.highlightPop) return p.population === this.state.highlightPop;
+    return false;
+  };
+
   PCAPlot.prototype._clear = function () {
     while (this.svg.firstChild) this.svg.removeChild(this.svg.firstChild);
   };
@@ -963,6 +971,56 @@
     var a = this._dim(p) ? 0.12 : this._alpha(p);
     var g = this._el('g', {});
     var shape = this._shapeForPoint(p);
+    var self = this;
+    function shapeEl() {
+      if (shape === 'square') {
+        return self._el('rect', {
+          x: x - r, y: y - r, width: 2 * r, height: 2 * r
+        });
+      }
+      if (shape === 'triangle') {
+        return self._el('polygon', {
+          points: x + ',' + (y - r) + ' ' + (x - r) + ',' + (y + r)
+            + ' ' + (x + r) + ',' + (y + r)
+        });
+      }
+      if (shape === 'diamond') {
+        return self._el('polygon', {
+          points: x + ',' + (y - r) + ' ' + (x - r) + ',' + y + ' '
+            + x + ',' + (y + r) + ' ' + (x + r) + ',' + y
+        });
+      }
+      if (shape === 'star') {
+        return self._el('polygon', {
+          points: starPoints(x, y, r * 1.35, r * 0.55)
+        });
+      }
+      if (shape === 'pentagon' || shape === 'hexagon') {
+        // The legend helpers draw these; the plot used to fall through to the
+        // circle branch, so a population's legend symbol and its points disagreed.
+        var n = shape === 'pentagon' ? 5 : 6;
+        var polyPts = [];
+        for (var i = 0; i < n; i++) {
+          var ang = -Math.PI / 2 + i * 2 * Math.PI / n;
+          polyPts.push((x + Math.cos(ang) * r * 1.15) + ','
+            + (y + Math.sin(ang) * r * 1.15));
+        }
+        return self._el('polygon', { points: polyPts.join(' ') });
+      }
+      if (shape === 'cross') {
+        return self._el('path', {
+          d: 'M' + x + ',' + (y - r) + 'L' + x + ',' + (y + r)
+            + 'M' + (x - r) + ',' + y + 'L' + (x + r) + ',' + y
+        });
+      }
+      if (shape === 'x') {
+        return self._el('path', {
+          d: 'M' + (x - r) + ',' + (y - r) + 'L' + (x + r) + ',' + (y + r)
+            + 'M' + (x + r) + ',' + (y - r) + 'L' + (x - r) + ',' + (y + r)
+        });
+      }
+      return self._el('circle', { cx: x, cy: y, r: r });
+    }
     var attrs = {
       fill: c,
       // Filled shapes get a white hairline rather than an outline in their own
@@ -976,63 +1034,28 @@
         : (p.is_modern_background ? 0.4 : 0.6),
       opacity: a
     };
-    if (shape === 'square') {
-      g.appendChild(this._el('rect', {
-        x: x - r, y: y - r, width: 2 * r, height: 2 * r
-      }));
-      // Apply attrs to the child element
-      for (var k in attrs) g.lastChild.setAttribute(k, attrs[k]);
-    } else if (shape === 'triangle') {
-      var tri = this._el('polygon', {
-        points: x + ',' + (y - r) + ' ' + (x - r) + ',' + (y + r)
-          + ' ' + (x + r) + ',' + (y + r)
-      });
-      for (var k in attrs) tri.setAttribute(k, attrs[k]);
-      g.appendChild(tri);
-    } else if (shape === 'diamond') {
-      var dia = this._el('polygon', {
-        points: x + ',' + (y - r) + ' ' + (x - r) + ',' + y + ' '
-          + x + ',' + (y + r) + ' ' + (x + r) + ',' + y
-      });
-      for (var k in attrs) dia.setAttribute(k, attrs[k]);
-      g.appendChild(dia);
-    } else if (shape === 'star') {
-      var star = this._el('polygon', {
-        points: starPoints(x, y, r * 1.35, r * 0.55)
-      });
-      for (var k in attrs) star.setAttribute(k, attrs[k]);
-      g.appendChild(star);
-    } else if (shape === 'pentagon' || shape === 'hexagon') {
-      // The legend helpers draw these; the plot used to fall through to the
-      // circle branch, so a population's legend symbol and its points disagreed.
-      var n = shape === 'pentagon' ? 5 : 6;
-      var polyPts = [];
-      for (var i = 0; i < n; i++) {
-        var ang = -Math.PI / 2 + i * 2 * Math.PI / n;
-        polyPts.push((x + Math.cos(ang) * r * 1.15) + ','
-          + (y + Math.sin(ang) * r * 1.15));
-      }
-      var poly = this._el('polygon', { points: polyPts.join(' ') });
-      for (var k in attrs) poly.setAttribute(k, attrs[k]);
-      g.appendChild(poly);
-    } else if (shape === 'cross') {
-      var path = this._el('path', {
-        d: 'M' + x + ',' + (y - r) + 'L' + x + ',' + (y + r)
-          + 'M' + (x - r) + ',' + y + 'L' + (x + r) + ',' + y,
-        fill: 'none', stroke: c, 'stroke-width': 0.7, opacity: a
-      });
-      g.appendChild(path);
-    } else if (shape === 'x') {
-      var xpath = this._el('path', {
-        d: 'M' + (x - r) + ',' + (y - r) + 'L' + (x + r) + ',' + (y + r)
-          + 'M' + (x + r) + ',' + (y - r) + 'L' + (x - r) + ',' + (y + r),
-        fill: 'none', stroke: c, 'stroke-width': 0.7, opacity: a
-      });
-      g.appendChild(xpath);
+    var el = shapeEl();
+    if (shape === 'cross' || shape === 'x') {
+      el.setAttribute('fill', 'none');
+      el.setAttribute('stroke', c);
+      el.setAttribute('stroke-width', 0.7);
+      el.setAttribute('opacity', a);
     } else {
-      var circ = this._el('circle', { cx: x, cy: y, r: r });
-      for (var k in attrs) circ.setAttribute(k, attrs[k]);
-      g.appendChild(circ);
+      for (var k in attrs) el.setAttribute(k, attrs[k]);
+    }
+    g.appendChild(el);
+    if (this._highlighted(p)) {
+      // The isolate ring is a second outline at full opacity: at a background
+      // point's own 0.35 alpha a dark stroke would read as one more faint
+      // hairline. Line symbols have no fill to outline, so they get a circle.
+      var ring = (shape === 'cross' || shape === 'x')
+        ? this._el('circle', { cx: x, cy: y, r: r + 2 })
+        : shapeEl();
+      ring.setAttribute('fill', 'none');
+      ring.setAttribute('stroke', '#1b252e');
+      ring.setAttribute('stroke-width', 2);
+      ring.setAttribute('opacity', 1);
+      g.appendChild(ring);
     }
     return g;
   };
@@ -1546,15 +1569,26 @@
 
     var self = this;
 
+    // The isolated class is collected here and drawn once, above everything
+    // else, at the end. The base passes skip its points: painting a 0.35-alpha
+    // fill twice would darken the very class the reader asked to see.
+    var hlPts = [];
+
     // Layer 1: Modern background as points (not per-sample text)
     if (this.state.modernBackground) {
       var bg = [];
+      var bgTotal = 0;
       this.p.points.forEach(function (p) {
         if (!p.is_modern_background || p.is_target) return;
         if (!self._visible(p)) return;
+        bgTotal++;
+        if (self._highlighted(p)) { hlPts.push(p); return; }
         bg.push(p);
       });
-      if (bg.length >= BACKGROUND_BATCH_LIMIT) {
+      // The merge decision stays on the full cloud size: isolating a class
+      // must not push the remaining cloud under the limit and explode it
+      // back into thousands of per-point nodes.
+      if (bgTotal >= BACKGROUND_BATCH_LIMIT) {
         // One path per colour plus a grid the pointer can query — see
         // _drawBatchedBackground for what the merge costs and what it buys.
         self._drawBatchedBackground(layer, bg);
@@ -1583,9 +1617,13 @@
       var x = self._sx(+p.PC1);
       var y = self._sy(+p.PC2);
       var r = self._pointRadius(p);
-      var m = self._marker(p, x, y, r);
-      self._bindTooltip(m, p);
-      layer.appendChild(m);
+      if (self._highlighted(p)) {
+        hlPts.push(p);
+      } else {
+        var m = self._marker(p, x, y, r);
+        self._bindTooltip(m, p);
+        layer.appendChild(m);
+      }
       self._drawPointLabelSvg(p, x, y, r, false, layer);
     });
 
@@ -1596,9 +1634,13 @@
       var x = self._sx(+p.PC1);
       var y = self._sy(+p.PC2);
       var r = self._targetRadius();
-      var m = self._marker(p, x, y, r);
-      self._bindTooltip(m, p);
-      layer.appendChild(m);
+      if (self._highlighted(p)) {
+        hlPts.push(p);
+      } else {
+        var m = self._marker(p, x, y, r);
+        self._bindTooltip(m, p);
+        layer.appendChild(m);
+      }
       if (self.state.showTargetLabels) {
         var t = self._el('text', {
           x: x + 9, y: y - 9,
@@ -1632,6 +1674,20 @@
           r: rr, fill: 'none', stroke: '#0f1d2b', 'stroke-width': 1.6,
           'stroke-dasharray': '3 2'
         }));
+      });
+    }
+
+    // The isolated class on top: its own clipped group after the data layer
+    // (above every point and the selection rings) but before the plot border,
+    // which stays the outermost stroke on the axes box.
+    if (hlPts.length) {
+      var hlLayer = this._el('g', { 'clip-path': 'url(#pcaDataClip)' });
+      this.svg.insertBefore(hlLayer, layer.nextSibling);
+      hlPts.forEach(function (p) {
+        var r = p.is_target ? self._targetRadius() : self._pointRadius(p);
+        var m = self._marker(p, self._sx(+p.PC1), self._sy(+p.PC2), r);
+        self._bindTooltip(m, p);
+        hlLayer.appendChild(m);
       });
     }
 
@@ -4419,6 +4475,10 @@
     // 95% data ellipses, same place in the stack as the SVG layer
     this._drawClassEllipsesOnCanvas(ctx);
 
+    // The isolated class, collected here and drawn last inside the clip — the
+    // same order the screen uses (see draw's hlLayer).
+    var hl = [];
+
     // Modern background as points (not text)
     if (this.state.modernBackground) {
       this.p.points.forEach(function (p) {
@@ -4426,6 +4486,11 @@
         if (!self._visible(p)) return;
         var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._pointRadius(p);
         var shape = self._shapeForPoint(p);
+        if (self._highlighted(p)) {
+          hl.push({ p: p, x: x, y: y, r: r, shape: shape,
+            fill: self._color(p), stroke: '#ffffff', lw: 0.5 });
+          return;
+        }
         drawCanvasMarker(ctx, shape, x, y, r,
           self._color(p), '#ffffff',
           self._dim(p) ? 0.12 : self._alpha(p), true, 0.5);
@@ -4443,9 +4508,14 @@
       if (self.state.modernBackground && p.is_modern_background) return;
       if (!self._visible(p)) return;
       var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._pointRadius(p);
-      drawCanvasMarker(ctx, p.symbol, x, y, r,
-        self._color(p), '#ffffff',
-        self._dim(p) ? 0.12 : self._alpha(p), true, 0.7);
+      if (self._highlighted(p)) {
+        hl.push({ p: p, x: x, y: y, r: r, shape: p.symbol,
+          fill: self._color(p), stroke: '#ffffff', lw: 0.7 });
+      } else {
+        drawCanvasMarker(ctx, p.symbol, x, y, r,
+          self._color(p), '#ffffff',
+          self._dim(p) ? 0.12 : self._alpha(p), true, 0.7);
+      }
       self._drawPointLabelCanvas(ctx, p, x, y, r);
     });
 
@@ -4454,9 +4524,15 @@
       if (!p.is_target) return;
       if (!self._visible(p)) return;
       var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._targetRadius();
-      drawCanvasMarker(ctx, self._shapeForPoint(p), x, y, r,
-        self.p.config.target_color || '#FFD400',
-        self.p.config.target_outline_color || '#FF0000', 1, true);
+      if (self._highlighted(p)) {
+        hl.push({ p: p, x: x, y: y, r: r, shape: self._shapeForPoint(p),
+          fill: self.p.config.target_color || '#FFD400',
+          stroke: self.p.config.target_outline_color || '#FF0000', lw: 0 });
+      } else {
+        drawCanvasMarker(ctx, self._shapeForPoint(p), x, y, r,
+          self.p.config.target_color || '#FFD400',
+          self.p.config.target_outline_color || '#FF0000', 1, true);
+      }
       // state.showTargetLabels, not config.label_targets: the config value is
       // the *default* the checkbox was seeded from, and the canvas used to read
       // it while the screen read the switch — untick "Target labels" and the
@@ -4494,6 +4570,30 @@
       });
       ctx.setLineDash([]);
     }
+
+    // The isolated class above everything else in the clip: the base marker
+    // with its usual hairline, then the dark ring at full opacity — the same
+    // two-element marker the screen draws (see _marker).
+    hl.forEach(function (h) {
+      var a = self._alpha(h.p);
+      if (h.shape === 'cross' || h.shape === 'x') {
+        drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r, h.fill, h.fill, a, false);
+        ctx.save();
+        ctx.strokeStyle = '#1b252e';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, h.r + 2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r,
+          h.fill, h.stroke, a, true, h.lw || undefined);
+        // Transparent fill: drawCanvasMarker always fills a star, and the ring
+        // must outline the shape, not paint over it.
+        drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r,
+          'rgba(0,0,0,0)', '#1b252e', 1, true, 2);
+      }
+    });
 
     ctx.restore();   // undo the axes-box clip
   };

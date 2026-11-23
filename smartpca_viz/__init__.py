@@ -32,6 +32,7 @@ from smartpca_viz.parser import (
     resolve_project_prefix,
 )
 from smartpca_viz.exporter import (
+    csv_columns,
     raster_plot_paths,
     write_merged_data,
     write_readme,
@@ -109,7 +110,7 @@ class PCAVisualizer:
 
         eval_eigvals, eval_source, eval_warnings = parse_eval(self.eval_path, self.evec_path)
         warnings.extend(eval_warnings)
-        eigvals, _provenance, resolve_warnings = resolve_eigenvalues(
+        eigvals, eigenvalue_provenance, resolve_warnings = resolve_eigenvalues(
             eval_eigvals, eval_source, evec_eigvals, self._config
         )
         warnings.extend(resolve_warnings)
@@ -139,6 +140,7 @@ class PCAVisualizer:
                 "eigvals": eigvals,
                 "targets": targets,
                 "eval_source": eval_source,
+                "eigenvalue_provenance": eigenvalue_provenance,
             },
             warnings,
         )
@@ -199,14 +201,34 @@ class PCAVisualizer:
             "targets": self.targets_path,
             "eval": data["eval_source"],
         }
+        # The CLI's README, report and run log all carry the render provenance
+        # and the third-axis declaration.  The API used to omit both, so its
+        # outputs could not be reproduced from the files it wrote.  The
+        # eigenvalue source is part of that record, and _parse_and_merge used
+        # to throw it away.
+        provenance = {
+            "renderer": render_result.get("renderer", "unknown"),
+            "fallback_reason": render_result.get("fallback_reason"),
+            "figure_width_mm": render_result.get("figure_width_mm"),
+            "figure_height_mm": render_result.get("figure_height_mm"),
+            "pc_axes_plotted": 3 if merged and "PC3" in merged[0] else 2,
+            **data["eigenvalue_provenance"],
+        }
         generate_report_pdf(
             output_files[2], output_files[1], merged, group_order, pop_order,
             styles, eigvals, input_paths, output_files, self._config, project_prefix,
+            provenance=provenance, warning_sink=warnings,
         )
         write_yaml(output_files[4], self._config)
         command = f"python -m smartpca_viz --evec {self.evec_path} --meta {self.meta_path}"
-        write_readme(output_files[5], project_prefix, command, self._config, output_files)
-        write_log(output_files[6], input_paths, out_dir, merged, warnings, output_files)
+        write_readme(
+            output_files[5], project_prefix, command, self._config, output_files,
+            third_axis="PC3" in csv_columns(merged),
+        )
+        write_log(
+            output_files[6], input_paths, out_dir, merged, warnings, output_files,
+            provenance=provenance,
+        )
 
         return ParsedData(
             samples=merged,

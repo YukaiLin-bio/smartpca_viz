@@ -1126,6 +1126,12 @@
     // on measuring the figure the 2D view would have drawn.
     plot.svg.style.visibility = on ? 'hidden' : 'visible';
     if (on) {
+      // The 2D travel loop keeps its own frame clock: visibility:hidden does
+      // not pause requestAnimationFrame, so without this the hidden SVG would
+      // be cleared and rebuilt on every frame until the spring settled.  Adopt
+      // the frame the reader last saw, so switching back to 2D resumes there
+      // instead of jumping to a destination nobody watched it reach.
+      if (plot._stopViewTravel) plot._stopViewTravel();
       dirty = true;
       render();
       if (!quiet) canvas.focus();

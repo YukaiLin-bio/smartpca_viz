@@ -79,7 +79,15 @@ def parse_evec(
     rows: list[dict[str, Any]] = []
     eigvals: list[float] = []
     seen_evec: Counter[str] = Counter()
-    num_pc = num_pc or None
+    # 0 used to be coerced to None by `num_pc or None`, which silently turned
+    # an explicit request into "infer the columns from the file".  Say what
+    # happened instead of letting the caller believe their flag was honoured.
+    if num_pc is not None and num_pc < 2:
+        warnings.append(
+            f"[parser] --num-pc {num_pc} is not a usable PC count (at least 2 "
+            "are required); falling back to the columns the evec declares"
+        )
+        num_pc = None
     explicit_num_pc = num_pc is not None
 
     if not path.exists():
@@ -349,6 +357,17 @@ def parse_metadata_csv(
                 f"Found: {fieldnames or reader.fieldnames}"
             )
         reader.fieldnames = fieldnames
+        extra = [name for name in fieldnames if name and name not in required]
+        if extra:
+            # A population-keyed CSV cannot carry sample-level measurements:
+            # 105 of the 141 populations in the real input have several samples,
+            # so silently dropping these columns used to look like they had
+            # been read.  Say exactly which ones went nowhere.
+            warnings.append(
+                f"[parser] metadata CSV {path.name} has columns this tool does "
+                f"not read: {', '.join(extra)}. They were ignored; a population "
+                "CSV cannot express sample-level attributes."
+            )
         for row_no, row in enumerate(reader, 2):  # 2 = header is line 1
             population = (row.get("population") or "").strip()
             group = (row.get("group") or "").strip()
@@ -648,6 +667,21 @@ def merge_data(
         warnings.append(
             f"[parser] Population {population!r} missing from metadata; assigned group 'Unknown'"
         )
+
+    # It is not enough for the group names to match: the whole layer is behind
+    # the `modern_background` master switch, which defaults to False.  A run
+    # that supplied only --meta used to produce zero background samples with no
+    # explanation anywhere, which looks exactly like a broken colour switch.
+    if not modern_background and modern_groups:
+        hit = sorted({row["group"] for row in merged if row["group"] in modern_groups})
+        if hit:
+            count = sum(1 for row in merged if row["group"] in modern_groups)
+            warnings.append(
+                f"[parser] {count} samples belong to modern_groups {hit}, but "
+                "modern_background is False, so none of them are drawn as "
+                "background. Set modern_background: true in the config, pass "
+                "--modern-background, or supply --modern-poplist to enable it."
+            )
 
     return merged, warnings
 

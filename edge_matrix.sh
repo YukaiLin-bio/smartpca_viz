@@ -4,6 +4,12 @@
 # tracebacks, no half-written artifacts.
 set -u
 ROOT=$(cd "$(dirname "$0")" && pwd)
+# `python -m` puts the caller's cwd ahead of PYTHONPATH on sys.path.  Exporting
+# ROOT alone therefore did NOT guarantee which copy of smartpca_viz a baseline
+# comparison ran: invoked from a directory holding another package, both the
+# "before" and "after" passes silently used that one.  regression_matrix.sh
+# already cds here; do the same so the matrix really measures the tree it names.
+cd "$ROOT" || exit 1
 export PYTHONPATH="$ROOT"
 PY=${PY:-python3}
 E=/tmp/chk_edge

@@ -155,6 +155,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     warnings = WarningCollector()
 
+    # `num_pc or None` inside parse_evec() turns an explicit 0 into "infer it
+    # from the file" with no complaint at all, and a negative value only shows
+    # up as every row being skipped.  An impossible request should say so at
+    # the boundary rather than silently becoming a different request.
+    if args.num_pc is not None and args.num_pc < 2:
+        print(
+            f"ERROR: --num-pc must be at least 2 (got {args.num_pc}). "
+            "Omit the flag to take the PC count from the evec header or its "
+            "first data row.",
+            file=sys.stderr,
+        )
+        return 1
+
     # ── Load config ──────────────────────────────────────────
     base_config = default_config()
     config, config_warnings = load_config(args.config, base_config)
@@ -187,20 +200,27 @@ def main(argv: list[str] | None = None) -> int:
         modern_groups, poplist_warnings = parse_poplist_groups(args.modern_poplist)
         warnings.extend(poplist_warnings)
         if modern_groups:
-            config["modern_groups"] = modern_groups
+            cli_groups = (
+                [g.strip() for g in args.modern_groups.split(",") if g.strip()]
+                if args.modern_groups else []
+            )
+            # The poplist is an additional *source* of modern group names, not
+            # a replacement for the ones the caller named explicitly.  The old
+            # assignment silently dropped --modern-groups (and the config.yaml
+            # then claimed the caller had never asked for them), while the
+            # warning below still talked as if those names were in play.
+            config["modern_groups"] = list(dict.fromkeys([*modern_groups, *cli_groups]))
             config["modern_background"] = True
             info(f"Auto-classified {len(modern_groups)} modern groups from {args.modern_poplist.name}")
             # Cross-validate against modern-groups CLI arg
-            if args.modern_groups:
-                cli_groups = [g.strip() for g in args.modern_groups.split(",") if g.strip()]
-                missing = set(cli_groups) - set(modern_groups)
-                if missing:
-                    warnings.add(
-                        f"[cli] --modern-groups {sorted(missing)} not found among the "
-                        f"groups declared by --modern-poplist {args.modern_poplist.name} "
-                        f"({', '.join(modern_groups)}); those names will never match a "
-                        "sample and stay in the foreground"
-                    )
+            missing = set(cli_groups) - set(modern_groups)
+            if missing:
+                warnings.add(
+                    f"[cli] --modern-groups {sorted(missing)} not declared by "
+                    f"--modern-poplist {args.modern_poplist.name}; the names are "
+                    "kept in modern_groups and will only match samples if the "
+                    "metadata uses those exact group names"
+                )
     if args.ancient_poplist:
         ancient_groups, poplist_warnings = parse_poplist_groups(args.ancient_poplist)
         warnings.extend(poplist_warnings)
@@ -212,6 +232,20 @@ def main(argv: list[str] | None = None) -> int:
     meta_path = args.meta
     if meta_path is None:
         if args.modern_poplist and args.ancient_poplist:
+            # The merge writes a ====Group==== poplist.  Feeding that to the CSV
+            # parser used to fail with an error that named *our own temporary
+            # file* as the user's malformed metadata; reject the combination at
+            # the boundary instead.
+            if args.meta_format == "csv":
+                print(
+                    "ERROR: --meta-format csv conflicts with the automatic "
+                    "modern+ancient poplist merge (the merged file is a "
+                    "====Group==== poplist, not a CSV). Pass --meta with your "
+                    "CSV, or omit --meta-format csv.",
+                    file=sys.stderr,
+                )
+                return 1
+            import atexit
             import tempfile
             modern_bytes = args.modern_poplist.read_bytes()
             ancient_bytes = args.ancient_poplist.read_bytes()
@@ -220,6 +254,10 @@ def main(argv: list[str] | None = None) -> int:
             tmp.write(merged)
             tmp.close()
             meta_path = Path(tmp.name)
+            # delete=False is required because parse_metadata() opens the path,
+            # but nothing ever removed it: every merge leaked one file into
+            # /tmp.  an exit hook also covers every early-return error path.
+            atexit.register(meta_path.unlink, missing_ok=True)
             warnings.add(f"[cli] Auto-merged modern+ancient poplists to {meta_path.name}")
         else:
             print("ERROR: --meta is required when neither --modern-poplist nor --ancient-poplist is given.", file=sys.stderr)
@@ -407,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     generate_report_pdf(
         output_files[2], output_files[1], merged, group_order, pop_order,
         styles, eigvals, input_paths, output_files, config, project,
-        provenance=provenance,
+        provenance=provenance, warning_sink=warnings.messages,
     )
     info("Generated report PDF")
 

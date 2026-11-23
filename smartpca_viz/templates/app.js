@@ -511,6 +511,15 @@
       var g = this._globalExtent;
       return { minX: g.minX, maxX: g.maxX, minY: g.minY, maxY: g.maxY };
     }
+    if (!points.length) {
+      // An empty payload leaves maxX - minX === -Infinity, which is truthy and
+      // so slips past the `|| 1e-9` guard below: every projection, tick and
+      // status-bar number on the page becomes NaN.  Give the axes a finite
+      // unit square to draw an honest empty figure into.
+      return this._squareView({
+        minX: -0.5, maxX: 0.5, minY: -0.5, maxY: 0.5
+      });
+    }
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (var i = 0; i < points.length; i++) {
       var x = +points[i].PC1, y = +points[i].PC2;
@@ -669,13 +678,28 @@
     return this.state.view;
   };
 
+  /* Stop a travel without a new gesture: used when the 3D scene takes the
+     canvas over.  A hidden SVG must not keep being repainted every frame, and
+     the flat view that comes back has to start from the frame the reader last
+     saw, not from a destination he never watched the figure reach.  Grabbing
+     does exactly that, so this is deliberately the same operation. */
+  PCAPlot.prototype._stopViewTravel = function () {
+    if (!this._anim) return false;
+    this._grabView();
+    return true;
+  };
+
   /* Begin travelling towards state.view.  Called *after* a gesture has committed
      its target, and it deliberately draws nothing: the caller already knows how
      to render, so a method that both started the animation and forced a frame
      would double the first one — and would hand the node harnesses a DOM to
      stub.  A travel that is already running is retargeted rather than replaced:
-     _animVel carries over, so reversing mid-flight blends through the velocity
-     instead of meeting a wall. */
+     the loop re-reads state.view every frame and _animVel carries over, so
+     reversing mid-flight blends through the velocity instead of meeting a wall.
+     Retargeting must NOT register a second frame loop: each loop integrates the
+     same spring once per frame, so N loops would step the spring N times per
+     frame against a dt measured once, and the figure would arrive early and
+     repaint N times for every frame the browser draws. */
   PCAPlot.prototype._startViewTravel = function () {
     var to = this.state.view;
     // Not _viewNow(): the caller has already committed state.view, so that would
@@ -697,6 +721,13 @@
       // turned out to be a no-op must not leave a rate behind for the next
       // gesture to inherit out of nowhere.
       this._animVel = null;
+      return;
+    }
+    if (this._anim && this._animView) {
+      // One loop owns the frame clock.  Leave _animView, _animVel and the loop's
+      // own timestamp alone: restarting from _presented here would rewind the
+      // spring by one frame on every wheel click, and resetting `last` would
+      // make every frame answer dt = 1/60 regardless of the real frame time.
       return;
     }
     this._animView = {
@@ -2344,11 +2375,25 @@
         hist.push({ t: ev.timeStamp, x: last.x, y: last.y });
         while (hist.length > 2 && ev.timeStamp - hist[0].t > FLICK_WINDOW_MS) hist.shift();
       };
+      /* Set for exactly one commit: the position the panel is *going to* rest
+         at, in layer coordinates.  The panel itself is still sitting at the
+         rubber-banded release position while the spring flies, so writing
+         panelPagePos() here would pin an unreachable, out-of-host coordinate
+         into lg= for the whole flight (and for anyone who shares the link in
+         those ~350 ms).  The offset is applied to the measured page position,
+         which keeps the scrolling-pane coordinate convention intact. */
+      var commitAt = null;
       var commit = function () {
         // Recorded in the layer's coordinates even for a panel that lives in the
         // scrolling pane, so lg= means the same thing it did before the pane and
         // a link survives being read at a different scroll position.
         var at = panelPagePos(elm);
+        if (commitAt) {
+          at = {
+            x: at.x + (commitAt.x - last.x),
+            y: at.y + (commitAt.y - last.y)
+          };
+        }
         legendUserPos[elm.dataset.group] = {
           left: at.x + 'px', top: at.y + 'px'
         };
@@ -2358,7 +2403,6 @@
         elm.removeEventListener('pointermove', move);
         elm.removeEventListener('pointerup', up);
         elm.removeEventListener('pointercancel', up);
-        commit();
         var vel = dragVelocity(hist);
         /* Where it belongs: as far along as the flick would carry it, then clamped
            home.  Clamped *after* the projection, so a hard throw at the edge is
@@ -2370,6 +2414,11 @@
           x: Math.max(0, Math.min(last.x + projectTravel(vel.x, FLICK_DECELERATION), max.x)),
           y: Math.max(0, Math.min(last.y + projectTravel(vel.y, FLICK_DECELERATION), max.y))
         };
+        // The asset holds the resting place, not the release: publish `to` at
+        // once rather than only when the spring happens to settle.
+        commitAt = to;
+        commit();
+        commitAt = null;
         if (to.x === last.x && to.y === last.y) return;
         if (prefersReducedMotion()) {
           elm.style.left = to.x + 'px';
@@ -3969,6 +4018,11 @@
     var panState = null;
     // Track space key state
     this._spaceDown = false;
+    var abandonPan = function () {
+      self._spaceDown = false;
+      panState = null;
+      if (!self.state.zoomMode) self.svg.style.cursor = '';
+    };
     document.addEventListener('keydown', function (ev) {
       if (ev.code === 'Space' && ev.target.tagName !== 'INPUT' && ev.target.tagName !== 'TEXTAREA') {
         self._spaceDown = true;
@@ -3977,11 +4031,15 @@
       }
     });
     document.addEventListener('keyup', function (ev) {
-      if (ev.code === 'Space') {
-        self._spaceDown = false;
-        if (!self.state.zoomMode) self.svg.style.cursor = '';
-        panState = null;
-      }
+      if (ev.code === 'Space') abandonPan();
+    });
+    /* A keyup never arrives if the window loses focus while Space is held
+       (Alt+Tab, a notification, a tab switch).  Without this the flag stays
+       true, every later pointerdown is claimed by the pan handler in capture
+       phase, and the selection box can no longer be drawn at all. */
+    window.addEventListener('blur', abandonPan);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) abandonPan();
     });
     // The pan gesture takes the pointer before the box handlers do.
     // A finger has no Space key, so on touch a plain drag pans the view instead

@@ -694,7 +694,8 @@ def _js_motion() -> list[str]:
         _free_function("dragVelocity") + ";",
         _free_function("rubberBand") + ";",
         _free_function("dragBand") + ";",
-        *_js_methods("_viewNow", "_grabView", "_reduceMotion", "_startViewTravel"),
+        *_js_methods("_viewNow", "_grabView", "_stopViewTravel",
+                     "_reduceMotion", "_startViewTravel"),
     ]
 
 
@@ -4763,3 +4764,106 @@ class TestAssistantPanel:
         # A cross-origin response carries no statusText by spec, and the live 401
         # therefore read "HTTP 401  —".
         assert "(res.statusText ? ' ' + res.statusText : '')" in _js_method("_aiAsk")
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestMotionLoopOwnership:
+    """One frame clock per plot, one owner of the view state (2026-11-10).
+
+    A string scan cannot see a spring integrated twice per frame, nor a hidden
+    SVG that keeps being cleared and rebuilt after the 3D canvas took over, so
+    the loop properties below are driven frame by frame under node.  The rest
+    are wiring checks: a handler that is not registered is a fix that exists
+    only in a comment.
+    """
+
+    def test_retargeting_reuses_the_one_frame_loop(self):
+        out = _run_travel("""
+            c.state.view = { minX: -0.2, maxX: 0.1, minY: -0.2, maxY: 0.1 };
+            c._startViewTravel();
+            var first = queue.length;
+            c.state.view = { minX: -0.1, maxX: 0.2, minY: -0.1, maxY: 0.2 };
+            c._startViewTravel();
+            var second = queue.length;
+            c.state.view = { minX: 0.05, maxX: 0.35, minY: 0.05, maxY: 0.35 };
+            c._startViewTravel();
+            var third = queue.length;
+            console.log(JSON.stringify({ first: first, second: second, third: third }));
+        """)
+        assert out == {"first": 1, "second": 1, "third": 1}, (
+            "each retarget registered another self-perpetuating rAF loop: the "
+            "same spring would be stepped N times per frame, dt would be "
+            "measured once, and the hidden SVG would be drawn N times per frame"
+        )
+
+    def test_a_stopped_travel_adopts_the_painted_frame(self):
+        out = _run_travel("""
+            c.state.view = { minX: -0.2, maxX: 0.1, minY: -0.2, maxY: 0.1 };
+            c._startViewTravel();
+            c.frames(3);
+            var running = c._anim !== null;
+            var stopped = c._stopViewTravel();
+            var shown = c._presented;
+            console.log(JSON.stringify({
+                running: running,
+                stopped: stopped,
+                cleared: c._anim === null && c._animView === null && c._animVel === null,
+                adopted: c.state.view.minX === shown.minX
+                    && c.state.view.maxX === shown.maxX
+                    && c.state.view.minY === shown.minY
+                    && c.state.view.maxY === shown.maxY,
+                idle: c._stopViewTravel() === false
+            }));
+        """)
+        assert out["running"] is True, "the harness must start a live travel"
+        assert out["stopped"] is True
+        assert out["cleared"] is True, "a stopped loop must drop all three state fields"
+        assert out["adopted"] is True, "2D must resume from the frame that was shown"
+        assert out["idle"] is True
+
+    def test_the_3d_switch_stops_the_flat_travel(self):
+        js3d = (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
+        setmode = _function_body(js3d, "function setMode")
+        assert "plot._stopViewTravel()" in setmode, (
+            "visibility:hidden does not pause requestAnimationFrame; the 2D "
+            "travel must be stopped explicitly before the 3D canvas takes over"
+        )
+
+    def test_losing_focus_releases_the_space_pan(self):
+        js = _js()
+        start = js.index("var abandonPan = function ()")
+        body = _block(js, js.index("{", start))
+        assert "self._spaceDown = false" in body
+        assert "panState = null" in body
+        assert "if (ev.code === 'Space') abandonPan();" in js
+        assert "window.addEventListener('blur', abandonPan)" in js
+        assert "document.addEventListener('visibilitychange'" in js, (
+            "a keyup never arrives when the window loses focus mid-gesture; "
+            "without these the pan flag sticks and the selection box is dead"
+        )
+
+    def test_the_fragment_holds_the_reachable_resting_place(self):
+        drag = _free_function("makeDraggable")
+        assert "var commitAt = null;" in drag
+        assert "if (commitAt) {" in drag
+        assert drag.index("var to = {") < drag.index("commitAt = to;"), (
+            "the clamp has to happen before the position is published"
+        )
+        assert drag.index("commitAt = to;") < drag.index("commit();"), (
+            "lg= must hold the clamped resting place, not the rubber-banded "
+            "release position, for the whole 350 ms flight"
+        )
+        assert "commitAt = null;" in drag
+
+    def test_an_empty_payload_still_has_a_finite_view(self):
+        out = _run_motion_math("""
+            var e = c._ext([]);
+            console.log(JSON.stringify({
+                finite: [e.minX, e.maxX, e.minY, e.maxY].every(function (n) {
+                    return Number.isFinite(n);
+                }),
+                span: e.maxX - e.minX
+            }));
+        """)
+        assert out["finite"] is True, "Infinity - Infinity is NaN, not 1e-9"
+        assert out["span"] > 0

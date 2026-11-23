@@ -324,12 +324,18 @@ def generate_report_pdf(
     config: dict[str, Any],
     project: str,
     provenance: dict[str, Any] | None = None,
+    warning_sink: list[str] | None = None,
 ) -> None:
-    """Generate report PDF. Tries reportlab first, falls back to SimplePDF."""
+    """Generate report PDF. Tries reportlab first, falls back to SimplePDF.
+
+    ``warning_sink`` lets the caller put a fallback into the run log.  A batch
+    run that redirected stderr used to receive a two-page draft with no record
+    anywhere of why the nine-page report was missing.
+    """
     if generate_report_pdf_reportlab(
         path, rows, group_order, pop_order, styles, eigvals,
         input_paths, output_files, config, project,
-        provenance=provenance,
+        provenance=provenance, warning_sink=warning_sink,
     ):
         return
 
@@ -439,10 +445,19 @@ def generate_report_pdf_reportlab(
     config: dict[str, Any],
     project: str,
     provenance: dict[str, Any] | None = None,
+    warning_sink: list[str] | None = None,
 ) -> bool:
     """Generate report PDF using reportlab. Returns True if successful."""
+
+    def note(message: str) -> None:
+        # stderr alone is not a record: write_log() only sees warning_sink.
+        print(f"WARNING: {message}", file=sys.stderr)
+        if warning_sink is not None:
+            warning_sink.append(message)
+
     global HAS_REPORTLAB  # noqa: PLW0602
     if not HAS_REPORTLAB:
+        note("[report] reportlab is unavailable; the report fell back to the two-page SimplePDF draft")
         return False
 
     direct_imports: Any = None
@@ -452,6 +467,7 @@ def generate_report_pdf_reportlab(
         direct_imports = importlib.import_module("reportlab.lib.colors")
     except Exception:
         HAS_REPORTLAB = False
+        note("[report] reportlab.lib.colors could not be imported; the report fell back to the two-page SimplePDF draft")
         return False
 
     tmp_png = None
@@ -673,9 +689,9 @@ def generate_report_pdf_reportlab(
         doc.build(story)
         return True
     except Exception as exc:
-        print(
-            f"WARNING: reportlab report generation failed, falling back to minimal PDF: {exc}",
-            file=sys.stderr,
+        note(
+            f"[report] reportlab report generation failed, falling back to the "
+            f"two-page SimplePDF draft: {exc}"
         )
         return False
     finally:

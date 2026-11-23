@@ -2638,12 +2638,87 @@ class TestInterruptibleMotion:
         assert "samples: [{ t: ev.timeStamp" in press
         move = _listener_body("this.svg.addEventListener('pointermove', function (ev)", 2)
         release = _listener_body("this.svg.addEventListener('pointerup', function (ev)", 1)
-        assert "var flick = self._panGlide(panState.samples);" in release
+        assert "var hist = panState.samples;" in release
+        assert "var lastT = hist.length ? hist[hist.length - 1].t : ev.timeStamp;" in release
+        assert ("var flick = (ev.timeStamp - lastT <= FLICK_WINDOW_MS)"
+                " && self._panGlide(hist);") in release
         assert "if (flick) self._requestDraw();" in release
         assert "hist.push({ t: ev.timeStamp, x: self.state.view.minX" in move
         # While the finger is down there is nothing to animate towards: the view
         # tracks it 1:1, and starting a travel per move would fight the pointer.
         assert "_startViewTravel" not in move
+
+    @pytest.mark.skipif(NODE is None, reason="node is not installed")
+    def test_a_pan_that_rests_before_release_does_not_fling(self):
+        # The move window only proves the drag *was* moving; it cannot see a pause
+        # that happened after the last pointermove.  Run the page's own press /
+        # move / release handlers and hold the pointer still before letting go:
+        # the release must hand over nothing, while the same drag released in
+        # motion still glides.  Reading the guard as a string would pass even if
+        # the release ignored ev.timeStamp, which is the defect this pins.
+        press = _listener_body("this.svg.addEventListener('pointerdown', function (ev)", 1)
+        move = _listener_body("this.svg.addEventListener('pointermove', function (ev)", 2)
+        release = _listener_body("this.svg.addEventListener('pointerup', function (ev)", 1)
+        harness = "\n".join([
+            "var PCAPlot = function () {};",
+            _js_method("_squareView") + ";",
+            _js_method("_ext") + ";",
+            *_js_frame(),
+            _js_method("_frame") + ";",
+            _js_method("_sx") + ";",
+            _js_method("_sy") + ";",
+            _js_method("_invSx") + ";",
+            _js_method("_invSy") + ";",
+            _js_method("_panGlide") + ";",
+            *_js_motion(),
+            "var c = new PCAPlot();",
+            "c.p = { points: JSON.parse(process.argv[2]) };",
+            "c.svg = { clientWidth: 1040, clientHeight: 805,",
+            "  style: {}, getBoundingClientRect: function () {"
+            "    return { left: 0, top: 0 }; },",
+            "  setPointerCapture: function () {}, releasePointerCapture: function () {} };",
+            "c.state = { view: c._ext(), zoomMode: false };",
+            "c._presented = { minX: c.state.view.minX, maxX: c.state.view.maxX,"
+            "  minY: c.state.view.minY, maxY: c.state.view.maxY };",
+            "c._spaceDown = true;",
+            "c._requestDraw = function () {};",
+            "var panState = null;",
+            "var self = c;",
+            "var press = function (ev) " + press + ";",
+            "var move = function (ev) " + move + ";",
+            "var release = function (ev) " + release + ";",
+            # One drag: press at t=1000, four moves 30 ms apart sliding the view,
+            # then a release.  `rest` is how long the pointer held still first.
+            "function drag(rest) {",
+            "  c._anim = null; c._animView = null; c._animVel = null;",
+            "  c.state.view = c._ext();",
+            "  c._presented = { minX: c.state.view.minX, maxX: c.state.view.maxX,"
+            "    minY: c.state.view.minY, maxY: c.state.view.maxY };",
+            "  var before = c.state.view.minX;",
+            "  press({ button: 0, pointerType: 'mouse', pointerId: 1,"
+            "    clientX: 500, clientY: 400, timeStamp: 1000,",
+            "    stopImmediatePropagation: function () {} });",
+            "  for (var i = 1; i <= 4; i++) {",
+            "    move({ pointerId: 1, clientX: 500 + i * 30, clientY: 400,"
+            "      timeStamp: 1000 + i * 30 });",
+            "  }",
+            "  var moved = c.state.view.minX;",
+            "  release({ pointerId: 1, timeStamp: 1120 + rest });",
+            "  return { flick: c._anim !== null || c.state.view.minX !== moved,",
+            "    tracked: moved !== before, shift: c.state.view.minX - moved };",
+            "}",
+            "process.stdout.write(JSON.stringify({",
+            "  rest0: drag(0), rest200: drag(200), window: FLICK_WINDOW_MS",
+            "}));",
+        ])
+        out = json.loads(_node(harness, json.dumps(_FLAT_POINTS)))
+        assert out["window"] == 90
+        # The drag itself still tracks the pointer 1:1 in both cases.
+        assert out["rest0"]["tracked"] and out["rest200"]["tracked"], out
+        # Released in motion: the cloud inherits the flick and glides on.
+        assert out["rest0"]["flick"] and out["rest0"]["shift"] != 0, out
+        # Rested 200 ms (> the 90 ms window) before letting go: no glide at all.
+        assert not out["rest200"]["flick"] and out["rest200"]["shift"] == 0, out
 
     def test_a_box_drag_freezes_the_pixels_it_measures(self):
         # Below the 3 px threshold a tap on a moving figure stays a tap and the

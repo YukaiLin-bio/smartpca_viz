@@ -4093,7 +4093,12 @@
     this.svg.addEventListener('pointerup', function (ev) {
       if (!panState) return;
       try { self.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already gone */ }
-      var flick = self._panGlide(panState.samples);
+      // The move window records motion that may have ended before the release:
+      // a pointer that rested before letting go has already stopped, so it must
+      // not fling. Measure staleness against the release time, not sample span.
+      var hist = panState.samples;
+      var lastT = hist.length ? hist[hist.length - 1].t : ev.timeStamp;
+      var flick = (ev.timeStamp - lastT <= FLICK_WINDOW_MS) && self._panGlide(hist);
       panState = null;
       if (self._spaceDown) self.svg.style.cursor = 'grab';
       else if (!self.state.zoomMode) self.svg.style.cursor = '';

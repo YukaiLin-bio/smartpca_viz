@@ -30,6 +30,8 @@
   var ROTATE_PER_PX = 0.0075;
   var DIM_ALPHA = 0.12;              // the 2D figure's "isolated away" opacity
   var RING_COLOR = '#0f1d2b';        // the 2D selection ring colour
+  var HL_RING_COLOR = '#1b252e';     // the 2D isolate ring colour
+  var HL_RING_WIDTH = 2;             // the 2D isolate ring stroke, in page px
   var LABEL_HEX = '#3b4652';
   /* Every marker texture puts its outermost ink this many texels from the centre
      of a 64-px canvas, so one factor turns a texture's reach into the point size
@@ -448,6 +450,76 @@
     return tex;
   }
 
+  /* The isolate ring, rasterised the same way as the marker: the very shape the
+     flat figure outlines, stroked white at the page's 2 px and tinted per vertex.
+     Line symbols have no fill to outline, so they get the same circle of r + 2
+     the flat figure gives them.  Keyed by origin class and symbol because the
+     stroke is absolute in page pixels while the radius differs per class. */
+  var hlTex = {};
+
+  function hlRingTexture(rkey) {
+    if (hlTex[rkey]) return hlTex[rkey];
+    var cls = rkey.split(':')[0], sym = rkey.split(':')[1];
+    var p = samplePointFor(sym);
+    var r = cls === 'tg' ? plot._targetRadius()
+      : plot._pointRadius({ is_modern_background: cls === 'bg' });
+    if (!p || typeof plot._marker !== 'function' || !(r > 0)) {
+      hlTex[rkey] = ringTex;
+      return ringTex;
+    }
+    var line = (sym === 'cross' || sym === 'x');
+    var outer = line ? r + 2 + HL_RING_WIDTH / 2
+      : r * (EXTENT[sym] || 1.42) + HL_RING_WIDTH / 2;
+    var c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    var ctx = c.getContext('2d');
+    var s = REACH / outer;
+    ctx.save();
+    ctx.translate(32, 32);
+    ctx.scale(s, s);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = HL_RING_WIDTH;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    if (line) {
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 2, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      strokeMarker(ctx, plot._marker(p, 0, 0, r).children[0]);
+    }
+    ctx.restore();
+    var tex = new THREE.CanvasTexture(c);
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    hlTex[rkey] = tex;
+    return tex;
+  }
+
+  function strokeMarker(ctx, el) {
+    var tag = el.tagName;
+    if (tag === 'polygon') {
+      var pts = el.getAttribute('points').trim().split(/\s+/);
+      ctx.beginPath();
+      for (var k = 0; k < pts.length; k++) {
+        var xy = pts[k].split(',');
+        if (k === 0) ctx.moveTo(+xy[0], +xy[1]); else ctx.lineTo(+xy[0], +xy[1]);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    } else if (tag === 'rect') {
+      ctx.strokeRect(+el.getAttribute('x'), +el.getAttribute('y'),
+        +el.getAttribute('width'), +el.getAttribute('height'));
+    } else if (tag === 'circle') {
+      ctx.beginPath();
+      ctx.arc(+el.getAttribute('cx'), +el.getAttribute('cy'),
+        +el.getAttribute('r'), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
   function dotMaterial(map) {
     return new THREE.PointsMaterial({
       size: 12,
@@ -463,9 +535,13 @@
   /* Four classes, mirroring how the 2D figure layers background, standard,
      target and selection — and one Points object per (class, symbol) inside each,
      because a Points material has a single map and a single size.  A class with
-     eight symbols costs eight draw calls, not eight times the points. */
+     eight symbols costs eight draw calls, not eight times the points.  The fifth
+     class carries the isolate rings: keyed by origin class and symbol because
+     the ring's radius follows the point it outlines, and bg / fg / tg points
+     have three different radii. */
+  var HL_ORDER = 1;                      // above every point (0), below plates (2)
   var clouds = {};
-  ['bg', 'fg', 'tg', 'sel'].forEach(function (key) {
+  ['bg', 'fg', 'tg', 'sel', 'hl'].forEach(function (key) {
     clouds[key] = { meshes: {}, hits: [] };
   });
 
@@ -476,7 +552,15 @@
     geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
     geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
     mesh = new THREE.Points(geo,
-      dotMaterial(key === 'sel' ? ringTex : symbolTexture(symbol)));
+      dotMaterial(key === 'sel' ? ringTex
+        : key === 'hl' ? hlRingTexture(symbol) : symbolTexture(symbol)));
+    if (key === 'hl') {
+      // The flat figure lifts the isolated class above every point; here the
+      // ring does the same via paint order, not depth (the P60 mechanism).
+      mesh.renderOrder = HL_ORDER;
+      mesh.material.depthTest = false;
+      mesh.material.depthWrite = false;
+    }
     mesh.frustumCulled = false;
     mesh.visible = false;
     scene.add(mesh);
@@ -487,13 +571,13 @@
   var hitsAll = [];
   var scratch = [0, 0, 0];
   var tmpColor = new THREE.Color();
-  var counts = { bg: 0, fg: 0, tg: 0, sel: 0 };
+  var counts = { bg: 0, fg: 0, tg: 0, sel: 0, hl: 0 };
   var symbolCounts = {};
 
   function rebuild() {
-    var buckets = { bg: {}, fg: {}, tg: {}, sel: {} };
-    var totals = { bg: 0, fg: 0, tg: 0, sel: 0 };
-    var order = { bg: [], fg: [], tg: [], sel: [] };
+    var buckets = { bg: {}, fg: {}, tg: {}, sel: {}, hl: {} };
+    var totals = { bg: 0, fg: 0, tg: 0, sel: 0, hl: 0 };
+    var order = { bg: [], fg: [], tg: [], sel: [], hl: [] };
     var bySymbol = {};
     var widest = 0;
     for (var i = 0; i < points.length; i++) {
@@ -516,6 +600,14 @@
         buckets.sel.ring.push(ring);
         totals.sel++;
       }
+      // The isolate ring rides the same predicate the flat figure rings on;
+      // the point itself stays in its own cloud, at its own alpha.
+      if (plot._highlighted(p)) {
+        var rkey = key + ':' + sym;
+        if (!buckets.hl[rkey]) { buckets.hl[rkey] = []; order.hl.push(rkey); }
+        buckets.hl[rkey].push({ x: hit.x, y: hit.y, z: hit.z, r: r, idx: p.idx });
+        totals.hl++;
+      }
     }
     // One ring size for the whole selection object; a selected target has to stay
     // inside its ring, so the widest selected point wins.
@@ -530,7 +622,8 @@
           pos[j * 3] = list[j].x;
           pos[j * 3 + 1] = list[j].y;
           pos[j * 3 + 2] = list[j].z;
-          tmpColor.set(key === 'sel' ? RING_COLOR : list[j].c);
+          tmpColor.set(key === 'sel' ? RING_COLOR
+            : key === 'hl' ? HL_RING_COLOR : list[j].c);
           col[j * 3] = tmpColor.r;
           col[j * 3 + 1] = tmpColor.g;
           col[j * 3 + 2] = tmpColor.b;
@@ -539,7 +632,7 @@
         mesh.geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
         mesh.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
         mesh.visible = list.length > 0;
-        if (key !== 'sel') drawn.push.apply(drawn, list);
+        if (key !== 'sel' && key !== 'hl') drawn.push.apply(drawn, list);
       });
       // A symbol can empty out when its population is filtered away; the object
       // stays allocated so toggling the filter back does not rebuild the scene.
@@ -560,7 +653,7 @@
   }
 
   function eachCloud(fn) {
-    ['bg', 'fg', 'tg', 'sel'].forEach(function (key) {
+    ['bg', 'fg', 'tg', 'sel', 'hl'].forEach(function (key) {
       Object.keys(clouds[key].meshes).forEach(function (sym) {
         fn(clouds[key].meshes[sym], key, sym);
       });
@@ -584,6 +677,17 @@
     };
     var pad = 32 / REACH;
     eachCloud(function (mesh, key, sym) {
+      if (key === 'hl') {
+        // The ring's quad is sized off its own class's radius, with the same
+        // outer reach the texture was drawn at (stroke half-width included).
+        var cls = sym.split(':')[0], rsym = sym.split(':')[1];
+        var rr = cls === 'tg' ? plot._targetRadius()
+          : plot._pointRadius({ is_modern_background: cls === 'bg' });
+        var outer = (rsym === 'cross' || rsym === 'x') ? rr + 2 + HL_RING_WIDTH / 2
+          : rr * (EXTENT[rsym] || 1.42) + HL_RING_WIDTH / 2;
+        mesh.material.size = 2 * outer * pad;
+        return;
+      }
       var reach = key === 'sel' ? 1 : (EXTENT[sym] || 1.42);
       mesh.material.size = diameter[key] * reach * pad;
     });
@@ -1421,7 +1525,7 @@
       var plateOrder = nameOrder.length
         ? nameTags[nameOrder[0]].sprite.renderOrder : null;
       return { points: pointOrder, rings: RING_ORDER, leaders: LEADER_ORDER,
-        plates: plateOrder, ink: plot._ellipseInk() };
+        plates: plateOrder, hl: HL_ORDER, ink: plot._ellipseInk() };
     },
     labelsOn: function () { return labelsOn; },
     setLabelsOn: function (v) {
@@ -1453,6 +1557,7 @@
       DEF_YAW: DEF_YAW, DEF_PITCH: DEF_PITCH, DEF_DIST: DEF_DIST,
       MIN_DIST: MIN_DIST, MAX_DIST: MAX_DIST, PITCH_LIMIT: PITCH_LIMIT,
       DIM_ALPHA: DIM_ALPHA, RING_COLOR: RING_COLOR, REACH: REACH,
+      HL_RING_COLOR: HL_RING_COLOR, HL_RING_WIDTH: HL_RING_WIDTH, HL_ORDER: HL_ORDER,
       RING_SEGMENTS: RING_SEGMENTS, RING_ORDER: RING_ORDER,
       LEADER_ORDER: LEADER_ORDER, NAME_GLYPH_PX: NAME_GLYPH_PX,
       NAME_CANVAS_PX: NAME_CANVAS_PX, NAME_PLATE_PX: NAME_PLATE_PX,

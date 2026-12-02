@@ -803,7 +803,8 @@ class TestMarkerShapeComesFromTheFlatFigure:
         """A Points material has one map and one size, so a symbol needs its own."""
         js = _app3d_js()
         assert "clouds[key] = { meshes: {}, hits: [] };" in js
-        assert "dotMaterial(key === 'sel' ? ringTex : symbolTexture(symbol))" in js
+        assert ("dotMaterial(key === 'sel' ? ringTex\n"
+                "        : key === 'hl' ? hlRingTexture(symbol) : symbolTexture(symbol)))") in js
         # An empty symbol stays allocated and merely hides, so refiltering a
         # population does not rebuild the scene.
         assert "mesh.visible = list.length > 0;" in js
@@ -838,10 +839,10 @@ class TestEveryBucketIsCreatedBeforeItIsFilled:
         body = self._rebuild_body(js)
         filled = re.findall(r"(buckets\S*?)\.push\(", body)
         created = re.findall(r"(buckets\S*?) = \[\];", body)
-        # ``order`` is a sibling list, not a bucket; only the four class dicts are.
+        # ``order`` is a sibling list, not a bucket; only the five class dicts are.
         assert "order[key].push(sym)" in body and "order" not in "".join(filled)
         assert sorted(filled) == sorted(created), (filled, created)
-        assert len(created) == 2, created
+        assert len(created) == 3, created
 
     def test_the_ring_bucket_is_created_by_the_same_guard_that_opens_it(self):
         js = _app3d_js()
@@ -898,6 +899,80 @@ class TestMarkerSizeIsTheFlatFigureSize:
         # The selection ring already stores its own outer radius.
         assert "var reach = key === 'sel' ? 1 : (EXTENT[sym] || 1.42);" in body
         assert "sel: selRadius * 2" in body
+
+
+class TestIsolateRingsReachThe3dScene:
+    """His P124 ruling (2026-11-23): the 3D view rings the isolated class too.
+
+    The ring is the flat figure's own outline — same predicate, same ink, same
+    2 px stroke, same circle of r + 2 for line symbols — rasterised white and
+    tinted per vertex like every other marker texture.  It paints above every
+    point via render order with depth testing off (the envelope rings' P60
+    mechanism), and below the nameplates.
+    """
+
+    def _rebuild_body(self, js: str) -> str:
+        start = js.index("function rebuild()")
+        return js[start: js.index("function eachCloud(", start)]
+
+    def test_the_ring_reads_the_same_predicate_the_flat_figure_rings_on(self):
+        js = _app3d_js()
+        body = self._rebuild_body(js)
+        assert "if (plot._highlighted(p)) {" in body
+        # The dim half is untouched: the isolated class keeps its own alpha.
+        assert "return plot._dim(p) ? DIM_ALPHA : plot._alpha(p);" in js
+
+    def test_the_ring_bucket_is_created_by_the_same_guard_that_opens_it(self):
+        js = _app3d_js()
+        assert ("if (!buckets.hl[rkey]) { buckets.hl[rkey] = []; "
+                "order.hl.push(rkey); }") in js
+        assert "var rkey = key + ':' + sym;" in self._rebuild_body(js)
+
+    def test_the_ring_is_the_flat_figures_outline_not_a_second_geometry(self):
+        js = _app3d_js()
+        app = (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+        start = js.index("function hlRingTexture(rkey)")
+        body = js[start: js.index("function dotMaterial(", start)]
+        assert "strokeMarker(ctx, plot._marker(p, 0, 0, r).children[0]);" in body
+        assert "ctx.lineWidth = HL_RING_WIDTH;" in body
+        assert "var HL_RING_WIDTH = 2;" in js
+        # Line symbols get the same circle the flat figure gives them.
+        assert "ctx.arc(0, 0, r + 2, 0, Math.PI * 2);" in body
+        assert "this._el('circle', { cx: x, cy: y, r: r + 2 })" in app
+        assert "ring.setAttribute('stroke-width', 2);" in app
+
+    def test_the_ring_paints_above_every_point_and_below_the_nameplates(self):
+        js = _app3d_js()
+        assert "var HL_ORDER = 1;" in js
+        start = js.index("function cloudFor(key, symbol)")
+        body = js[start: js.index("var hitsAll", start)]
+        assert "mesh.renderOrder = HL_ORDER;" in body
+        assert "mesh.material.depthTest = false;" in body
+        assert "mesh.material.depthWrite = false;" in body
+        assert "sprite.renderOrder = 2;" in js  # plates stay above the rings
+
+    def test_the_ring_colour_is_the_flat_figures_ink_at_full_opacity(self):
+        js = _app3d_js()
+        app = (TEMPLATE_DIR / "app.js").read_text(encoding="utf-8")
+        assert "var HL_RING_COLOR = '#1b252e';" in js
+        assert "ring.setAttribute('stroke', '#1b252e');" in app
+        body = self._rebuild_body(js)
+        assert ": key === 'hl' ? HL_RING_COLOR : list[j].c);" in body
+        # Full opacity means no mixToWhite on the ring colour.
+        assert "mixToWhite(HL_RING_COLOR" not in js
+
+    def test_the_ring_size_follows_its_own_class_radius(self):
+        js = _app3d_js()
+        start = js.index("function updateSizes()")
+        body = js[start: js.index("/* ─", start)]
+        assert "var cls = sym.split(':')[0], rsym = sym.split(':')[1];" in body
+        assert "mesh.material.size = 2 * outer * pad;" in body
+        # The texture's outer reach and the quad's reach are the same formula.
+        tex = js[js.index("function hlRingTexture(rkey)"):
+                 js.index("function dotMaterial(")]
+        assert "var outer = line ? r + 2 + HL_RING_WIDTH / 2" in tex
+        assert ("var outer = (rsym === 'cross' || rsym === 'x') "
+                "? rr + 2 + HL_RING_WIDTH / 2") in body
 
 
 class TestFramesCoalesceUnderDrag:

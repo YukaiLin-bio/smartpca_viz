@@ -5329,8 +5329,9 @@ def test_the_png_export_draws_the_rings_last_and_at_full_opacity():
     assert out["hlTail"] is True, out
 
 
-def test_the_3d_view_still_only_follows_the_dim_this_round():
-    """Scope pin (his ruling: 2D only, 3D gets a P line, not code)."""
+def test_the_3d_view_rings_the_isolated_class_as_well():
+    """His P124 ruling (2026-11-23): 3D gets the same ring, not just the dim."""
     js = (TEMPLATE_DIR / "app3d.js").read_text(encoding="utf-8")
     assert "return plot._dim(p) ? DIM_ALPHA : plot._alpha(p);" in js
-    assert "_highlighted" not in js
+    assert "if (plot._highlighted(p)) {" in js
+    assert "var HL_RING_COLOR = '#1b252e';" in js

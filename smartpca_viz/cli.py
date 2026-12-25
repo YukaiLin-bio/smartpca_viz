@@ -20,8 +20,10 @@ from smartpca_viz.config import (
 from smartpca_viz.parser import (
     parse_evec,
     parse_eval,
+    parse_extra_pcs,
     parse_metadata,
     parse_poplist_groups,
+    parse_sample_metadata,
     parse_targets,
     merge_data,
     build_orders,
@@ -143,6 +145,19 @@ AUTO-DETECTION
         "with at least 3 PC columns",
     )
     parser.add_argument(
+        "--sample-meta",
+        type=Path,
+        help="Optional sample-level metadata CSV/TSV with a 'sample_id' column and "
+        "arbitrary extra columns (such as date_bp, coverage, snps, site, sex) for "
+        "interactive HTML filtering, coloring, and tooltips without changing the merged CSV",
+    )
+    parser.add_argument(
+        "--html-extra-pcs",
+        action="store_true",
+        help="Include up to html_max_pcs PCs and eigenvalues in the interactive HTML "
+        "for axis switching and scree plot without changing the merged CSV",
+    )
+    parser.add_argument(
         "--ai-model",
         help="Model name the interactive page's assistant panel pre-fills, in place "
         "of the shipped default deepseek-v4-flash. Only the name is carried here: "
@@ -187,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         config["modern_background"] = True
     if args.view_3d:
         config["view_3d"] = True
+    if args.html_extra_pcs:
+        config["html_extra_pcs"] = True
     if args.ai_model:
         config["ai_model"] = args.ai_model
     if args.modern_groups:
@@ -323,6 +340,19 @@ def main(argv: list[str] | None = None) -> int:
             targets, target_warnings = parse_targets(args.targets)
             warnings.extend(target_warnings)
             info("Read target samples")
+
+            sample_meta, sample_meta_warnings = parse_sample_metadata(args.sample_meta)
+            warnings.extend(sample_meta_warnings)
+            if sample_meta is not None:
+                info(f"Read sample metadata ({len(sample_meta['columns'])} columns)")
+
+            extra_pcs = None
+            if config.get("view_3d") or config.get("html_extra_pcs"):
+                extra_pcs = parse_extra_pcs(
+                    args.evec,
+                    num_pc=args.num_pc,
+                    max_pcs=config.get("html_max_pcs", 10),
+                )
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
@@ -384,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
             generate_interactive_html(
                 output_files[0], merged, group_order, pop_order, styles, eigvals, config, project,
                 kde_image=kde_image,
+                extra_pcs=extra_pcs,
+                sample_meta=sample_meta,
             )
             info("Generated interactive HTML")
 

@@ -248,15 +248,36 @@
 
   var style = document.createElement('style');
   style.textContent =
-    '#plot3d{grid-area:1/1;width:100%;height:100%;display:none;background:#fff;'
+    '#plot3d{grid-area:1/1;position:relative;z-index:1;width:100%;height:100%;display:none;background:#fff;'
     + 'touch-action:none;outline:none;cursor:grab}'
     + '#plot3d.dragging{cursor:grabbing}'
     + '#plot3d:focus-visible{outline:2px solid #145aa0;outline-offset:-2px}'
     + '.plot3d-note{position:absolute;left:50%;top:6px;transform:translateX(-50%);'
-    + 'max-width:min(76%,720px);padding:3px 9px;border:1px solid #d0d7de;'
+    + 'max-width:min(56%,560px);padding:3px 9px;border:1px solid #d0d7de;'
     + 'border-radius:8px;background:rgba(255,255,255,.92);font-size:10.5px;'
     + 'line-height:1.3;color:#5c6a77;text-align:center;pointer-events:none;'
-    + 'z-index:3;display:none}';
+    + 'z-index:3;display:none}'
+    + '.plot3d-bar{position:absolute;bottom:36px;left:50%;transform:translateX(-50%);'
+    + 'z-index:5;display:none;align-items:center;gap:4px;flex-wrap:wrap;'
+    + 'max-width:calc(100% - 24px);padding:4px 6px;border-radius:10px;'
+    + 'border:1px solid var(--border,#d0d7de);'
+    + 'background:var(--chrome,rgba(255,255,255,.78));'
+    + 'backdrop-filter:blur(14px) saturate(160%);'
+    + '-webkit-backdrop-filter:blur(14px) saturate(160%);'
+    + 'box-shadow:var(--lift-md,0 4px 14px rgba(16,24,40,.12))}'
+    + '.plot3d-bar button{margin:0;padding:3px 8px;font-size:11px;line-height:1.25;'
+    + 'border-radius:6px;white-space:nowrap}'
+    + '.plot3d-bar .plot3d-sep{width:1px;height:16px;'
+    + 'background:var(--border,#d0d7de);margin:0 2px}'
+    + '[data-theme="dark"] #plot3d{background:#141820}'
+    + '[data-theme="dark"] .plot3d-note{background:rgba(20,24,32,.9);'
+    + 'border-color:var(--border,#2d3644);color:var(--muted,#9aa7b4)}'
+    + '@media (max-width:900px){.plot3d-note{top:46px;max-width:calc(100% - 20px)}'
+    + '.plot3d-bar{bottom:34px}}'
+    + '@media (prefers-reduced-transparency:reduce){.plot3d-bar{'
+    + 'backdrop-filter:none;-webkit-backdrop-filter:none;'
+    + 'background:var(--surface,#fff)}}'
+    + '@media print{.plot3d-bar,.plot3d-note{display:none!important}}';
   document.head.appendChild(style);
 
   var canvas = document.createElement('canvas');
@@ -269,6 +290,45 @@
   note.className = 'plot3d-note';
   note.textContent = DEFAULT_NOTE_TEXT;
   plot.svg.parentNode.appendChild(note);
+
+  var bar = document.createElement('div');
+  bar.className = 'plot3d-bar';
+  bar.setAttribute('role', 'toolbar');
+  bar.setAttribute('aria-label', '3D camera controls');
+
+  function makeBarBtn(id, text, cls, title) {
+    var b = document.createElement('button');
+    b.id = id;
+    b.type = 'button';
+    if (cls) b.className = cls;
+    b.textContent = text;
+    if (title) b.title = title;
+    bar.appendChild(b);
+    return b;
+  }
+
+  var orthoBtn = makeBarBtn('toggleOrtho3d', 'Persp', 'toggle',
+    'Toggle perspective / orthographic projection');
+  orthoBtn.setAttribute('aria-pressed', 'false');
+
+  var barSep1 = document.createElement('span');
+  barSep1.className = 'plot3d-sep';
+  bar.appendChild(barSep1);
+
+  var xyBtn = makeBarBtn('view3dXY', 'XY', '', 'Snap camera to PC1 / PC2 plane');
+  var xzBtn = makeBarBtn('view3dXZ', 'XZ', '', 'Snap camera to PC1 / PC3 plane');
+  var yzBtn = makeBarBtn('view3dYZ', 'YZ', '', 'Snap camera to PC2 / PC3 plane');
+  var isoBtn = makeBarBtn('view3dIso', 'Iso', '', 'Reset to default isometric view');
+
+  var barSep2 = document.createElement('span');
+  barSep2.className = 'plot3d-sep';
+  bar.appendChild(barSep2);
+
+  var centroidBtn = makeBarBtn('toggleCentroids3d', 'Centroid links', 'toggle',
+    'Show lines from each target to its nearest reference centroid');
+  centroidBtn.setAttribute('aria-pressed', 'false');
+
+  plot.svg.parentNode.appendChild(bar);
 
   var toggle = document.createElement('button');
   toggle.id = 'toggle3d';
@@ -338,23 +398,82 @@
 
   var scene = new THREE.Scene();
   scene.background = new THREE.Color(0xffffff);
-  var camera = new THREE.PerspectiveCamera(50, 1, 0.02, 50);
+  var projMode = 'persp';
+  var orbitTarget = [0, 0, 0];
+  var perspCamera = new THREE.PerspectiveCamera(50, 1, 0.02, 50);
+  var orthoCamera = null;
+  var camera = perspCamera;
   var UNIT = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0),
     new THREE.Vector3(0, 0, 1)];
+  var cageMat = new THREE.LineBasicMaterial({ color: 0xd0d7de });
+  var axisMats = [];
+  var textMats = [];
+  var centroidsOn = false;
+  var centroidObj = null;
+
+  function isDarkTheme() {
+    return !!(document.documentElement
+      && document.documentElement.getAttribute('data-theme') === 'dark');
+  }
+
+  function centroidColorHex(forceLight) {
+    return (!forceLight && isDarkTheme()) ? '#7ab8ff' : '#4477aa';
+  }
+
+  function syncOrthoFrustum(w, h) {
+    if (!orthoCamera) return;
+    var vw = Math.max(1, w || canvas.clientWidth || plot.svg.clientWidth || 900);
+    var vh = Math.max(1, h || canvas.clientHeight || plot.svg.clientHeight || 650);
+    var aspect = vw / vh;
+    var halfH = dist * Math.tan(perspCamera.fov * (Math.PI / 360));
+    var halfW = halfH * aspect;
+    orthoCamera.left = -halfW;
+    orthoCamera.right = halfW;
+    orthoCamera.top = halfH;
+    orthoCamera.bottom = -halfH;
+    orthoCamera.near = 0.02;
+    orthoCamera.far = 60;
+    orthoCamera.updateProjectionMatrix();
+  }
+
+  function ensureOrthoCamera() {
+    if (!orthoCamera) {
+      orthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.02, 60);
+      syncOrthoFrustum(
+        canvas.clientWidth || plot.svg.clientWidth || 900,
+        canvas.clientHeight || plot.svg.clientHeight || 650
+      );
+    }
+    return orthoCamera;
+  }
+
+  function setProjection(next) {
+    projMode = next === 'ortho' ? 'ortho' : 'persp';
+    var ortho = projMode === 'ortho';
+    camera = ortho ? ensureOrthoCamera() : perspCamera;
+    if (ortho) syncOrthoFrustum();
+    orthoBtn.textContent = ortho ? 'Ortho' : 'Persp';
+    orthoBtn.classList[ortho ? 'add' : 'remove']('on');
+    orthoBtn.setAttribute('aria-pressed', ortho ? 'true' : 'false');
+    if (window.pca3d) window.pca3d.camera = camera;
+    if (mode === '3d') render();
+  }
 
   scene.add(new THREE.LineSegments(
     new THREE.EdgesGeometry(new THREE.BoxGeometry(2, 2, 2)),
-    new THREE.LineBasicMaterial({ color: 0xd0d7de })
+    cageMat
   ));
 
   // Each axis is drawn across the whole cube, through the origin, so the reader
   // can tell which way a cluster is tilted without a second reference frame.
   for (var ai = 0; ai < 3; ai++) {
+    var axisMat = new THREE.LineBasicMaterial({ color: 0x9aa6b2 });
+    axisMats.push(axisMat);
     scene.add(new THREE.Line(
       new THREE.BufferGeometry().setFromPoints([
         UNIT[ai].clone().multiplyScalar(-1), UNIT[ai].clone()
       ]),
-      new THREE.LineBasicMaterial({ color: 0x9aa6b2 })
+      axisMat
     ));
   }
 
@@ -373,17 +492,20 @@
     c.height = px + 8;
     var ctx = c.getContext('2d');
     ctx.font = font;
-    ctx.fillStyle = LABEL_HEX;
+    ctx.fillStyle = '#ffffff';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, 4, c.height / 2);
     var tex = new THREE.CanvasTexture(c);
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
-    var sprite = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex, depthTest: false, transparent: true,
+    var mat = new THREE.SpriteMaterial({
+      map: tex, color: isDarkTheme() ? '#c9d1d9' : LABEL_HEX,
+      depthTest: false, transparent: true,
       sizeAttenuation: !screenFixed
-    }));
+    });
+    textMats.push(mat);
+    var sprite = new THREE.Sprite(mat);
     sprite.scale.set(scale * (w / (px + 8)), scale, 1);
     sprite.renderOrder = 2;
     // The canvas's own proportions: what a screen-fixed plate has to keep so a
@@ -782,6 +904,7 @@
     // both read state that this function has just walked over.
     drawEnvelope();
     buildNames();
+    buildCentroidLinks();
   }
 
   function rebuildSelection() {
@@ -1167,12 +1290,118 @@
     nameHidden++;
   }
 
+  function applySceneTheme(forceLight) {
+    var dark = !forceLight && isDarkTheme();
+    scene.background.set(dark ? 0x141820 : 0xffffff);
+    canvas.style.background = dark ? '#141820' : '#fff';
+    cageMat.color.set(dark ? 0x3b4658 : 0xd0d7de);
+    for (var i = 0; i < axisMats.length; i++) {
+      axisMats[i].color.set(dark ? 0x627286 : 0x9aa6b2);
+    }
+    var txtColor = dark ? '#c9d1d9' : LABEL_HEX;
+    for (var j = 0; j < textMats.length; j++) {
+      textMats[j].color.set(txtColor);
+    }
+    if (leaderObj && leaderObj.material) {
+      leaderObj.material.color.set(txtColor);
+    }
+    if (centroidObj && centroidObj.material) {
+      centroidObj.material.color.set(centroidColorHex(forceLight));
+    }
+  }
+
+  function disposeCentroidLines() {
+    if (!centroidObj) return;
+    scene.remove(centroidObj);
+    centroidObj.geometry.dispose();
+    centroidObj.material.dispose();
+    centroidObj = null;
+  }
+
+  function buildCentroidLinks() {
+    disposeCentroidLines();
+    if (!centroidsOn) return;
+    var popAcc = Object.create(null);
+    var grpAcc = Object.create(null);
+    var targets = [];
+    var w = [0, 0, 0];
+    for (var i = 0; i < points.length; i++) {
+      var p = points[i];
+      if (!plot._visible(p) || !hasValidPC3(p)) continue;
+      worldOf(p, box, w);
+      if (p.is_target) {
+        targets.push({ x: w[0], y: w[1], z: w[2] });
+      } else {
+        var popKey = p.population === null || p.population === undefined ? '' : String(p.population);
+        if (popKey !== '') {
+          if (!popAcc[popKey]) popAcc[popKey] = { sx: 0, sy: 0, sz: 0, n: 0 };
+          popAcc[popKey].sx += w[0];
+          popAcc[popKey].sy += w[1];
+          popAcc[popKey].sz += w[2];
+          popAcc[popKey].n++;
+        }
+        var grpKey = p.group === null || p.group === undefined ? '' : String(p.group);
+        if (grpKey !== '') {
+          if (!grpAcc[grpKey]) grpAcc[grpKey] = { sx: 0, sy: 0, sz: 0, n: 0 };
+          grpAcc[grpKey].sx += w[0];
+          grpAcc[grpKey].sy += w[1];
+          grpAcc[grpKey].sz += w[2];
+          grpAcc[grpKey].n++;
+        }
+      }
+    }
+    var refList = [];
+    var popKeys = Object.keys(popAcc);
+    for (var pk = 0; pk < popKeys.length; pk++) {
+      var pa = popAcc[popKeys[pk]];
+      if (pa.n >= 1) refList.push([pa.sx / pa.n, pa.sy / pa.n, pa.sz / pa.n]);
+    }
+    if (!refList.length) {
+      var grpKeys = Object.keys(grpAcc);
+      for (var gk = 0; gk < grpKeys.length; gk++) {
+        var ga = grpAcc[grpKeys[gk]];
+        if (ga.n >= 1) refList.push([ga.sx / ga.n, ga.sy / ga.n, ga.sz / ga.n]);
+      }
+    }
+    if (!targets.length || !refList.length) return;
+    var segPos = new Float32Array(targets.length * 6);
+    var used = 0;
+    for (var ti = 0; ti < targets.length; ti++) {
+      var tp = targets[ti];
+      var best = null, bestD2 = Infinity;
+      for (var ri = 0; ri < refList.length; ri++) {
+        var rc = refList[ri];
+        var dx = tp.x - rc[0], dy = tp.y - rc[1], dz = tp.z - rc[2];
+        var d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < bestD2) { bestD2 = d2; best = rc; }
+      }
+      if (!best) continue;
+      segPos[used++] = tp.x; segPos[used++] = tp.y; segPos[used++] = tp.z;
+      segPos[used++] = best[0]; segPos[used++] = best[1]; segPos[used++] = best[2];
+    }
+    if (!used) return;
+    var geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(segPos.slice(0, used), 3));
+    var mat = new THREE.LineBasicMaterial({
+      color: centroidColorHex(false),
+      transparent: false,
+      depthTest: false,
+      depthWrite: false
+    });
+    centroidObj = new THREE.LineSegments(geo, mat);
+    centroidObj.renderOrder = LEADER_ORDER;
+    centroidObj.frustumCulled = false;
+    scene.add(centroidObj);
+  }
+
   function layoutNames() {
     nameShown = 0; nameHidden = 0;
     if (!nameOrder.length) { leaderObj.visible = false; return; }
     var vh = canvas.clientHeight || plot.svg.clientHeight || 650;
     var vw = canvas.clientWidth || plot.svg.clientWidth || 900;
     var perPx = 2 * Math.tan(camera.fov * (Math.PI / 360)) / vh;
+    var ortho = projMode === 'ortho';
+    if (ortho) perPx = (camera.top - camera.bottom) / vh;
     var plate = NAME_PLATE_PX * perPx;
     declutter = Object.create(null);
     layoutOrder.length = 0;
@@ -1200,7 +1429,7 @@
     });
     for (var k = 0; k < layoutOrder.length; k++) {
       var t = nameTags[layoutOrder[k]];
-      var up = perPx * t.depth;                  // world units per CSS px, here
+      var up = ortho ? perPx : perPx * t.depth;  // world units per CSS px, here
       var wide = plate * t.aspect;
       var placed = false;
       for (var q = 0; q < NAME_RINGS && !placed; q++) {
@@ -1246,13 +1475,15 @@
 
   function placeCamera() {
     var cp = Math.cos(pitch);
+    var camDist = projMode === 'ortho' ? Math.max(dist, 6) : dist;
+    if (projMode === 'ortho') syncOrthoFrustum();
     camera.position.set(
-      dist * cp * Math.sin(yaw),
-      dist * Math.sin(pitch),
-      dist * cp * Math.cos(yaw)
+      orbitTarget[0] + camDist * cp * Math.sin(yaw),
+      orbitTarget[1] + camDist * Math.sin(pitch),
+      orbitTarget[2] + camDist * cp * Math.cos(yaw)
     );
     camera.up.set(0, 1, 0);
-    camera.lookAt(0, 0, 0);
+    camera.lookAt(orbitTarget[0], orbitTarget[1], orbitTarget[2]);
     camera.updateMatrixWorld();
     camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
   }
@@ -1291,8 +1522,9 @@
         renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
         renderer.setSize(w, h, false);
       }
-      camera.aspect = w / Math.max(1, h);
-      camera.updateProjectionMatrix();
+      perspCamera.aspect = w / Math.max(1, h);
+      perspCamera.updateProjectionMatrix();
+      syncOrthoFrustum(w, h);
     }
     updateNoteOffset();
   }
@@ -1506,6 +1738,7 @@
     var on = mode === '3d';
     canvas.style.display = on ? 'block' : 'none';
     note.style.display = on ? 'block' : 'none';
+    bar.style.display = on ? 'flex' : 'none';
     if (on && !contextLost) note.textContent = DEFAULT_NOTE_TEXT;
     exportBtn.disabled = !on || contextLost;
     labelBtn.disabled = !on;
@@ -1522,6 +1755,7 @@
       // the frame the reader last saw, so switching back to 2D resumes there
       // instead of jumping to a destination nobody watched it reach.
       if (plot._stopViewTravel) plot._stopViewTravel();
+      applySceneTheme(false);
       updateNoteOffset();
       updateStatusBar3d();
       dirty = true;
@@ -1550,6 +1784,30 @@
     dirty = true;
     render();
     plot._scheduleHashWrite();
+  };
+
+  orthoBtn.onclick = function () {
+    setProjection(projMode === 'ortho' ? 'persp' : 'ortho');
+  };
+
+  function snapAxisView(nextYaw, nextPitch) {
+    yaw = wrapYaw(nextYaw);
+    pitch = clamp(nextPitch, -PITCH_LIMIT, PITCH_LIMIT);
+    if (mode === '3d') render();
+    plot._scheduleHashWrite();
+  }
+
+  xyBtn.onclick = function () { snapAxisView(0, 0); };
+  xzBtn.onclick = function () { snapAxisView(0, -PITCH_LIMIT); };
+  yzBtn.onclick = function () { snapAxisView(Math.PI / 2, 0); };
+  isoBtn.onclick = function () { resetView(); };
+
+  centroidBtn.onclick = function () {
+    centroidsOn = !centroidsOn;
+    centroidBtn.classList[centroidsOn ? 'add' : 'remove']('on');
+    centroidBtn.setAttribute('aria-pressed', centroidsOn ? 'true' : 'false');
+    buildCentroidLinks();
+    if (mode === '3d') render();
   };
 
   /* ────────────────────────────────────────────────────────────────
@@ -1603,10 +1861,35 @@
     plot._scheduleHashWrite();
   }, { passive: false });
 
-  canvas.addEventListener('dblclick', function () { resetView(); });
+  canvas.addEventListener('dblclick', function (ev) {
+    if (mode !== '3d') return;
+    var h = hitUnder(ev);
+    if (!h) { resetView(); return; }
+    if (ev.shiftKey) {
+      var clicked = points[h.idx];
+      var byPop = plot.state.colorBy === 'population';
+      var cls = byPop ? clicked.population : clicked.group;
+      var sx = 0, sy = 0, sz = 0, n = 0;
+      var wc = [0, 0, 0];
+      for (var i = 0; i < points.length; i++) {
+        var p = points[i];
+        if (!plot._visible(p) || !hasValidPC3(p)) continue;
+        if ((byPop ? p.population : p.group) !== cls) continue;
+        worldOf(p, box, wc);
+        sx += wc[0]; sy += wc[1]; sz += wc[2]; n++;
+      }
+      if (n > 0) orbitTarget = [sx / n, sy / n, sz / n];
+      else orbitTarget = [h.x, h.y, h.z];
+    } else {
+      orbitTarget = [h.x, h.y, h.z];
+    }
+    scheduleRender();
+    plot._scheduleHashWrite();
+  });
 
   function resetView() {
     yaw = DEF_YAW; pitch = DEF_PITCH; dist = DEF_DIST;
+    orbitTarget = [0, 0, 0];
     render();
     plot._scheduleHashWrite();
   }
@@ -1738,8 +2021,11 @@
 
   exportBtn.onclick = function () {
     if (mode !== '3d' || !renderer || contextLost) return;
+    var wasDark = isDarkTheme();
+    if (wasDark) applySceneTheme(true);
     flushRender();
     if (renderer.getContext && renderer.getContext().isContextLost()) {
+      if (wasDark) { applySceneTheme(false); flushRender(); }
       window.alert('3D PNG export failed: WebGL context is lost.');
       return;
     }
@@ -1752,16 +2038,33 @@
       document.body.removeChild(a);
     } catch (e) {
       window.alert('3D PNG export failed: ' + e.message);
+    } finally {
+      if (wasDark) { applySceneTheme(false); flushRender(); }
     }
   };
 
   // Dragging a window edge fires this continuously; one draw per frame is enough.
   window.addEventListener('resize', scheduleRender);
 
+  var themeObs = null;
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    themeObs = new MutationObserver(function () {
+      applySceneTheme(false);
+      if (mode === '3d') {
+        dirty = true;
+        scheduleRender();
+      }
+    });
+    themeObs.observe(document.documentElement, {
+      attributes: true, attributeFilter: ['data-theme']
+    });
+  }
+
   /* ────────────────────────────────────────────────────────────────
      Boot
      ──────────────────────────────────────────────────────────────── */
 
+  applySceneTheme(false);
   readD3(location.hash);
   dirty = true;
   if (mode === '3d') render();

@@ -754,6 +754,195 @@ def parse_targets(
     return targets, warnings
 
 
+# ─── HTML-only optional inputs (extra PCs & sample metadata) ────
+
+
+_MISSING_META_TOKENS = frozenset({"", "na", "n/a", "nan", "null", ".", "-"})
+
+
+def parse_extra_pcs(
+    path: Path,
+    num_pc: int | None = None,
+    max_pcs: int = 10,
+) -> dict[str, Any] | None:
+    """Parse up to ``max_pcs`` PC columns aligned with ``parse_evec`` output.
+
+    Reuses ``parse_evec`` so comment handling, ``#eigvals`` parsing, explicit
+    ``num_pc`` enforcement, and row filtering stay identical. Returns
+    ``{"names": ["PC1", ...], "rows": [[...], ...]}`` or ``None`` if the file
+    is missing, yields no rows, or has fewer than 2 PC columns.
+    """
+    if not path.is_file():
+        return None
+    if (
+        isinstance(max_pcs, bool)
+        or not isinstance(max_pcs, (int, float))
+        or not math.isfinite(max_pcs)
+    ):
+        cap = 10
+    else:
+        cap = max(2, int(max_pcs))
+
+    rows, _eigvals, _warnings = parse_evec(path, num_pc=num_pc)
+    if not rows:
+        return None
+
+    pc_indices = sorted(
+        int(key[2:]) for key in rows[0] if key.startswith("PC") and key[2:].isdigit()
+    )[:cap]
+    if len(pc_indices) < 2:
+        return None
+
+    names = [f"PC{idx}" for idx in pc_indices]
+    extra_rows: list[list[float | None]] = []
+    for row in rows:
+        vals: list[float | None] = []
+        for name in names:
+            v = row.get(name)
+            if (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+            ):
+                vals.append(None)
+            else:
+                vals.append(float(v))
+        extra_rows.append(vals)
+
+    return {"names": names, "rows": extra_rows}
+
+
+def parse_sample_metadata(
+    path: Path | None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Parse optional sample-level metadata CSV/TSV for HTML-only enrichment.
+
+    Requires a ``sample_id`` column and preserves all other non-empty columns.
+    Each extra column is typed as ``"numeric"`` when at least one non-missing
+    value exists and all non-missing values parse as finite floats (ignoring
+    ``NA``/``N/A``/``nan``/``null``/``.``/``-`` and blanks), else
+    ``"categorical"``. Returns ``(metadata_dict_or_None, warnings)``.
+    """
+    warnings: list[str] = []
+    if path is None:
+        return None, warnings
+
+    file_warnings = check_file_exists(path, "Sample metadata file")
+    if file_warnings:
+        warnings.extend(file_warnings)
+        return None, warnings
+
+    table = _read_delimited_table(path, "sample metadata")
+    if table is None:
+        warnings.append(f"[parser] No valid sample metadata entries found in: {path}")
+        return None, warnings
+
+    fieldnames, table_rows = table
+    if not fieldnames or "sample_id" not in fieldnames:
+        raise ValueError(
+            f"Sample metadata {path} must contain 'sample_id' column. "
+            f"Found: {fieldnames}"
+        )
+
+    extra_cols = list(
+        dict.fromkeys(name for name in fieldnames if name and name != "sample_id")
+    )
+    if not extra_cols:
+        warnings.append(
+            f"[parser] Sample metadata {path.name} has no extra columns beyond "
+            "'sample_id'; skipping HTML sample metadata"
+        )
+        return None, warnings
+
+    raw_by_sample: dict[str, dict[str, str | None]] = {}
+    for row_no, row in table_rows:
+        sample_id = (row.get("sample_id") or "").strip()
+        if not sample_id:
+            warnings.append(
+                f"[parser] Sample metadata row {row_no}: missing sample_id, skipping"
+            )
+            continue
+        if sample_id in raw_by_sample:
+            warnings.append(
+                f"[parser] Duplicate sample_id in sample metadata: {sample_id!r}; "
+                "keeping first"
+            )
+            continue
+        entry: dict[str, str | None] = {}
+        for col in extra_cols:
+            raw = (row.get(col) or "").strip()
+            entry[col] = None if raw.lower() in _MISSING_META_TOKENS else raw
+        raw_by_sample[sample_id] = entry
+
+    if not raw_by_sample:
+        warnings.append(f"[parser] No valid sample metadata entries found in: {path}")
+        return None, warnings
+
+    columns: list[dict[str, Any]] = []
+    col_types: dict[str, str] = {}
+    parsed_numeric: dict[str, dict[str, float]] = {}
+
+    for col in extra_cols:
+        non_missing = [
+            (sid, vals[col])
+            for sid, vals in raw_by_sample.items()
+            if vals[col] is not None
+        ]
+        is_numeric = False
+        nums_map: dict[str, float] = {}
+        if non_missing:
+            is_numeric = True
+            for sid, raw_val in non_missing:
+                assert raw_val is not None
+                try:
+                    num = float(raw_val)
+                except ValueError:
+                    is_numeric = False
+                    break
+                if not math.isfinite(num):
+                    is_numeric = False
+                    break
+                nums_map[sid] = num
+
+        if is_numeric:
+            col_types[col] = "numeric"
+            parsed_numeric[col] = nums_map
+            nums = list(nums_map.values())
+            columns.append(
+                {
+                    "name": col,
+                    "type": "numeric",
+                    "values": None,
+                    "min": min(nums),
+                    "max": max(nums),
+                }
+            )
+        else:
+            col_types[col] = "categorical"
+            unique_vals = sorted({raw_val for _sid, raw_val in non_missing if raw_val is not None})
+            columns.append(
+                {
+                    "name": col,
+                    "type": "categorical",
+                    "values": unique_vals,
+                    "min": None,
+                    "max": None,
+                }
+            )
+
+    by_sample: dict[str, dict[str, float | str | None]] = {}
+    for sid, vals in raw_by_sample.items():
+        typed: dict[str, float | str | None] = {}
+        for col in extra_cols:
+            if col_types[col] == "numeric":
+                typed[col] = parsed_numeric[col].get(sid)
+            else:
+                typed[col] = vals[col]
+        by_sample[sid] = typed
+
+    return {"columns": columns, "bySample": by_sample}, warnings
+
+
 # ─── Data merging ────────────────────────────────────────────────
 
 

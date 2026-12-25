@@ -106,7 +106,9 @@ print(result.warnings)
 | `--config` | YAML 配置文件路径 |
 | `--project` | 输出文件名前缀（自动清洗非法字符并按 UTF-8 字节上限截断） |
 | `--out` | 输出目录（默认 `output`） |
-| `--view-3d` | 开启第三主成分（PC3）输出与 3D 交互视图 |
+| `--view-3d` | 开启第三主成分（PC3）输出与 3D 交互视图（并自动携带额外 PC 与特征值用于轴切换与碎石图） |
+| `--html-extra-pcs` | 仅在交互 HTML 中携带最多 `html_max_pcs`（默认 10）个 PC 与特征值（不改动 CSV 列） |
+| `--sample-meta` | 可选样本级元信息文件（CSV/TSV，须含 `sample_id` 及任意额外列，如 `date_bp`、`coverage`、`site`），用于悬停展示、范围筛选与连续/分类着色 |
 | `--ai-model` | 交互页面 AI 助手面板的预填模型名（默认 `deepseek-v4-flash`）。**不接收也不写入 API Key**，密钥仅在浏览器使用时手动填入 |
 | `--version` | 显示版本号 |
 
@@ -129,7 +131,12 @@ print(result.warnings)
 每次运行在 `--out` 目录下生成：
 
 - `<project>_pca_plot.pdf`：出版级主图（Nature 风格下同时输出 `.svg`；若 `output_formats` 含 `png` / `tiff` 则一并写出）
-- `<project>_pca_interactive.html`：单文件离线可打开的交互式 PCA 页面（支持平移/缩放/框选/框缩、图例面板拖拽与高亮、95% 置信椭圆、URL hash 视图分享、SVG/PNG/PDF/CSV 导出；启用 `--view-3d` 且存在有效 PC3 时附带 3D 视图）
+- `<project>_pca_interactive.html`：单文件离线可打开的交互式 PCA 页面，内置：
+  - 2D 浏览与选择：平移/缩放/矩形框选/框缩、**自由套索（Lasso）**、**PC 轴切换与碎石图（Scree Plot）**、**kNN 最近邻与质心距离（含一键复制 TSV / 群体列表）**
+  - 叠加与筛选：**凸包 / 95% 椭圆 / 质心 ±1 SD 十字线**、可选 `--sample-meta` 数值滑块/分类筛选与连续着色、**可拖拽单点标签与引线**、**小地图（Minimap）** 与 **目标放大框（Target inset）**
+  - 界面与效率：**可折叠侧栏与窄屏抽屉**、**深色模式**、**EN / 中文切换**（默认跟随 `pdf_language`）、**撤销/重做（Ctrl/Cmd+Z）**、**快捷键帮助（`?`）**、实时联想/`/正则/`/批量 ID 搜索、列表样本数与自定义改色、高密度 **2D Canvas 渲染层**（可自动或手动切换）
+  - 导出与分享：URL hash 分享、**Nature 单栏 / 双栏 / PPT 预设**、透明背景 PNG、**仅主图 / 仅图例 SVG**、**视图覆盖配置 JSON/YAML**、带 kNN 的 AI 提示词复制（AI 端点默认锁定 `api.deepseek.com`，仅在手动勾选选项时允许本地 `127.0.0.1` / `localhost`）
+  - 可选 3D 视图（`--view-3d` 且存在有效 PC3）：**透视 / 正交投影切换**、`XY` / `XZ` / `YZ` / `Iso` 一键正视图、**双击聚焦**、**Target → 最近参考质心连线**、深色模式适配
 - `<project>_pca_report.pdf`：统计与参数报告 PDF
 - `<project>_pca_merged_data.csv`：合并后的样本坐标与分组表（文本列已做 CSV 公式注入转义）
 - `<project>_config.yaml`：本次运行实际生效的完整配置（可用于复现）

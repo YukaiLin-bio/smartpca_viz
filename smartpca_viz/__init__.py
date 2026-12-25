@@ -24,7 +24,9 @@ from smartpca_viz.config import (
 from smartpca_viz.parser import (
     parse_evec,
     parse_eval,
+    parse_extra_pcs,
     parse_metadata,
+    parse_sample_metadata,
     parse_targets,
     merge_data,
     build_orders,
@@ -62,11 +64,13 @@ class PCAVisualizer:
         eval_path: str | Path | None = None,
         meta_format: str = "auto",
         num_pc: int | None = None,
+        sample_meta: str | Path | None = None,
     ) -> None:
         self.evec_path = Path(evec)
         self.meta_path = Path(meta)
         self.targets_path = Path(targets) if targets else None
         self.eval_path = Path(eval_path) if eval_path else None
+        self.sample_meta_path = Path(sample_meta) if sample_meta else None
         self.meta_format = meta_format
         self.num_pc = num_pc
         self.config_path: Path | None = None
@@ -131,6 +135,17 @@ class PCAVisualizer:
         targets, target_warnings = parse_targets(self.targets_path)
         warnings.extend(target_warnings)
 
+        sample_meta, sample_meta_warnings = parse_sample_metadata(self.sample_meta_path)
+        warnings.extend(sample_meta_warnings)
+
+        extra_pcs = None
+        if self._config.get("view_3d") or self._config.get("html_extra_pcs"):
+            extra_pcs = parse_extra_pcs(
+                self.evec_path,
+                num_pc=self.num_pc,
+                max_pcs=self._config.get("html_max_pcs", 10),
+            )
+
         merged, merge_warnings = merge_data(pca_rows, metadata, targets, self._config)
         warnings.extend(merge_warnings)
         group_order, pop_order = build_orders(merged, pop_order, group_order)
@@ -149,6 +164,8 @@ class PCAVisualizer:
                 "targets": targets,
                 "eval_source": eval_source,
                 "eigenvalue_provenance": eigenvalue_provenance,
+                "extra_pcs": extra_pcs,
+                "sample_meta": sample_meta,
             },
             warnings,
         )
@@ -204,6 +221,8 @@ class PCAVisualizer:
             generate_interactive_html(
                 output_files[0], merged, group_order, pop_order, styles, eigvals,
                 self._config, project_prefix, kde_image=kde_image,
+                extra_pcs=data["extra_pcs"],
+                sample_meta=data["sample_meta"],
             )
             raster_paths, format_notes = raster_plot_paths(out_dir, project_prefix, self._config)
             warnings.extend(format_notes)
@@ -262,6 +281,10 @@ class PCAVisualizer:
                 cmd_parts.extend(["--config", str(self.config_path)])
             if self.num_pc is not None:
                 cmd_parts.extend(["--num-pc", str(self.num_pc)])
+            if self.sample_meta_path is not None:
+                cmd_parts.extend(["--sample-meta", str(self.sample_meta_path)])
+            if self._config.get("html_extra_pcs"):
+                cmd_parts.append("--html-extra-pcs")
             if project:
                 cmd_parts.extend(["--project", project])
             cmd_parts.extend(["--out", str(out_dir)])

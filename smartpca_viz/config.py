@@ -74,6 +74,9 @@ def default_config() -> dict[str, Any]:
         "modern_background_show_legend": False,
         "modern_background_labels": False,
         "html_use_webgl_threshold": 2000,
+        # Optional HTML-only payload extensions (never alter the merged CSV).
+        "html_extra_pcs": False,
+        "html_max_pcs": 10,
         "point_size": 5.0,
         "target_label_fontsize": 12,
         "pdf_width_in": 8.0,
@@ -399,6 +402,7 @@ POSITIVE_NUMBERS = (
     "pdf_nature_legend_max_rows",
     "pdf_dpi",
     "html_use_webgl_threshold",
+    "html_max_pcs",
     "kde_grid_size",
 )
 

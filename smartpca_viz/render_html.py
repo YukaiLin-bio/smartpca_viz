@@ -7,6 +7,8 @@ with a fallback that reads template files directly (string.Template).
 from __future__ import annotations
 
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -73,14 +75,18 @@ def _render_with_jinja2(
     )
 
 
+_TEMPLATE_TOKEN_RE = re.compile(r"\{\{ (payload_json|css_content|js_content) \}\}")
+
+
 def _render_with_string_template(payload_json: str, js_content: str) -> str:
-    """Render HTML using string.Template (stdlib fallback)."""
-    css = _read_template("styles.css")
+    """Render HTML using single-pass placeholder substitution (stdlib fallback)."""
+    replacements = {
+        "payload_json": payload_json,
+        "css_content": _read_template("styles.css"),
+        "js_content": js_content,
+    }
     html = _read_template("base.html")
-    html = html.replace("{{ payload_json }}", payload_json)
-    html = html.replace("{{ css_content }}", css)
-    html = html.replace("{{ js_content }}", js_content)
-    return html
+    return _TEMPLATE_TOKEN_RE.sub(lambda match: replacements[match.group(1)], html)
 
 
 def _script_body(with_3d: bool) -> str:
@@ -238,12 +244,25 @@ def record_print_width_mm(path: Path, width_mm: float) -> bool:
     (a page that already carries a width), which the caller logs rather than
     guesses.
     """
-    text = path.read_text(encoding="utf-8")
-    if _PRINT_WIDTH_TOKEN not in text:
+    if isinstance(width_mm, bool):
         return False
-    value = json.dumps(round(float(width_mm), 1))
-    path.write_text(
-        text.replace(_PRINT_WIDTH_TOKEN, '"printWidthMm": ' + value, 1),
-        encoding="utf-8",
+    try:
+        width = float(width_mm)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(width) or width <= 0:
+        return False
+
+    text = path.read_text(encoding="utf-8")
+    idx = text.rfind(_PRINT_WIDTH_TOKEN)
+    if idx == -1:
+        return False
+    value = json.dumps(round(width, 1))
+    patched = (
+        text[:idx]
+        + '"printWidthMm": '
+        + value
+        + text[idx + len(_PRINT_WIDTH_TOKEN):]
     )
+    path.write_text(patched, encoding="utf-8")
     return True

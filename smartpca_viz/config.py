@@ -9,6 +9,7 @@ boolean spellings behave the way a user expects of a `.yaml` file. The emitted
 from __future__ import annotations
 
 import difflib
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -209,6 +210,9 @@ def load_config(
     if not path.exists():
         warnings.append(f"[config] Config file not found: {path}")
         return config, warnings
+    if not path.is_file():
+        warnings.append(f"[config] Config path is not a file: {path}")
+        return config, warnings
     if not HAS_YAML:
         warnings.append(
             f"[config] PyYAML is not installed, so {path.name} was NOT read and "
@@ -263,6 +267,7 @@ def load_config(
                     f"[config] {key}: value is empty; keeping the default "
                     f"{config.get(key)!r}"
                 )
+                applied.add(key)
                 continue
         if key not in known:
             hint = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.6)
@@ -281,13 +286,51 @@ def load_config(
 # ─── Writing ───────────────────────────────────────────────────────
 
 # A scalar that a YAML parser would misread if written bare: '#...' is a comment,
-# 'no'/'on'/'~' are booleans/null, '1.2' becomes a number.
+# 'no'/'on'/'y'/'~' are booleans/null, '1.2'/'0x10'/'12:30'/'2026-01-01' become
+# non-strings, and control/line-break characters must be double-quoted escaped.
+# Written without re.VERBOSE so '#' and spaces are never parsed as regex comments.
 _YAML_AMBIGUOUS = re.compile(
-    r"""^[\s]|[\s]$|^[-?:,\[\]{}#&*!|>'"%@`]|[:\s]#|^[\s]*$"""
-    r"""|^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|yes|Yes|YES|no|No|NO|on|On|ON|off|Off|OFF)$"""
-    r"""|^[-+]?[0-9.]+(?:[eE][-+]?[0-9]+)?$""",
-    re.VERBOSE,
+    r"^\s|\s$|^\s*$"
+    r"""|^[-?:,\[\]{}#&*!|>'"%@`]"""
+    r"|:\s|:$|\s#"
+    r"|[\x00-\x1f\x7f\u0085\u2028\u2029]"
+    r"|^(?:---|\.\.\.)$"
+    r"|^(?:~|null|true|false|yes|no|on|off|y|n)$"
+    r"|^[+-]?(?:\.(?:inf|nan)|(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?)$"
+    r"|^[+-]?0[xXoObB][0-9a-fA-F_]+$"
+    r"|^[+-]?[0-9]+(?::[0-5]?[0-9])+(?:\.[0-9]*)?$"
+    r"|^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt\s][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})?)?$",
+    re.IGNORECASE,
 )
+
+
+def _escape_yaml_double_quoted(text: str) -> str:
+    """Escape a string as a double-quoted YAML scalar that round-trips losslessly."""
+    parts: list[str] = ['"']
+    for ch in text:
+        code = ord(ch)
+        if ch == "\\":
+            parts.append("\\\\")
+        elif ch == '"':
+            parts.append('\\"')
+        elif ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        elif ch == "\t":
+            parts.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            parts.append(f"\\x{code:02x}")
+        elif ch == "\u0085":
+            parts.append("\\N")
+        elif ch == "\u2028":
+            parts.append("\\L")
+        elif ch == "\u2029":
+            parts.append("\\P")
+        else:
+            parts.append(ch)
+    parts.append('"')
+    return "".join(parts)
 
 
 def _yaml_scalar(value: Any) -> str:
@@ -295,11 +338,17 @@ def _yaml_scalar(value: Any) -> str:
         return "true" if value else "false"
     if value is None:
         return "null"
-    if isinstance(value, (int, float)):
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ".nan"
+        if math.isinf(value):
+            return ".inf" if value > 0 else "-.inf"
+        return str(value)
+    if isinstance(value, int):
         return str(value)
     text = str(value)
     if _YAML_AMBIGUOUS.search(text):
-        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return _escape_yaml_double_quoted(text)
     return text
 
 
@@ -389,8 +438,10 @@ def validate_config(config: dict[str, Any]) -> list[str]:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             warnings.append(f"[config] {key} must be a number, got {value!r}")
-        elif value <= 0:
-            warnings.append(f"[config] {key} must be a positive number, got {value!r}")
+        elif not math.isfinite(value) or value <= 0:
+            warnings.append(
+                f"[config] {key} must be a finite positive number, got {value!r}"
+            )
 
     tiers = config.get("pdf_nature_width_tiers")
     if tiers is not None:
@@ -401,7 +452,12 @@ def validate_config(config: dict[str, Any]) -> list[str]:
             )
         else:
             for value in tiers:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value <= 0
+                ):
                     warnings.append(
                         f"[config] pdf_nature_width_tiers: {value!r} is not a "
                         "positive width in mm"
@@ -413,7 +469,7 @@ def validate_config(config: dict[str, Any]) -> list[str]:
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             warnings.append(f"[config] {key} must be a number, got {value!r}")
-        elif not 0 <= value <= 1:
+        elif not math.isfinite(value) or not 0 <= value <= 1:
             warnings.append(f"[config] {key} must be between 0 and 1, got {value!r}")
 
     for key in COLOR_KEYS:
@@ -436,7 +492,9 @@ def validate_config(config: dict[str, Any]) -> list[str]:
                 f"[config] output_formats {unknown} not in {sorted(OUTPUT_FORMATS)}"
             )
     elif formats is not None:
-        warnings.append("[config] output_formats should be a list")
+        warnings.append(
+            f"[config] output_formats should be a list, got {type(formats).__name__}"
+        )
 
     if config.get("pdf_style") == "nature" and config.get("publication_renderer") != "matplotlib":
         warnings.append(

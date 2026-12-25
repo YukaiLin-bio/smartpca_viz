@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from smartpca_viz.palette import hex_to_rgb
+from smartpca_viz.palette import hex_to_rgb, normalize_hex_color
 from smartpca_viz.parser import (
     bounds,
     explained_variance_labels,
@@ -37,6 +37,7 @@ class SimplePDF:
         self.current: list[str] = []
         self.width = 612.0
         self.height = 792.0
+        self._warned_non_latin1 = False
 
     def new_page(self, width: float = 612.0, height: float = 792.0) -> None:
         if self.current:
@@ -65,6 +66,13 @@ class SimplePDF:
         escaped = pdf_escape(value)
         self.raw(f"BT {font} {size:.1f} Tf {x:.2f} {y:.2f} Td ({escaped}) Tj ET")
 
+    def rotated_text(
+        self, x: float, y: float, value: str, size: float = 10, bold: bool = False
+    ) -> None:
+        font = "/F2" if bold else "/F1"
+        escaped = pdf_escape(value)
+        self.raw(f"BT {font} {size:.1f} Tf 0 1 -1 0 {x:.2f} {y:.2f} Tm ({escaped}) Tj ET")
+
     def line(self, x1: float, y1: float, x2: float, y2: float, width: float = 0.8) -> None:
         self.raw(f"{width:.2f} w {x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S")
 
@@ -73,7 +81,7 @@ class SimplePDF:
         self.raw(
             f"{x+r:.2f} {y:.2f} m {x+r:.2f} {y+c:.2f} {x+c:.2f} {y+r:.2f} {x:.2f} {y+r:.2f} c "
             f"{x-c:.2f} {y+r:.2f} {x-r:.2f} {y+c:.2f} {x-r:.2f} {y:.2f} c "
-            f"{x-c:.2f} {y-r:.2f} {x-c:.2f} {y-r:.2f} {x:.2f} {y-r:.2f} c "
+            f"{x-r:.2f} {y-c:.2f} {x-c:.2f} {y-r:.2f} {x:.2f} {y-r:.2f} c "
             f"{x+c:.2f} {y-r:.2f} {x+r:.2f} {y-c:.2f} {x+r:.2f} {y:.2f} c {'f' if fill else 'S'}"
         )
 
@@ -114,7 +122,18 @@ class SimplePDF:
                 f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.2f} {height:.2f}] "
                 f"/Resources {resources} /Contents {content_id} 0 R >>"
             )
-            stream = "\n".join(commands).encode("latin-1", "replace")
+            joined = "\n".join(commands)
+            try:
+                stream = joined.encode("latin-1")
+            except UnicodeEncodeError:
+                if not self._warned_non_latin1:
+                    print(
+                        "WARNING: SimplePDF supports Latin-1 only; non-Latin-1 "
+                        "characters were replaced with '?'",
+                        file=sys.stderr,
+                    )
+                    self._warned_non_latin1 = True
+                stream = joined.encode("latin-1", "replace")
             content_obj = b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"
             objects.append(page_obj.encode())
             objects.append(content_obj)
@@ -139,34 +158,100 @@ class SimplePDF:
 
 
 def pdf_escape(value: str) -> str:
-    return str(value).replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    cleaned = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return cleaned.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def plot_transform(
     rows: list[dict[str, Any]], x0: float, y0: float, w: float, h: float
 ) -> tuple:
     min_x, max_x, min_y, max_y = bounds(rows)
+    w = max(w, 10.0)
+    h = max(h, 10.0)
+    dx = max_x - min_x
+    dy = max_y - min_y
 
     def tx(x: float) -> float:
-        return x0 + (x - min_x) / (max_x - min_x) * w
+        return x0 + (w / 2.0 if dx == 0 else (x - min_x) / dx * w)
 
     def ty(y: float) -> float:
-        return y0 + (y - min_y) / (max_y - min_y) * h
+        return y0 + (h / 2.0 if dy == 0 else (y - min_y) / dy * h)
 
     return tx, ty
 
 
+def _regular_polygon(x: float, y: float, r: float, sides: int) -> list[tuple[float, float]]:
+    return [
+        (
+            x + math.cos(math.pi / 2 + i * 2 * math.pi / sides) * r,
+            y + math.sin(math.pi / 2 + i * 2 * math.pi / sides) * r,
+        )
+        for i in range(sides)
+    ]
+
+
+def _cross_polygon(x: float, y: float, r: float, rotate_45: bool = False) -> list[tuple[float, float]]:
+    t = r * 0.36
+    base = [
+        (-t, r), (t, r), (t, t), (r, t),
+        (r, -t), (t, -t), (t, -r), (-t, -r),
+        (-t, -t), (-r, -t), (-r, t), (-t, t),
+    ]
+    if not rotate_45:
+        return [(x + px, y + py) for px, py in base]
+    inv = 1.0 / math.sqrt(2.0)
+    return [(x + (px - py) * inv, y + (px + py) * inv) for px, py in base]
+
+
 def draw_marker_pdf(
-    pdf: SimplePDF, row: dict[str, Any], x: float, y: float, r: float, color: str, target: bool = False
+    pdf: SimplePDF,
+    row: dict[str, Any],
+    x: float,
+    y: float,
+    r: float,
+    color: str,
+    target: bool = False,
+    symbol_override: str | None = None,
+    outline_color: str = "#000000",
 ) -> None:
-    pdf.color(color)
-    symbol = "star" if target else row.get("symbol", "circle")
+    fill_color = normalize_hex_color(color, "#999999")
+    pdf.color(fill_color)
+    symbol = symbol_override if symbol_override is not None else ("star" if target else row.get("symbol", "circle"))
+    outline = normalize_hex_color(outline_color, "#000000")
+
+    def finish_outline(draw_fn: Any) -> None:
+        if target:
+            pdf.color(outline)
+            pdf.raw("0.80 w")
+            draw_fn(False)
+
     if symbol == "square":
         pdf.rect(x - r, y - r, 2 * r, 2 * r, True)
+        finish_outline(lambda fill: pdf.rect(x - r, y - r, 2 * r, 2 * r, fill))
     elif symbol == "triangle":
-        pdf.polygon([(x, y + r), (x - r, y - r), (x + r, y - r)], True)
+        pts = [(x, y + r), (x - r, y - r), (x + r, y - r)]
+        pdf.polygon(pts, True)
+        finish_outline(lambda fill: pdf.polygon(pts, fill))
     elif symbol == "diamond":
-        pdf.polygon([(x, y + r), (x - r, y), (x, y - r), (x + r, y)], True)
+        pts = [(x, y + r), (x - r, y), (x, y - r), (x + r, y)]
+        pdf.polygon(pts, True)
+        finish_outline(lambda fill: pdf.polygon(pts, fill))
+    elif symbol == "cross":
+        pts = _cross_polygon(x, y, r, rotate_45=False)
+        pdf.polygon(pts, True)
+        finish_outline(lambda fill: pdf.polygon(pts, fill))
+    elif symbol == "x":
+        pts = _cross_polygon(x, y, r, rotate_45=True)
+        pdf.polygon(pts, True)
+        finish_outline(lambda fill: pdf.polygon(pts, fill))
+    elif symbol == "pentagon":
+        pts = _regular_polygon(x, y, r, 5)
+        pdf.polygon(pts, True)
+        finish_outline(lambda fill: pdf.polygon(pts, fill))
+    elif symbol == "hexagon":
+        pts = _regular_polygon(x, y, r, 6)
+        pdf.polygon(pts, True)
+        finish_outline(lambda fill: pdf.polygon(pts, fill))
     elif symbol == "star":
         pts = []
         for i in range(10):
@@ -174,10 +259,12 @@ def draw_marker_pdf(
             rr = r * 1.35 if i % 2 == 0 else r * 0.55
             pts.append((x + math.cos(angle) * rr, y + math.sin(angle) * rr))
         pdf.polygon(pts, True)
-        pdf.color("#000000")
+        pdf.color(outline)
+        pdf.raw("0.80 w")
         pdf.polygon(pts, False)
     else:
         pdf.circle(x, y, r, True)
+        finish_outline(lambda fill: pdf.circle(x, y, r, fill))
 
 
 # ─── Publication PDF ─────────────────────────────────────────────
@@ -200,12 +287,12 @@ def generate_publication_pdf(
     layout metrics of the figure that was drawn.
     For Nature style, only Matplotlib is accepted.
     """
-    style = str(config.get("pdf_style", "sci")).lower()
+    style = str(config.get("pdf_style", "sci"))
     metrics: dict[str, Any] = {}
 
     # Nature style: Matplotlib only
     if style == "nature":
-        if not generate_publication_pdf_matplotlib(
+        if not HAS_MATPLOTLIB or not generate_publication_pdf_matplotlib(
             path, rows, group_order, pop_order, styles, eigvals, config, project,
             raster_paths=raster_paths, metrics=metrics,
         ):
@@ -215,11 +302,15 @@ def generate_publication_pdf(
         return {"renderer": "matplotlib", "fallback_reason": None, **metrics}
 
     # Non-Nature: try Matplotlib, fall back to SimplePDF draft
-    if generate_publication_pdf_matplotlib(
+    if not HAS_MATPLOTLIB:
+        fallback_reason = "matplotlib unavailable"
+    elif generate_publication_pdf_matplotlib(
         path, rows, group_order, pop_order, styles, eigvals, config, project,
         raster_paths=raster_paths, metrics=metrics,
     ):
         return {"renderer": "matplotlib", "fallback_reason": None, **metrics}
+    else:
+        fallback_reason = "matplotlib renderer returned False"
 
     # Draft-only fallback: SimplePDF (only when publication_renderer == "simplepdf-draft")
     if config.get("publication_renderer") != "simplepdf-draft":
@@ -236,14 +327,21 @@ def generate_publication_pdf(
     pdf.color("#FFFFFF")
     pdf.rect(0, 0, width, height, True)
     pdf.color("#111111")
-    pdf.text(36, height - 32, "DRAFT — SimplePDF renderer", 10, True)
+    pdf.text(36, height - 32, "DRAFT -- SimplePDF renderer", 10, True)
     pdf.text(36, height - 48, f"{project}: PCA (PC1 vs PC2)", 12, True)
-    x0, y0, w, h = 58, 58, width - 210, height - 118
+    x0, y0 = 58.0, 58.0
+    w = max(width - 210.0, 10.0)
+    h = max(height - 118.0, 10.0)
     pdf.color("#111111")
     pdf.line(x0, y0, x0 + w, y0, 0.8)
     pdf.line(x0, y0, x0, y0 + h, 0.8)
     tx, ty = plot_transform(rows, x0, y0, w, h)
     point_size = float(config.get("point_size", 5.0))
+    color_by_pop = str(config.get("color_by", "group")).lower() == "population"
+    target_shape = str(config.get("target_shape", "star"))
+    target_color = normalize_hex_color(config.get("target_color"), "#D81B60")
+    target_outline = normalize_hex_color(config.get("target_outline_color"), "#222222")
+    bg_color = normalize_hex_color(config.get("modern_background_color"), "#B8B8B8")
 
     normal = [row for row in rows if not row["is_target"]]
     targets = [row for row in rows if row["is_target"]]
@@ -251,10 +349,13 @@ def generate_publication_pdf(
 
     for row in normal:
         if row["is_modern_background"]:
-            c = config.get("modern_background_color", "#B8B8B8")
+            c = bg_color
             r = point_size * float(config.get("modern_background_size_multiplier", 1.0))
+        elif color_by_pop:
+            c = normalize_hex_color(row.get("population_color") or row.get("group_color"), "#999999")
+            r = point_size
         else:
-            c = row["group_color"]
+            c = normalize_hex_color(row.get("group_color"), "#999999")
             r = point_size
         draw_marker_pdf(pdf, row, tx(row["PC1"]), ty(row["PC2"]), r, c)
 
@@ -265,8 +366,10 @@ def generate_publication_pdf(
             tx(row["PC1"]),
             ty(row["PC2"]),
             point_size * float(config.get("target_size_multiplier", 1.8)),
-            config.get("target_color", "#D81B60"),
-            True,
+            target_color,
+            target=True,
+            symbol_override=target_shape,
+            outline_color=target_outline,
         )
         if config.get("label_targets", True):
             pdf.color("#111111")
@@ -281,31 +384,96 @@ def generate_publication_pdf(
     x_label, y_label = explained_variance_labels(eigvals)
     pdf.color("#111111")
     pdf.text(x0 + w / 2 - 32, 24, x_label, 9)
-    pdf.text(12, y0 + h / 2, y_label, 9)
+    pdf.rotated_text(18, max(y0, y0 + h / 2 - len(y_label) * 2.2), y_label, 9)
 
     legend_x = x0 + w + 22
     legend_y = height - 70
-    pdf.text(legend_x, legend_y, "Group colors", 9, True)
-    y = legend_y - 15
-    for group in group_order[:22]:
-        if group in set(row["group"] for row in rows):
-            pdf.color(styles.group_colors.get(group, "#999999"))
+    observed_groups = {row["group"] for row in rows}
+    observed_pops = {row["population"] for row in rows}
+    y = legend_y
+    if color_by_pop:
+        pop_colors_attr = getattr(styles, "population_colors", {}) or {}
+        row_pop_colors: dict[str, str] = {}
+        for row in rows:
+            p = row["population"]
+            if p not in row_pop_colors:
+                row_pop_colors[p] = row.get("population_color") or row.get("group_color") or "#999999"
+        pdf.text(legend_x, y, "Population colors", 9, True)
+        y -= 15
+        shown_pops = [p for p in pop_order if p in observed_pops]
+        drawn = 0
+        for pop in shown_pops[:22]:
+            if y < 38:
+                break
+            pc = normalize_hex_color(pop_colors_attr.get(pop) or row_pop_colors.get(pop), "#999999")
+            draw_marker_pdf(
+                pdf,
+                {"symbol": getattr(styles, "population_symbols", {}).get(pop, "circle")},
+                legend_x + 4,
+                y + 3,
+                3,
+                pc,
+            )
+            pdf.color("#111111")
+            pdf.text(legend_x + 12, y, pop[:24], 6.3)
+            y -= 10
+            drawn += 1
+        remaining = len(shown_pops) - drawn
+        if remaining > 0 and y >= 24:
+            pdf.color("#555555")
+            pdf.text(legend_x + 12, y, f"... (+{remaining} more)", 6.0)
+    else:
+        pdf.text(legend_x, y, "Group colors", 9, True)
+        y -= 15
+        shown_groups = [g for g in group_order if g in observed_groups]
+        drawn_groups = 0
+        for group in shown_groups[:22]:
+            if y < 120:
+                break
+            pdf.color(normalize_hex_color(styles.group_colors.get(group), "#999999"))
             pdf.circle(legend_x + 4, y + 3, 3, True)
             pdf.color("#111111")
             pdf.text(legend_x + 12, y, group[:24], 6.5)
             y -= 10
-    y -= 8
-    pdf.text(legend_x, y, "Population shapes", 9, True)
-    y -= 14
-    for pop in pop_order[:22]:
-        if pop in set(row["population"] for row in rows):
-            draw_marker_pdf(pdf, {"symbol": styles.population_symbols.get(pop, "circle")}, legend_x + 4, y + 3, 3, "#555555")
+            drawn_groups += 1
+        remaining_groups = len(shown_groups) - drawn_groups
+        if remaining_groups > 0 and y >= 48:
+            pdf.color("#555555")
+            pdf.text(legend_x + 12, y, f"... (+{remaining_groups} more)", 6.0)
+            y -= 10
+        y -= 8
+        if y >= 50:
             pdf.color("#111111")
-            pdf.text(legend_x + 12, y, pop[:24], 6.3)
-            y -= 9
-            if y < 30:
-                break
+            pdf.text(legend_x, y, "Population shapes", 9, True)
+            y -= 14
+            shown_pops = [p for p in pop_order if p in observed_pops]
+            drawn_pops = 0
+            for pop in shown_pops[:22]:
+                if y < 38:
+                    break
+                draw_marker_pdf(
+                    pdf,
+                    {"symbol": getattr(styles, "population_symbols", {}).get(pop, "circle")},
+                    legend_x + 4,
+                    y + 3,
+                    3,
+                    "#555555",
+                )
+                pdf.color("#111111")
+                pdf.text(legend_x + 12, y, pop[:24], 6.3)
+                y -= 9
+                drawn_pops += 1
+            remaining_pops = len(shown_pops) - drawn_pops
+            if remaining_pops > 0 and y >= 24:
+                pdf.color("#555555")
+                pdf.text(legend_x + 12, y, f"... (+{remaining_pops} more)", 6.0)
     pdf.save(path)
+    return {
+        "renderer": "simplepdf-draft",
+        "fallback_reason": fallback_reason,
+        "figure_width_mm": round(width * 25.4 / 72.0, 1),
+        "figure_height_mm": round(height * 25.4 / 72.0, 1),
+    }
 
 
 # ─── Report PDF ──────────────────────────────────────────────────
@@ -349,13 +517,17 @@ def generate_report_pdf(
     y = 694
     pdf.text(42, y, "Input files", 12, True)
     y -= 18
-    for key, value in input_paths.items():
-        if value:
-            pdf.text(54, y, f"{key}: {value}", 8)
+    input_items = [(key, value) for key, value in input_paths.items() if value]
+    drawn_inputs = 0
+    for key, value in input_items:
+        if y < 62:
+            pdf.text(54, y, f"... (+{len(input_items) - drawn_inputs} more)", 7.5)
             y -= 12
+            break
+        pdf.text(54, y, f"{key}: {value}", 8)
+        y -= 12
+        drawn_inputs += 1
     y -= 8
-    pdf.text(42, y, "Summary", 12, True)
-    y -= 18
     stats = [
         ("Samples", len(rows)),
         ("Populations", len(set(row["population"] for row in rows))),
@@ -364,23 +536,35 @@ def generate_report_pdf(
         ("Unknown group samples", sum(1 for row in rows if row["group"] == "Unknown")),
         ("Modern background samples", sum(1 for row in rows if row["is_modern_background"])),
     ]
-    for label, value in stats:
-        pdf.text(54, y, f"{label}: {value}", 9)
-        y -= 13
-    y -= 8
-    pdf.text(42, y, "Configuration", 12, True)
-    y -= 18
-    for key in ["color_by", "modern_background", "label_targets", "target_shape", "pdf_style"]:
-        pdf.text(54, y, f"{key}: {config.get(key)}", 8)
-        y -= 12
-    y -= 8
-    pdf.text(42, y, "Output files", 12, True)
-    y -= 18
-    for out in output_files:
-        pdf.text(54, y, str(out), 7)
-        y -= 10
-        if y < 50:
-            break
+    if y >= 80:
+        pdf.text(42, y, "Summary", 12, True)
+        y -= 18
+        for label, value in stats:
+            if y < 50:
+                break
+            pdf.text(54, y, f"{label}: {value}", 9)
+            y -= 13
+        y -= 8
+    if y >= 80:
+        pdf.text(42, y, "Configuration", 12, True)
+        y -= 18
+        for key in ["color_by", "modern_background", "label_targets", "target_shape", "pdf_style"]:
+            if y < 50:
+                break
+            pdf.text(54, y, f"{key}: {config.get(key)}", 8)
+            y -= 12
+        y -= 8
+    if y >= 70:
+        pdf.text(42, y, "Output files", 12, True)
+        y -= 18
+        drawn_outputs = 0
+        for out in output_files:
+            if y < 60:
+                pdf.text(54, y, f"... (+{len(output_files) - drawn_outputs} more)", 7)
+                break
+            pdf.text(54, y, str(out), 7)
+            y -= 10
+            drawn_outputs += 1
     pdf.text(42, 40, f"Publication plot PDF: {plot_pdf_path.name}", 8)
 
     pdf.new_page(612, 792)
@@ -390,21 +574,27 @@ def generate_report_pdf(
     pdf.text(42, 748, "Group sample counts", 13, True)
     y = 724
     group_counts = Counter(row["group"] for row in rows)
-    for group in group_order:
-        if group in group_counts:
-            pdf.text(54, y, f"{group}: {group_counts[group]}", 8)
-            y -= 11
-            if y < 50:
-                break
+    shown_group_counts = [g for g in group_order if g in group_counts]
+    drawn_gc = 0
+    for group in shown_group_counts:
+        if y < 60:
+            pdf.text(54, y, f"... (+{len(shown_group_counts) - drawn_gc} more)", 7.5)
+            break
+        pdf.text(54, y, f"{group}: {group_counts[group]}", 8)
+        y -= 11
+        drawn_gc += 1
     pdf.text(320, 748, "Population sample counts", 13, True)
     y = 724
     pop_counts = Counter(row["population"] for row in rows)
-    for pop in pop_order:
-        if pop in pop_counts:
-            pdf.text(332, y, f"{pop}: {pop_counts[pop]}", 7)
-            y -= 9
-            if y < 50:
-                break
+    shown_pop_counts = [p for p in pop_order if p in pop_counts]
+    drawn_pc = 0
+    for pop in shown_pop_counts:
+        if y < 60:
+            pdf.text(332, y, f"... (+{len(shown_pop_counts) - drawn_pc} more)", 7)
+            break
+        pdf.text(332, y, f"{pop}: {pop_counts[pop]}", 7)
+        y -= 9
+        drawn_pc += 1
     pdf.save(path)
 
 
@@ -415,7 +605,7 @@ HAS_REPORTLAB = False
 try:
     from reportlab.lib import colors  # noqa: F401
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import inch
     from reportlab.platypus import (
         Image,
@@ -472,17 +662,21 @@ def generate_report_pdf_reportlab(
 
     tmp_png = None
     tmp_pairset = None
-    tmp_pdf = path.with_name(f".{path.stem}_report_plot.tmp.pdf")
+    tmp_pdf = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
             tmp_png = Path(handle.name)
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, suffix=".pdf", delete=False
+        ) as handle:
+            tmp_pdf = Path(handle.name)
 
         # The report embeds the same figure as the publication PDF, so it must
         # reuse the real Styles object and eigenvalues. v2.0.0 passed a plain dict
         # here, which raised AttributeError inside the renderer and was swallowed,
         # so every report degraded to the draft plot with bare "PC1"/"PC2" axes.
         plot_metrics: dict[str, Any] = {}
-        generate_publication_pdf_matplotlib(
+        plot_ok = generate_publication_pdf_matplotlib(
             tmp_pdf,
             rows,
             group_order,
@@ -495,14 +689,37 @@ def generate_report_pdf_reportlab(
             emit_svg=False,
             metrics=plot_metrics,
         )
+        if not plot_ok:
+            note(
+                "[report] matplotlib plot generation returned False; "
+                "the report fell back to the two-page SimplePDF draft"
+            )
+            return False
 
         doc = SimpleDocTemplate(
             str(path), pagesize=A4, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36
         )
         pdf_styles = getSampleStyleSheet()
+        table_cell_style = ParagraphStyle(
+            "ReportTableCell",
+            parent=pdf_styles["Normal"],
+            fontName="Helvetica",
+            fontSize=7,
+            leading=8.5,
+            splitLongWords=1,
+        )
+        table_header_style = ParagraphStyle(
+            "ReportTableHeader",
+            parent=table_cell_style,
+            fontName="Helvetica-Bold",
+        )
+        is_nature = str(config.get("pdf_style", "sci")) == "nature"
         story = []
         story.append(
-            Paragraph(f"{html.escape(project)} smartpca visualization report", pdf_styles["Title"])
+            Paragraph(
+                f"{html.escape(str(project))} smartpca visualization report",
+                pdf_styles["Title"],
+            )
         )
         story.append(
             Paragraph(
@@ -524,7 +741,14 @@ def generate_report_pdf_reportlab(
             ],
         ]
         story.append(Paragraph("Summary", pdf_styles["Heading2"]))
-        story.append(_reportlab_table(summary, direct_imports))
+        story.append(
+            _reportlab_table(
+                summary,
+                direct_imports,
+                cell_style=table_cell_style,
+                header_style=table_header_style,
+            )
+        )
         story.append(Spacer(1, 0.14 * inch))
 
         input_table = [["Input", "Path"]]
@@ -533,16 +757,22 @@ def generate_report_pdf_reportlab(
                 input_table.append([key, str(value)])
         story.append(Paragraph("Input files", pdf_styles["Heading2"]))
         story.append(
-            _reportlab_table(input_table, direct_imports, col_widths=[1.2 * inch, 5.2 * inch])
+            _reportlab_table(
+                input_table,
+                direct_imports,
+                col_widths=[1.2 * inch, 5.2 * inch],
+                cell_style=table_cell_style,
+                header_style=table_header_style,
+            )
         )
         story.append(Spacer(1, 0.14 * inch))
 
         if tmp_png and tmp_png.exists() and tmp_png.stat().st_size > 0:
-            # Fit the figure to the page at its own aspect ratio. The fixed
-            # 6.6x5.2 in box used to shrink a 116x162 mm Nature figure to 63% of
-            # the page, which is where the report lost its readability.
-            avail_w = A4[0] - 72
-            avail_h = A4[1] - 72 - 1.0 * inch
+            # Fit the figure to the page at its own aspect ratio, reserving
+            # SimpleDocTemplate's 6 pt frame padding on each side plus generous
+            # room for the heading and caption inside KeepTogether.
+            avail_w = A4[0] - 72 - 12
+            avail_h = A4[1] - 72 - 12 - 1.5 * inch
             w_mm = plot_metrics.get("figure_width_mm")
             h_mm = plot_metrics.get("figure_height_mm")
             if w_mm and h_mm:
@@ -551,10 +781,11 @@ def generate_report_pdf_reportlab(
             else:
                 box_w, box_h = avail_w, avail_h
             caption = (
-                f"Publication figure, rendered at {w_mm} x {h_mm} mm "
-                f"({plot_metrics.get('raster_dpi', 300):g} dpi in the bitmaps); "
-                "the PDF copy in this run's output keeps the vector text."
-                if w_mm and h_mm and str(config.get("pdf_style", "sci")).lower() == "nature"
+                f"Publication figure, rendered at {html.escape(str(w_mm))} x "
+                f"{html.escape(str(h_mm))} mm "
+                f"({html.escape(str(round(float(plot_metrics.get('raster_dpi', 300)))))} dpi "
+                "in the bitmaps); the PDF copy in this run's output keeps the vector text."
+                if w_mm and h_mm and is_nature
                 else "Publication figure."
             )
             story.append(
@@ -569,7 +800,7 @@ def generate_report_pdf_reportlab(
                 )
             )
 
-        if rows and "PC3" in rows[0]:
+        if rows and all("PC3" in row for row in rows):
             # view_3d put a third axis in the data, so the report answers the
             # question a flat figure cannot: does the separation survive PC3?
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
@@ -580,18 +811,15 @@ def generate_report_pdf_reportlab(
                     tmp_pairset, rows, pop_order, eigvals, config
                 )
             except Exception as exc:  # a failed side page must not cost the report
-                print(
-                    f"WARNING: three-view PC page could not be drawn, skipped: {exc}",
-                    file=sys.stderr,
-                )
+                note(f"three-view PC page could not be drawn, skipped: {exc}")
             if pairset_ok and tmp_pairset.exists() and tmp_pairset.stat().st_size > 0:
                 story.append(PageBreak())
                 story.append(
                     Paragraph("PC1 / PC2 / PC3 in three views", pdf_styles["Heading2"])
                 )
                 story.append(Spacer(1, 0.06 * inch))
-                pw = A4[0] - 72
-                ph = A4[1] - 72 - 1.2 * inch
+                pw = A4[0] - 72 - 12
+                ph = A4[1] - 72 - 12 - 1.2 * inch
                 box_w = PC_PAIRSET_SIZE_IN[0] * inch
                 box_h = PC_PAIRSET_SIZE_IN[1] * inch
                 fit = min(1.0, pw / box_w, ph / box_h)
@@ -622,7 +850,13 @@ def generate_report_pdf_reportlab(
             [group, str(group_counts[group])] for group in group_order if group in group_counts
         ]
         story.append(
-            _reportlab_table(group_table, direct_imports, col_widths=[4.5 * inch, 1.0 * inch])
+            _reportlab_table(
+                group_table,
+                direct_imports,
+                col_widths=[4.5 * inch, 1.0 * inch],
+                cell_style=table_cell_style,
+                header_style=table_header_style,
+            )
         )
         story.append(Spacer(1, 0.18 * inch))
 
@@ -632,14 +866,26 @@ def generate_report_pdf_reportlab(
             [pop, str(pop_counts[pop])] for pop in pop_order if pop in pop_counts
         ]
         story.append(
-            _reportlab_table(pop_table, direct_imports, col_widths=[4.5 * inch, 1.0 * inch])
+            _reportlab_table(
+                pop_table,
+                direct_imports,
+                col_widths=[4.5 * inch, 1.0 * inch],
+                cell_style=table_cell_style,
+                header_style=table_header_style,
+            )
         )
 
         story.append(PageBreak())
         story.append(Paragraph("Parameters", pdf_styles["Heading2"]))
         config_table = [["Parameter", "Value"]] + [[key, str(value)] for key, value in config.items()]
         story.append(
-            _reportlab_table(config_table, direct_imports, col_widths=[2.5 * inch, 3.8 * inch])
+            _reportlab_table(
+                config_table,
+                direct_imports,
+                col_widths=[2.5 * inch, 3.8 * inch],
+                cell_style=table_cell_style,
+                header_style=table_header_style,
+            )
         )
         story.append(Spacer(1, 0.18 * inch))
         story.append(Paragraph("Rendering", pdf_styles["Heading2"]))
@@ -651,7 +897,13 @@ def generate_report_pdf_reportlab(
                 if value is not None
             ]
             story.append(
-                _reportlab_table(prov_table, direct_imports, col_widths=[2.5 * inch, 3.8 * inch])
+                _reportlab_table(
+                    prov_table,
+                    direct_imports,
+                    col_widths=[2.5 * inch, 3.8 * inch],
+                    cell_style=table_cell_style,
+                    header_style=table_header_style,
+                )
             )
         else:
             story.append(Paragraph("(no provenance recorded)", pdf_styles["BodyText"]))
@@ -659,7 +911,13 @@ def generate_report_pdf_reportlab(
         story.append(Paragraph("Output files", pdf_styles["Heading2"]))
         output_table = [["File"]] + [[str(out)] for out in output_files]
         story.append(
-            _reportlab_table(output_table, direct_imports, col_widths=[6.4 * inch])
+            _reportlab_table(
+                output_table,
+                direct_imports,
+                col_widths=[6.4 * inch],
+                cell_style=table_cell_style,
+                header_style=table_header_style,
+            )
         )
         story.append(Spacer(1, 0.18 * inch))
         story.append(Paragraph("Legend notes", pdf_styles["Heading2"]))
@@ -670,17 +928,22 @@ def generate_report_pdf_reportlab(
         )
         modern_note = (
             " Modern groups rendered as a background layer: "
-            + ", ".join(str(g) for g in config.get("modern_groups", []))
+            + ", ".join(html.escape(str(g)) for g in config.get("modern_groups", []))
             if config.get("modern_background")
             else ""
+        )
+        labels_on = (
+            bool(config.get("publication_target_label", True))
+            if is_nature
+            else bool(config.get("label_targets", True))
         )
         story.append(
             Paragraph(
                 f"{color_note} Target samples are drawn as large "
-                f"{config.get('target_shape', 'star')} markers in "
-                f"{config.get('target_color', '#D81B60')} with "
-                f"{config.get('target_outline_color', '#222222')} outlines"
-                f"{'. ' if config.get('label_targets') else '; labels are off. '}"
+                f"{html.escape(str(config.get('target_shape', 'star')))} markers in "
+                f"{html.escape(str(config.get('target_color', '#D81B60')))} with "
+                f"{html.escape(str(config.get('target_outline_color', '#222222')))} outlines"
+                f"{'. ' if labels_on else '; labels are off. '}"
                 f"{modern_note}".strip(),
                 pdf_styles["BodyText"],
             )
@@ -705,7 +968,7 @@ def generate_report_pdf_reportlab(
                 tmp_pairset.unlink()
             except OSError:
                 pass
-        if tmp_pdf.exists():
+        if tmp_pdf and tmp_pdf.exists():
             try:
                 tmp_pdf.unlink()
             except OSError:
@@ -716,9 +979,22 @@ def _reportlab_table(
     data: list[list[str]],
     colors_module: Any,
     col_widths: list[float] | None = None,
+    cell_style: Any = None,
+    header_style: Any = None,
 ) -> Any:
-    """Create a reportlab Table with default styling."""
-    table = Table(data, colWidths=col_widths, repeatRows=1)
+    """Create a reportlab Table with default styling and wrapped cell text."""
+    if cell_style is not None:
+        h_style = header_style or cell_style
+        wrapped_data = [
+            [
+                Paragraph(html.escape(str(cell)), h_style if r_idx == 0 else cell_style)
+                for cell in row
+            ]
+            for r_idx, row in enumerate(data)
+        ]
+    else:
+        wrapped_data = data
+    table = Table(wrapped_data, colWidths=col_widths, repeatRows=1)
     table.setStyle(
         TableStyle(
             [

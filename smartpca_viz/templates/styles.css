@@ -758,6 +758,7 @@ section {
   border-radius: 5px;
   padding: 4px 6px;
   color: #1b2838;
+  cursor: text;
 }
 
 /* The question is a textarea, so the `button, select, input` rule never touched
@@ -1061,5 +1062,43 @@ aside::-webkit-scrollbar-thumb:hover,
   #searchBox:focus {
     outline: 2px solid #145aa0;
     outline-offset: 1px;
+  }
+}
+
+@media print {
+  body {
+    background: #fff;
+  }
+
+  main {
+    display: block;
+    height: auto;
+    padding: 0;
+  }
+
+  aside {
+    overflow: visible;
+    max-height: none;
+    box-shadow: none;
+    margin-bottom: 12px;
+    background: #fff;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .list,
+  #selected,
+  .ailog,
+  .legendPane {
+    max-height: none;
+    overflow: visible;
+  }
+
+  section {
+    overflow: visible;
+    min-height: 0;
+    height: auto;
+    box-shadow: none;
+    break-inside: avoid;
   }
 }

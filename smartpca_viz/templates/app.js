@@ -16,10 +16,19 @@
   var MUTED_STRENGTH = 0.42;
 
   function mutedColor(hex, strength) {
-    var k = (strength === undefined) ? MUTED_STRENGTH : strength;
-    var r = parseInt(hex.slice(1, 3), 16) / 255;
-    var g = parseInt(hex.slice(3, 5), 16) / 255;
-    var b = parseInt(hex.slice(5, 7), 16) / 255;
+    if (typeof hex !== 'string') return '#999999';
+    var raw = hex.trim();
+    if (raw.charAt(0) === '#') raw = raw.slice(1);
+    if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+      raw = raw.charAt(0) + raw.charAt(0)
+        + raw.charAt(1) + raw.charAt(1)
+        + raw.charAt(2) + raw.charAt(2);
+    }
+    if (!/^[0-9a-fA-F]{6}$/.test(raw)) return '#999999';
+    var k = (typeof strength === 'number' && isFinite(strength)) ? strength : MUTED_STRENGTH;
+    var r = parseInt(raw.slice(0, 2), 16) / 255;
+    var g = parseInt(raw.slice(2, 4), 16) / 255;
+    var b = parseInt(raw.slice(4, 6), 16) / 255;
     var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
     var h = 0, s = 0, l = (mx + mn) / 2;
     if (mx !== mn) {
@@ -65,6 +74,29 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
     });
   }
+
+  function sanitizeColor(c, fallback) {
+    var fb = (typeof fallback === 'string' && fallback) ? fallback : '#999999';
+    if (typeof c !== 'string') return fb;
+    var s = c.trim();
+    if (/^#[0-9a-fA-F]{3}$/.test(s) || /^#[0-9a-fA-F]{6}$/.test(s)
+      || /^#[0-9a-fA-F]{8}$/.test(s)) {
+      return s;
+    }
+    if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+|1\.0+))?\s*\)$/i.test(s)) {
+      return s;
+    }
+    if (/^[a-zA-Z]+$/.test(s)) return s;
+    return fb;
+  }
+
+  function sanitizeAlpha(v, fallback) {
+    var fb = (typeof fallback === 'number' && isFinite(fallback)) ? fallback : 1;
+    var n = (typeof v === 'number' && isFinite(v)) ? v : fb;
+    return Math.max(0, Math.min(1, n));
+  }
+
+  var TARGET_LEGEND_KEY = '__target__';
 
   /* Toggle buttons announce their own state.
      Off used to be drawn with `style.opacity = 0.4`, which is how a *disabled*
@@ -183,7 +215,7 @@
   }
 
   function drawCanvasMarker(ctx, symbol, x, y, r, fill, stroke, alpha, filled, lineWidth) {
-    alpha = alpha || 1;
+    alpha = (typeof alpha === 'number' && isFinite(alpha)) ? alpha : 1;
     filled = filled || false;
     ctx.save();
     ctx.globalAlpha = alpha;
@@ -209,13 +241,13 @@
       ctx.lineTo(x + r, y);
       ctx.closePath();
     } else if (symbol === 'cross') {
-      ctx.lineWidth = 0.7;
+      if (!lineWidth) ctx.lineWidth = 0.7;
       ctx.moveTo(x, y - r);
       ctx.lineTo(x, y + r);
       ctx.moveTo(x - r, y);
       ctx.lineTo(x + r, y);
     } else if (symbol === 'x') {
-      ctx.lineWidth = 0.7;
+      if (!lineWidth) ctx.lineWidth = 0.7;
       ctx.moveTo(x - r, y - r);
       ctx.lineTo(x + r, y + r);
       ctx.moveTo(x + r, y - r);
@@ -223,7 +255,7 @@
     } else if (symbol === 'pentagon' || symbol === 'hexagon' || symbol === 'star') {
       var n = symbol === 'pentagon' ? 5 : (symbol === 'hexagon' ? 6 : 10);
       for (var i = 0; i < n; i++) {
-        var outerR = (symbol === 'star') ? r * 1.35 : r;
+        var outerR = (symbol === 'star') ? r * 1.35 : r * 1.15;
         var innerR = (symbol === 'star' && (i % 2)) ? r * 0.55 : outerR;
         var ang = -Math.PI / 2 + i * 2 * Math.PI / n;
         var px = x + Math.cos(ang) * innerR;
@@ -247,8 +279,19 @@
      was off by 2.9x the moment anyone opened the file.  The height always follows
      the image aspect, so only the width needs passing in. */
   function makePdfFromJpegDataUrl(jpegDataUrl, wPx, hPx, pageWidthPt) {
-    var img = atob(jpegDataUrl.split(',')[1]);
+    if (typeof jpegDataUrl !== 'string'
+      || jpegDataUrl.indexOf('data:image/jpeg;base64,') !== 0) {
+      throw new Error('Canvas did not produce a valid JPEG data URL.');
+    }
+    var b64 = jpegDataUrl.slice('data:image/jpeg;base64,'.length);
+    if (!b64) {
+      throw new Error('Canvas produced an empty JPEG image.');
+    }
+    var img = atob(b64);
     var imgLen = img.length;
+    if (!imgLen) {
+      throw new Error('Decoded JPEG image is empty.');
+    }
     var pageW = (typeof pageWidthPt === 'number' && pageWidthPt > 0)
       ? pageWidthPt : 612;
     // The image is drawn onto the whole page, so the page has to keep the image's
@@ -364,7 +407,8 @@
       messages: [],
       sending: false,
       controller: null,
-      usage: null
+      usage: null,
+      gen: 0
     };
 
     this.state = {
@@ -373,6 +417,7 @@
       hiddenPops: new Set(),
       highlightGroup: null,
       highlightPop: null,
+      highlightTarget: false,
       selected: new Set(),
       modernBackground: !!this.p.config.modern_background,
       showDensity: false,
@@ -411,7 +456,7 @@
     // Show alpha slider if modern background is on by default
     if (this.state.modernBackground) {
       document.getElementById('modernAlphaRow').style.display = 'grid';
-      var alphaVal = this.p.config.modern_background_alpha || 0.35;
+      var alphaVal = sanitizeAlpha(this.p.config.modern_background_alpha, 0.35);
       document.getElementById('modernAlpha').value = Math.round(alphaVal * 100);
       document.getElementById('modernAlphaValue').textContent = alphaVal.toFixed(2);
     }
@@ -521,15 +566,25 @@
       });
     }
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    var valid = 0;
     for (var i = 0; i < points.length; i++) {
       var x = +points[i].PC1, y = +points[i].PC2;
+      if (!isFinite(x) || !isFinite(y)) continue;
+      valid++;
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
     }
-    var dx = (maxX - minX) || 1e-9;
-    var dy = (maxY - minY) || 1e-9;
+    if (!valid) {
+      return this._squareView({
+        minX: -0.5, maxX: 0.5, minY: -0.5, maxY: 0.5
+      });
+    }
+    var dx = maxX - minX;
+    var dy = maxY - minY;
+    if (!isFinite(dx) || dx <= 0) dx = 1e-9;
+    if (!isFinite(dy) || dy <= 0) dy = 1e-9;
     return this._squareView({
       minX: minX - dx * 0.06,
       maxX: maxX + dx * 0.06,
@@ -701,6 +756,7 @@
      frame against a dt measured once, and the figure would arrive early and
      repaint N times for every frame the browser draws. */
   PCAPlot.prototype._startViewTravel = function () {
+    if (this._suppressViewTravel && this._suppressViewTravel()) return;
     var to = this.state.view;
     // Not _viewNow(): the caller has already committed state.view, so that would
     // answer with the destination.  _presented is the view the last frame showed.
@@ -740,6 +796,10 @@
     var self = this;
     var edges = ['minX', 'maxX', 'minY', 'maxY'];
     requestAnimationFrame(function step(now) {
+      if (self._suppressViewTravel && self._suppressViewTravel()) {
+        self._stopViewTravel();
+        return;
+      }
       var a = self._anim, v = self._animView;
       if (!a || !v) return;
       // The destination is re-read every frame, not captured: a gesture that
@@ -813,14 +873,19 @@
     if (this._boundsCache) return this._boundsCache;
     var pts = this.p.points;
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    var valid = 0;
     for (var i = 0; i < pts.length; i++) {
       var x = +pts[i].PC1, y = +pts[i].PC2;
+      if (!isFinite(x) || !isFinite(y)) continue;
+      valid++;
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
     }
-    this._boundsCache = { minX: minX, maxX: maxX, minY: minY, maxY: maxY };
+    this._boundsCache = valid
+      ? { minX: minX, maxX: maxX, minY: minY, maxY: maxY }
+      : { minX: -0.5, maxX: 0.5, minY: -0.5, maxY: 0.5 };
     return this._boundsCache;
   };
 
@@ -922,7 +987,8 @@
 
   PCAPlot.prototype._alpha = function (p) {
     if (this.state.modernBackground && p.is_modern_background && !p.is_target) {
-      return this.p.config.modern_background_alpha || 0.35;
+      var a = this.p.config.modern_background_alpha;
+      return (typeof a === 'number' && isFinite(a)) ? Math.max(0, Math.min(1, a)) : 0.35;
     }
     return p.is_target ? 1 : 0.92;
   };
@@ -933,6 +999,7 @@
   };
 
   PCAPlot.prototype._dim = function (p) {
+    if (this.state.highlightTarget) return !p.is_target;
     if (this.state.highlightGroup && p.group !== this.state.highlightGroup) return true;
     if (this.state.highlightPop && p.population !== this.state.highlightPop) return true;
     return false;
@@ -941,6 +1008,7 @@
   /* The other half of isolate: the class the reader clicked.  _dim says who
      fades; this says who gets the ring and the topmost layer. */
   PCAPlot.prototype._highlighted = function (p) {
+    if (this.state.highlightTarget) return !!p.is_target;
     if (this.state.highlightGroup) return p.group === this.state.highlightGroup;
     if (this.state.highlightPop) return p.population === this.state.highlightPop;
     return false;
@@ -1092,7 +1160,7 @@
     // background point is not labelled with its saturated legend colour), and
     // the label/value rows let the eye scan down instead of parsing prose.
     this.tip.innerHTML = '<div class="tipHead">'
-      + '<span class="tipChip" style="background:' + esc(this._color(p)) + '"></span>'
+      + '<span class="tipChip" style="background:' + esc(sanitizeColor(this._color(p), '#999999')) + '"></span>'
       + '<b>' + esc(p.sample_id) + '</b>'
       + (p.is_target ? '<span class="tipTag">target</span>' : '')
       + '</div>'
@@ -1174,7 +1242,7 @@
      samples (see _hitTest). */
   PCAPlot.prototype._drawBatchedBackground = function (layer, points) {
     var self = this;
-    var buckets = {};
+    var buckets = Object.create(null);
     var order = [];
     points.forEach(function (p) {
       var r = self._pointRadius(p);
@@ -1203,25 +1271,28 @@
      which is the cost this replaces; 3x3 cells of 24 px is about a dozen. */
   PCAPlot.prototype._buildHitIndex = function (points) {
     var cell = 24;
-    var map = {};
+    var map = Object.create(null);
+    var maxReach = 0;
     for (var i = 0; i < points.length; i++) {
       var p = points[i];
       var x = this._sx(+p.PC1), y = this._sy(+p.PC2);
       var r = p.is_target ? this._targetRadius() : this._pointRadius(p);
+      if (r + 3 > maxReach) maxReach = r + 3;
       var key = Math.floor(x / cell) + ',' + Math.floor(y / cell);
       if (!map[key]) map[key] = [];
       map[key].push({ p: p, x: x, y: y, r: r });
     }
-    this._hit = { cell: cell, map: map };
+    this._hit = { cell: cell, map: map, maxReach: maxReach };
   };
 
   PCAPlot.prototype._hitTest = function (px, py) {
     var h = this._hit;
     if (!h) return null;
     var cx = Math.floor(px / h.cell), cy = Math.floor(py / h.cell);
+    var rad = Math.max(1, Math.ceil((h.maxReach || 0) / h.cell));
     var best = null, bestD = Infinity;
-    for (var i = -1; i <= 1; i++) {
-      for (var j = -1; j <= 1; j++) {
+    for (var i = -rad; i <= rad; i++) {
+      for (var j = -rad; j <= rad; j++) {
         var bucket = h.map[(cx + i) + ',' + (cy + j)];
         if (!bucket) continue;
         for (var k = 0; k < bucket.length; k++) {
@@ -1287,20 +1358,27 @@
      statistic on other pairs of columns, and a helper that took column names
      would force this file to know which axes exist. */
   PCAPlot.prototype._pairEllipse = function (xs, ys) {
-    var n = xs.length;
-    if (n < 3) return null;   // a hull of 2 is a line and of 1 a dot: same rule here
+    var len = Math.min(xs.length, ys.length);
     // Two passes, in payload order, because that is what the Python does: the
     // contract test compares the two float-for-float and a one-pass sum of
     // squares would not agree bit for bit.
-    var meanX = 0, meanY = 0;
-    for (var k = 0; k < n; k++) { meanX += xs[k]; meanY += ys[k]; }
+    var n = 0, meanX = 0, meanY = 0;
+    for (var k = 0; k < len; k++) {
+      var xk = +xs[k], yk = +ys[k];
+      if (!isFinite(xk) || !isFinite(yk)) continue;
+      meanX += xk; meanY += yk; n++;
+    }
+    if (n < 3) return null;   // a hull of 2 is a line and of 1 a dot: same rule here
     meanX /= n; meanY /= n;
     var vx = 0, vy = 0, cov = 0;
-    for (var m = 0; m < n; m++) {
-      var dx = xs[m] - meanX, dy = ys[m] - meanY;
+    for (var m = 0; m < len; m++) {
+      var xm = +xs[m], ym = +ys[m];
+      if (!isFinite(xm) || !isFinite(ym)) continue;
+      var dx = xm - meanX, dy = ym - meanY;
       vx += dx * dx; vy += dy * dy; cov += dx * dy;
     }
     vx /= (n - 1); vy /= (n - 1); cov /= (n - 1);
+    if (!isFinite(vx) || !isFinite(vy) || !isFinite(cov)) return null;
 
     var trace = vx + vy;
     var dd = Math.sqrt(Math.max((vx - vy) * (vx - vy) + 4.0 * cov * cov, 0.0));
@@ -1333,18 +1411,19 @@
      sampled.  So a class with no modern-background member has no ellipse here
      either, and the static figure's group_envelope layer draws none for it. */
   PCAPlot.prototype._buildClassEllipses = function (dim) {
-    var names = {};
+    var names = Object.create(null);
     var order = [];
     var pts = this.p.points;
     for (var i = 0; i < pts.length; i++) {
       var p = pts[i];
       if (!p.is_modern_background) continue;
-      var name = p[dim];
+      var name = Object.prototype.hasOwnProperty.call(p, dim) ? p[dim] : undefined;
       if (name === undefined || name === null) continue;
       var bucket = names[name];
       if (!bucket) {
+        var colKey = dim + '_color';
         bucket = names[name] = { xs: [], ys: [], rows: [],
-          color: p[dim + '_color'] || '#666666' };
+          color: (Object.prototype.hasOwnProperty.call(p, colKey) && p[colKey]) || '#666666' };
         order.push(name);
       }
       bucket.xs.push(+p.PC1);
@@ -1355,7 +1434,7 @@
     }
 
     var self = this;
-    var byName = {};
+    var byName = Object.create(null);
     order.forEach(function (name) {
       var bucket = names[name];
       var e = self._pairEllipse(bucket.xs, bucket.ys);
@@ -1395,6 +1474,7 @@
     if (hidden.has(name)) return null;
     var invisible = byPop ? this.state.hiddenPops : this.state.hiddenGroups;
     if (invisible.has(name)) return null;
+    if (this.state.highlightTarget) return { opacity: ELLIPSE_DIM_OPACITY };
     var highlight = byPop ? this.state.highlightPop : this.state.highlightGroup;
     if (highlight && highlight !== name) return { opacity: ELLIPSE_DIM_OPACITY };
     return { opacity: 1 };
@@ -1623,8 +1703,8 @@
         var m = self._marker(p, x, y, r);
         self._bindTooltip(m, p);
         layer.appendChild(m);
+        self._drawPointLabelSvg(p, x, y, r, false, layer);
       }
-      self._drawPointLabelSvg(p, x, y, r, false, layer);
     });
 
     // Layer 3: Target points
@@ -1640,22 +1720,22 @@
         var m = self._marker(p, x, y, r);
         self._bindTooltip(m, p);
         layer.appendChild(m);
+        if (self.state.showTargetLabels) {
+          var t = self._el('text', {
+            x: x + 9, y: y - 9,
+            'font-family': 'Arial,Helvetica,sans-serif',
+            'font-size': 12, 'font-weight': '700', fill: '#111',
+            // paint-order puts the thick white stroke *under* the glyphs, so a
+            // label stays readable where it crosses the cloud while remaining
+            // real, selectable text (a background rect would hide the points).
+            stroke: '#ffffff', 'stroke-width': 3,
+            'paint-order': 'stroke', 'stroke-linejoin': 'round'
+          });
+          t.textContent = p.target_label || p.sample_id;
+          layer.appendChild(t);
+        }
+        self._drawPointLabelSvg(p, x, y, r, true, layer);
       }
-      if (self.state.showTargetLabels) {
-        var t = self._el('text', {
-          x: x + 9, y: y - 9,
-          'font-family': 'Arial,Helvetica,sans-serif',
-          'font-size': 12, 'font-weight': '700', fill: '#111',
-          // paint-order puts the thick white stroke *under* the glyphs, so a
-          // label stays readable where it crosses the cloud while remaining
-          // real, selectable text (a background rect would hide the points).
-          stroke: '#ffffff', 'stroke-width': 3,
-          'paint-order': 'stroke', 'stroke-linejoin': 'round'
-        });
-        t.textContent = p.target_label || p.sample_id;
-        layer.appendChild(t);
-      }
-      self._drawPointLabelSvg(p, x, y, r, true, layer);
     });
 
     // Selection circles
@@ -1689,6 +1769,24 @@
         self._bindTooltip(m, p);
         hlLayer.appendChild(m);
       });
+      hlPts.forEach(function (p) {
+        if (!p.is_target && self.state.modernBackground && p.is_modern_background) return;
+        var x = self._sx(+p.PC1);
+        var y = self._sy(+p.PC2);
+        var r = p.is_target ? self._targetRadius() : self._pointRadius(p);
+        if (p.is_target && self.state.showTargetLabels) {
+          var t = self._el('text', {
+            x: x + 9, y: y - 9,
+            'font-family': 'Arial,Helvetica,sans-serif',
+            'font-size': 12, 'font-weight': '700', fill: '#111',
+            stroke: '#ffffff', 'stroke-width': 3,
+            'paint-order': 'stroke', 'stroke-linejoin': 'round'
+          });
+          t.textContent = p.target_label || p.sample_id;
+          hlLayer.appendChild(t);
+        }
+        self._drawPointLabelSvg(p, x, y, r, !!p.is_target, hlLayer);
+      });
     }
 
     this._drawLegend();
@@ -1698,17 +1796,23 @@
   };
 
   PCAPlot.prototype._ticks = function (min, max) {
+    if (!isFinite(min) || !isFinite(max)) return [0];
     var span = max - min;
-    if (!(span > 0)) return [min];
+    if (!isFinite(span) || !(span > 0)) return [min];
     var raw = span / 6;
     var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
     var norm = raw / mag;
     var step = (norm >= 5 ? 5 : norm >= 2 ? 2 : 1) * mag;
+    if (!isFinite(step) || !(step > 0)) return [min];
     var out = [];
-    for (var v = Math.ceil(min / step) * step; v <= max + step * 1e-6; v += step) {
+    var limit = max + step * 1e-6;
+    for (var v = Math.ceil(min / step) * step, iter = 0; v <= limit && iter < 1000; iter++) {
       out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+      var next = v + step;
+      if (next === v || !isFinite(next)) break;
+      v = next;
     }
-    return out;
+    return out.length ? out : [min];
   };
 
   PCAPlot.prototype._fmtTick = function (v) {
@@ -1787,16 +1891,18 @@
      canvas export so the two cannot drift apart. */
   PCAPlot.prototype._populationCentroids = function () {
     var self = this;
-    var centroids = {};
+    var centroids = Object.create(null);
     this.p.points.forEach(function (p) {
       if (!p.is_modern_background || p.is_target) return;
       if (!self._visible(p)) return;
+      var x = +p.PC1, y = +p.PC2;
+      if (!isFinite(x) || !isFinite(y)) return;
       var pop = p.population;
       if (!centroids[pop]) {
         centroids[pop] = { sumPC1: 0, sumPC2: 0, n: 0, color: p.group_color };
       }
-      centroids[pop].sumPC1 += +p.PC1;
-      centroids[pop].sumPC2 += +p.PC2;
+      centroids[pop].sumPC1 += x;
+      centroids[pop].sumPC2 += y;
       centroids[pop].n += 1;
     });
     return centroids;
@@ -1881,7 +1987,7 @@
   // pinned as his, so a toggle that reflows the panels re-packed nothing — on the
   // monk page the modern-background panels kept the pre-toggle x-cursor and two
   // of them landed 22 px inside each other.
-  var legendUserPos = {};
+  var legendUserPos = Object.create(null);
 
   function rebuildLegendLayer() {
     var layer = document.getElementById('legend');
@@ -1895,8 +2001,10 @@
      points the reader at a hue no sample on the page wears. */
   PCAPlot.prototype._legendRowColor = function (population, fallback) {
     if (this.state.colorBy === 'population') {
-      var c = (this.p.populationColors || {})[population];
-      if (c) return c;
+      var map = this.p.populationColors;
+      if (map && Object.prototype.hasOwnProperty.call(map, population) && map[population]) {
+        return map[population];
+      }
     }
     return fallback;
   };
@@ -1939,7 +2047,8 @@
     if (targetRows.length) {
       blocks.push({
         group: 'Target',
-        color: this.p.config.target_color || '#FFD400',
+        posKey: TARGET_LEGEND_KEY,
+        color: sanitizeColor(this.p.config.target_color, '#FFD400'),
         target: true,
         populations: Array.from(new Set(targetRows.map(function (p) { return p.population; }))).map(function (pop) {
           return { population: pop, symbol: self.p.config.target_shape || 'star' };
@@ -1948,12 +2057,17 @@
     }
 
     // Group blocks
+    var gColors = this.p.groupColors || {};
     (this.p.groupedPopulationLegend || []).forEach(function (g) {
+      var rawCol = Object.prototype.hasOwnProperty.call(gColors, g.group)
+        ? gColors[g.group] : '#999999';
+      var safeCol = sanitizeColor(rawCol, '#999999');
       if (self.state.modernBackground
         && (self.p.config.modern_groups || []).indexOf(g.group) !== -1) {
         blocks.push({
           group: g.group,
-          color: self.p.groupColors[g.group] || '#999',
+          posKey: g.group,
+          color: safeCol,
           target: false,
           populations: g.populations,
           modernBg: true
@@ -1962,7 +2076,8 @@
       }
       blocks.push({
         group: g.group,
-        color: self.p.groupColors[g.group] || '#999',
+        posKey: g.group,
+        color: safeCol,
         target: false,
         populations: g.populations
       });
@@ -1972,26 +2087,28 @@
       var panel = document.createElement('div');
       panel.className = 'legendPanel flow';
       panel.dataset.group = g.group;
+      panel.dataset.posKey = g.posKey;
       panel.dataset.color = g.color;
       panel.dataset.target = g.target ? '1' : '0';
       panel.dataset.populations = JSON.stringify(g.populations);
       panel.dataset.modernBg = g.modernBg ? '1' : '0';
 
-      var bgAlpha = self.p.config.modern_background_alpha || 0.35;
+      var bgAlpha = sanitizeAlpha(self.p.config.modern_background_alpha, 0.35);
       // The swatch tracks the point opacity so the legend previews how faint the
       // cloud is. The *text* keeps a floor: at 0.45 a group name on a white card
       // is a grey smudge, and an unreadable legend entry is worse than one that
       // understates how faint its points are.
-      var textAlpha = Math.max(0.72, bgAlpha);
+      var textAlpha = sanitizeAlpha(Math.max(0.72, bgAlpha), 0.72);
       var title = g.group + (g.modernBg ? ' (bg)' : '');
-      var mutedCol = g.modernBg ? mutedColor(g.color) : g.color;
+      var safeColor = sanitizeColor(g.color, '#999999');
+      var mutedCol = sanitizeColor(g.modernBg ? mutedColor(safeColor) : safeColor, '#999999');
       var markerStyle = g.modernBg
-        ? '<span class="swatch" style="background:' + mutedCol + ';opacity:' + bgAlpha + '"></span>'
-        : '<span class="swatch" style="background:' + g.color + '"></span>';
+        ? '<span class="swatch" style="background:' + esc(mutedCol) + ';opacity:' + esc(bgAlpha) + '"></span>'
+        : '<span class="swatch" style="background:' + esc(safeColor) + '"></span>';
       var titleMarker = g.target
-        ? legendMarkerHtml(self.p.config.target_shape || 'star', self.p.config.target_color || '#FFD400', true)
+        ? legendMarkerHtml(self.p.config.target_shape || 'star', safeColor, true)
         : markerStyle;
-      var titleOpacity = g.modernBg ? textAlpha : 1;
+      var titleOpacity = sanitizeAlpha(g.modernBg ? textAlpha : 1, 1);
       /* One <div> per population made a 95-row column, and its width was set by
          the longest name in it — lower_YR_Dinggong_Longshan_o1 measures 166 px
          at this size, so no panel holding it could ever be narrow enough for a
@@ -2003,25 +2120,32 @@
          line. */
       var popItems = g.modernBg
         ? ''
-        : '<div class="poplist" style="opacity:' + titleOpacity + '">'
+        : '<div class="poplist" style="opacity:' + esc(titleOpacity) + '">'
           + g.populations.map(function (p) {
               return '<span class="pop">'
                 + legendMarkerHtml(p.symbol,
-                  self._legendRowColor(p.population, g.color), g.target)
+                  sanitizeColor(self._legendRowColor(p.population, safeColor), '#999999'), g.target)
                 + '<span>' + esc(p.population) + '</span></span>';
             }).join('<span class="sep">, </span>')
           + '</div>';
 
-      panel.innerHTML = '<div class="legendTitle" style="opacity:' + titleOpacity + '">'
+      panel.innerHTML = '<div class="legendTitle" style="opacity:' + esc(titleOpacity) + '">'
         + titleMarker + '<span class="legend-group-label" style="margin-left:4px;cursor:pointer">' + esc(title) + '</span></div>'
         + popItems;
 
       // Click group name in legend → highlight
       var titleSpan = panel.querySelector('.legend-group-label');
       if (titleSpan) {
-        makeHighlightToggle(titleSpan, 'group', g.group, function () {
-          self.state.highlightGroup = self.state.highlightGroup === g.group ? null : g.group;
-          self.state.highlightPop = null;
+        makeHighlightToggle(titleSpan, g.target ? 'target' : 'group', g.group, function () {
+          if (g.target) {
+            self.state.highlightTarget = !self.state.highlightTarget;
+            self.state.highlightGroup = null;
+            self.state.highlightPop = null;
+          } else {
+            self.state.highlightGroup = self.state.highlightGroup === g.group ? null : g.group;
+            self.state.highlightPop = null;
+            self.state.highlightTarget = false;
+          }
           self.draw();
         });
       }
@@ -2033,6 +2157,9 @@
 
     this._layoutLegend(layer);
     layer.dataset.ready = '1';
+    if (this._hashArmed && typeof this._updateExportNote === 'function') {
+      this._updateExportNote();
+    }
   };
 
   var LEGEND_BAND_GAP = 6;
@@ -2054,7 +2181,8 @@
     return {
       x: 4, y: y,
       w: f.w - 8 - LEGEND_SCROLLBAR_ROOM,
-      h: Math.max(LEGEND_PANE_MIN, f.h - 4 - y)
+      // Leave room for the 28 px status bar plus the 4 px bottom margin.
+      h: Math.max(LEGEND_PANE_MIN, f.h - 28 - 4 - y)
     };
   }
 
@@ -2195,7 +2323,9 @@
     var keepOut = [];
     var boxes = [];
     panels.forEach(function (panel, i) {
-      var saved = legendUserPos[panel.dataset.group];
+      var posKey = panel.dataset.posKey || panel.dataset.group;
+      var saved = Object.prototype.hasOwnProperty.call(legendUserPos, posKey)
+        ? legendUserPos[posKey] : null;
       if (!saved) { auto.push(i); return; }
       var box = parkedBox(saved, sizes[i], f, pane);
       keepOut.push(box);
@@ -2310,13 +2440,18 @@
     var layer = document.getElementById('legend');
     if (!layer || layer.dataset.ready !== '1') return;
     this._layoutLegend(layer);
+    if (typeof this._updateExportNote === 'function') this._updateExportNote();
   };
 
   function scaledPanelWidth(panel) {
-    return panel.offsetWidth * window.__legendScale || 1;
+    var s = (typeof window.__legendScale === 'number' && isFinite(window.__legendScale) && window.__legendScale > 0)
+      ? window.__legendScale : 1;
+    return Math.max(1, panel.offsetWidth * s);
   }
   function scaledPanelHeight(panel) {
-    return panel.offsetHeight * window.__legendScale || 1;
+    var s = (typeof window.__legendScale === 'number' && isFinite(window.__legendScale) && window.__legendScale > 0)
+      ? window.__legendScale : 1;
+    return Math.max(1, panel.offsetHeight * s);
   }
   function applyLegendScale(panel) {
     panel.style.transformOrigin = 'top left';
@@ -2327,10 +2462,13 @@
   }
   function resetLegendLayout() {
     var layer = document.getElementById('legend');
-    legendUserPos = {};
+    legendUserPos = Object.create(null);
     layer.innerHTML = '';
     layer.dataset.ready = '';
-    window.plot && window.plot._drawLegend();
+    if (window.plot) {
+      window.plot._drawLegend();
+      window.plot._updateExportNote();
+    }
   }
   /* A legend name is the only way to isolate one group, and it used to be a
      plain <span> with an onclick: unreachable by Tab, invisible to an assistive
@@ -2396,8 +2534,12 @@
        is called per panel: two panels settling at once are two gestures that
        happen to look alike, and neither may cancel the other. */
     var settle = null;
+    var activePointer = null;
     elm.onpointerdown = function (e) {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('.legend-group-label')) return;
+      if (activePointer !== null) return;
+      activePointer = e.pointerId;
       // Drop the flight, keep the pixels: `start` is read from the live style
       // below, so a panel grabbed on its way home continues from where the reader
       // sees it rather than jumping to where it was headed.
@@ -2413,11 +2555,13 @@
       };
       var sx = e.clientX, sy = e.clientY;
       var last = { x: start.x, y: start.y };
+      var moved = false;
       var hist = [{ t: e.timeStamp, x: start.x, y: start.y }];
       e.preventDefault();
       e.stopPropagation();
       try { elm.setPointerCapture(e.pointerId); } catch (err) { /* no capture */ }
       var move = function (ev) {
+        if (ev.pointerId !== activePointer) return;
         /* Inside its host the panel is under the cursor, 1:1, exactly as it was.
            Past an edge it still follows, but less and less — the layer clips what
            goes there, so the resistance is the only way the boundary can say it is
@@ -2426,6 +2570,7 @@
           x: dragBand(start.x + ev.clientX - sx, 0, max.x),
           y: dragBand(start.y + ev.clientY - sy, 0, max.y)
         };
+        if (last.x !== start.x || last.y !== start.y) moved = true;
         elm.style.left = last.x + 'px';
         elm.style.top = last.y + 'px';
         hist.push({ t: ev.timeStamp, x: last.x, y: last.y });
@@ -2450,16 +2595,24 @@
             y: at.y + (commitAt.y - last.y)
           };
         }
-        legendUserPos[elm.dataset.group] = {
+        var posKey = elm.dataset.posKey || elm.dataset.group;
+        legendUserPos[posKey] = {
           left: at.x + 'px', top: at.y + 'px'
         };
-        if (window.plot) window.plot._scheduleHashWrite();
+        if (window.plot) {
+          window.plot._scheduleHashWrite();
+          window.plot._updateExportNote();
+        }
       };
-      var up = function () {
+      var up = function (ev) {
+        if (ev.pointerId !== activePointer) return;
+        activePointer = null;
         elm.removeEventListener('pointermove', move);
         elm.removeEventListener('pointerup', up);
         elm.removeEventListener('pointercancel', up);
-        var vel = dragVelocity(hist);
+        var lastT = hist.length ? hist[hist.length - 1].t : ev.timeStamp;
+        var isFlick = ev.type === 'pointerup' && (ev.timeStamp - lastT <= FLICK_WINDOW_MS);
+        var vel = isFlick ? dragVelocity(hist) : { x: 0, y: 0 };
         /* Where it belongs: as far along as the flick would carry it, then clamped
            home.  Clamped *after* the projection, so a hard throw at the edge is
            answered by the edge instead of by a longer flight — a position that
@@ -2470,6 +2623,7 @@
           x: Math.max(0, Math.min(last.x + projectTravel(vel.x, FLICK_DECELERATION), max.x)),
           y: Math.max(0, Math.min(last.y + projectTravel(vel.y, FLICK_DECELERATION), max.y))
         };
+        if (!moved && to.x === start.x && to.y === start.y) return;
         // The asset holds the resting place, not the release: publish `to` at
         // once rather than only when the spring happens to settle.
         commitAt = to;
@@ -2556,7 +2710,8 @@
     q.push('ps=' + hashNum(s.pointScale));
     q.push('ts=' + hashNum(s.targetScale));
     q.push('ls=' + hashNum(s.legendScale));
-    q.push('ma=' + hashNum(this.p.config.modern_background_alpha || 0));
+    var maVal = this.p.config.modern_background_alpha;
+    q.push('ma=' + hashNum((typeof maVal === 'number' && isFinite(maVal)) ? maVal : 0));
     var flags = '';
     if (s.modernBackground) flags += 'M';
     if (s.showDensity) flags += 'D';
@@ -2564,6 +2719,7 @@
     if (s.zoomMode) flags += 'Z';
     if (s.showPopLabels) flags += 'P';
     if (s.showEllipses) flags += 'E';
+    if (s.highlightTarget) flags += 'H';
     if (flags) q.push('f=' + flags);
     if (s.hiddenGroups.size) {
       q.push('hg=' + Array.from(s.hiddenGroups).map(encodeURIComponent).join(','));
@@ -2596,7 +2752,7 @@
   PCAPlot.prototype._applyState = function (raw) {
     var self = this;
     var s = this.state;
-    var q = {};
+    var q = Object.create(null);
     String(raw || '').replace(/^#/, '').split('&').forEach(function (kv) {
       var i = kv.indexOf('=');
       if (i > 0) q[kv.slice(0, i)] = kv.slice(i + 1);
@@ -2620,6 +2776,16 @@
       var v = parseFloat(raw);
       var el = document.getElementById(id);
       if (!isFinite(v) || !el) return;
+      var minRaw = Number(el.min);
+      var maxRaw = Number(el.max);
+      var lo = (el.min !== '' && el.min !== undefined && isFinite(minRaw) && minRaw > 0)
+        ? minRaw / 100 : -Infinity;
+      var hi = (el.max !== '' && el.max !== undefined && isFinite(maxRaw) && maxRaw > 0)
+        ? maxRaw / 100 : Infinity;
+      if (lo <= hi) {
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+      }
       apply(v);
       el.value = Math.round(v * 100);
       var out = document.getElementById(valueId);
@@ -2635,11 +2801,15 @@
       var ma = parseFloat(q.ma);
       if (isFinite(ma) && ma >= 0 && ma <= 1) {
         this.p.config.modern_background_alpha = ma;
-        var as = document.getElementById('modernAlpha');
-        if (as) as.value = Math.round(ma * 100);
-        var av = document.getElementById('modernAlphaValue');
-        if (av) av.textContent = ma.toFixed(2);
       }
+    }
+    var curMa = this.p.config.modern_background_alpha;
+    if (typeof curMa === 'number' && isFinite(curMa)) {
+      var clampedMa = Math.max(0, Math.min(1, curMa));
+      var as = document.getElementById('modernAlpha');
+      if (as) as.value = Math.round(clampedMa * 100);
+      var av = document.getElementById('modernAlphaValue');
+      if (av) av.textContent = clampedMa.toFixed(2);
     }
     var flags = q.f === undefined ? null : q.f;
     if (flags !== null) {
@@ -2649,6 +2819,7 @@
       s.zoomMode = flags.indexOf('Z') >= 0;
       s.showPopLabels = flags.indexOf('P') >= 0;
       s.showEllipses = flags.indexOf('E') >= 0;
+      s.highlightTarget = flags.indexOf('H') >= 0;
       setToggleState('toggleModern', s.modernBackground);
       setToggleState('toggleDensity', s.showDensity);
       setToggleState('toggleTargetLabels', s.showTargetLabels);
@@ -2659,7 +2830,7 @@
       if (row) row.style.display = s.modernBackground ? 'grid' : 'none';
     }
     var known = function (list) {
-      var m = {};
+      var m = Object.create(null);
       list.forEach(function (n) { m[n] = 1; });
       return m;
     };
@@ -2678,9 +2849,15 @@
     }
     if (q.gi !== undefined) {
       s.highlightGroup = names(q.gi, this.p.groups)[0] || null;
+      if (s.highlightGroup) s.highlightTarget = false;
     }
     if (q.po !== undefined) {
       s.highlightPop = names(q.po, this.p.populations)[0] || null;
+      if (s.highlightPop) s.highlightTarget = false;
+    }
+    if (s.highlightTarget) {
+      s.highlightGroup = null;
+      s.highlightPop = null;
     }
     if (q.lg !== undefined) {
       q.lg.split('|').forEach(function (entry) {
@@ -2688,7 +2865,13 @@
         if (i <= 0) return;
         var xy = entry.slice(i + 1).split(',').map(parseFloat);
         if (xy.length !== 2 || !xy.every(isFinite)) return;
-        legendUserPos[decodeURIComponent(entry.slice(0, i))] = {
+        var lgKey = decodeURIComponent(entry.slice(0, i));
+        if (!lgKey) return;
+        if (Object.getPrototypeOf(legendUserPos) !== null
+          && (lgKey === '__proto__' || lgKey === 'constructor' || lgKey === 'prototype')) {
+          return;
+        }
+        legendUserPos[lgKey] = {
           left: xy[0] + 'px', top: xy[1] + 'px'
         };
       });
@@ -2773,7 +2956,8 @@
     var cache = this._classEllipses();
     var dim = cache.dim;
     var hidden = dim === 'population' ? s.hiddenPops : s.hiddenGroups;
-    var solo = dim === 'population' ? s.highlightPop : s.highlightGroup;
+    var solo = s.highlightTarget ? 'Target'
+      : (dim === 'population' ? s.highlightPop : s.highlightGroup);
     var leftOut = dim === 'population' ? s.ellipseOffPops : s.ellipseOffGroups;
 
     var nTarget = 0, nModernOnly = 0, nPlain = 0;
@@ -2857,7 +3041,7 @@
         var vs = [];
         for (var q = 0; q < m.rows.length; q++) vs.push(+m.rows[q][axes[j]]);
         var extra = self._pairEllipse(m.xs, vs);
-        cells.push(num(extra.meanY), num(extra.sdY));
+        cells.push(extra ? num(extra.meanY) : '-', extra ? num(extra.sdY) : '-');
       }
       cells.push(num(e.a), num(e.b), num(e.theta));
       out.push(cells.join('\t'));
@@ -2953,11 +3137,17 @@
     var choice = (j.choices && j.choices[0]) || {};
     var delta = choice.delta || choice.message || {};
     var usage = j.usage || null;
+    var errMsg = '';
+    if (j.error) {
+      errMsg = typeof j.error === 'string'
+        ? j.error
+        : (j.error.message || j.error.code || j.error.type || JSON.stringify(j.error));
+    }
     return {
       content: typeof delta.content === 'string' ? delta.content : '',
       reasoning: typeof delta.reasoning_content === 'string'
         ? delta.reasoning_content : '',
-      error: j.error ? String(j.error.message || j.error.code || '') : '',
+      error: errMsg ? String(errMsg) : '',
       usage: usage,
       done: false
     };
@@ -2990,6 +3180,8 @@
     var u = null;
     try { u = new URL(raw); } catch (e) { u = null; }
     if (!u || u.protocol !== 'https:' || u.hostname !== AI_HOST) return null;
+    if (u.username || u.password) return null;
+    if (u.port && u.port !== '443') return null;
     return u.href;
   };
 
@@ -3115,7 +3307,10 @@
     var answer = '';
     var reasoning = '';
     var ctrl = new AbortController();
+    var myGen = this.ai.gen;
+    var stale = function () { return myGen !== self.ai.gen; };
     this.ai.controller = ctrl;
+    this.ai.usage = null;
     this.ai.sending = true;
     this._aiBusy(true);
     this._aiStatus('Asking ' + model + ' — ' + ctx.lines + ' lines / '
@@ -3132,16 +3327,20 @@
         body: JSON.stringify({ model: model, messages: turn, stream: true }),
         signal: ctrl.signal
       });
+      if (stale()) return;
 
       if (!res.ok) {
         // The status line is the only part of this API whose vocabulary is not a
         // guess, so the body goes out verbatim.  A wrong model name is answered
         // with the list the service accepts, which is how that field gets fixed.
         var raw = await res.text();
+        if (stale()) return;
         var detail = raw;
         try {
           var err = JSON.parse(raw);
-          detail = (err.error && (err.error.message || err.error.code))
+          detail = (err.error && (typeof err.error === 'string'
+            ? err.error
+            : (err.error.message || err.error.code || err.error.type || JSON.stringify(err.error))))
             || err.detail || raw;
         } catch (e) { detail = raw; }
         // statusText is empty on a cross-origin response by spec, and a bare
@@ -3157,6 +3356,7 @@
       if (!res.body || type.indexOf('event-stream') < 0) {
         // Not a stream after all: one JSON body, read the same way.
         var whole = await res.json();
+        if (stale()) return;
         var piece = aiSseText(JSON.stringify(whole));
         answer = piece.content;
         reasoning = piece.reasoning;
@@ -3175,27 +3375,40 @@
         var buf = '';
         var done = false;
         var sawRaw = '';
+        var handleSseEvent = function (rawEvent) {
+          var e = aiSseText(rawEvent);
+          if (e.done) { done = true; return false; }
+          if (e.raw) { sawRaw += e.raw; return true; }
+          if (e.usage) self.ai.usage = e.usage;
+          if (e.error) throw new Error('the service answered: ' + e.error);
+          if (e.reasoning) {
+            if (!reason) reason = self._aiBlock('reason', answer ? null : body);
+            reasoning += e.reasoning;
+            if (reason) reason.textContent = reasoning;
+          }
+          if (e.content) {
+            answer += e.content;
+            if (body) body.textContent = answer;
+          }
+          return true;
+        };
         while (!done) {
           var got = await reader.read();
-          if (got.done) break;
+          if (stale()) return;
+          if (got.done) {
+            buf += decoder.decode();
+            var tailDrained = aiSseDrain(buf);
+            buf = tailDrained.rest;
+            for (var tk = 0; tk < tailDrained.events.length; tk++) {
+              if (!handleSseEvent(tailDrained.events[tk])) break;
+            }
+            break;
+          }
           buf += decoder.decode(got.value, { stream: true });
           var drained = aiSseDrain(buf);
           buf = drained.rest;
           for (var k = 0; k < drained.events.length; k++) {
-            var e = aiSseText(drained.events[k]);
-            if (e.done) { done = true; break; }
-            if (e.raw) { sawRaw += e.raw; continue; }
-            if (e.usage) this.ai.usage = e.usage;
-            if (e.error) throw new Error('the service answered: ' + e.error);
-            if (e.reasoning) {
-              if (!reason) reason = this._aiBlock('reason', answer ? null : body);
-              reasoning += e.reasoning;
-              reason.textContent = reasoning;
-            }
-            if (e.content) {
-              answer += e.content;
-              if (body) body.textContent = answer;
-            }
+            if (!handleSseEvent(drained.events[k])) break;
           }
         }
         // Whatever is left never reached a blank line: either the stream ended
@@ -3206,6 +3419,7 @@
         }
       }
 
+      if (stale()) return;
       if (answer) {
         this.ai.messages.push({ role: 'user', content: question });
         this.ai.messages.push({ role: 'assistant', content: answer });
@@ -3218,6 +3432,7 @@
         this._aiStatus('The reply came back with no text at all.');
       }
     } catch (err) {
+      if (stale()) return;
       if (err && err.name === 'AbortError') {
         // A half answer stays on the screen but is not pushed into `messages`:
         // a truncated sentence sent as history would be read as a finished one.
@@ -3226,6 +3441,7 @@
           : ''));
         // Stopped before any answer text arrived: nothing was said, so the
         // heading must not stay up claiming an empty reply.
+        if (!answer && reason) this._aiDrop(reason);
         if (!answer) this._aiDrop(body);
       } else {
         // A rejected fetch is what both a network failure and a CORS refusal look
@@ -3234,12 +3450,15 @@
           + (err && err.message ? err.message : String(err))
           + '. From a file:// document this is also exactly what a refusal at the '
           + 'browser boundary looks like, and the page cannot tell the two apart.');
+        if (reason) this._aiDrop(reason);
         this._aiDrop(body);
       }
     } finally {
-      this.ai.sending = false;
-      this.ai.controller = null;
-      this._aiBusy(false);
+      if (this.ai.controller === ctrl) {
+        this.ai.sending = false;
+        this.ai.controller = null;
+        this._aiBusy(false);
+      }
     }
   };
 
@@ -3262,17 +3481,22 @@
 
     // Groups list
     var gd = document.getElementById('groups');
+    var groupColors = this.p.groupColors || {};
     gd.innerHTML = '';
     this.p.groups.forEach(function (g) {
       var d = document.createElement('div');
       d.className = 'item';
+      var gc = sanitizeColor(
+        Object.prototype.hasOwnProperty.call(groupColors, g) ? groupColors[g] : '#999999',
+        '#999999'
+      );
       // The box has to start in the state the page is in, otherwise a restored
       // fragment draws the group away while its checkbox still looks ticked.
       d.innerHTML = '<input type="checkbox"'
         + (self.state.hiddenGroups.has(g) ? '' : ' checked')
         + ' data-group="' + esc(g) + '">'
         + '<span class="swatch" style="background:'
-        + (self.p.groupColors[g] || '#999') + '"></span>'
+        + esc(gc) + '"></span>'
         + '<input type="checkbox" class="ellip"'
         + (self.state.ellipseOffGroups.has(g) ? '' : ' checked')
         + ' data-ellip-group="' + esc(g) + '"'
@@ -3293,6 +3517,7 @@
       makeHighlightToggle(d.querySelector('span:last-child'), 'group', g, function () {
         self.state.highlightGroup = self.state.highlightGroup === g ? null : g;
         self.state.highlightPop = null;
+        self.state.highlightTarget = false;
         self.draw();
       });
       gd.appendChild(d);
@@ -3300,15 +3525,20 @@
 
     // Populations list
     var pd = document.getElementById('populations');
+    var popColors = this.p.populationColors || {};
     pd.innerHTML = '';
     this.p.populations.forEach(function (p) {
       var d = document.createElement('div');
       d.className = 'item';
+      var pc = sanitizeColor(
+        Object.prototype.hasOwnProperty.call(popColors, p) ? popColors[p] : '#999999',
+        '#999999'
+      );
       d.innerHTML = '<input type="checkbox"'
         + (self.state.hiddenPops.has(p) ? '' : ' checked')
         + ' data-pop="' + esc(p) + '">'
         + '<span class="swatch" style="background:'
-        + (self.p.populationColors[p] || '#999') + '"></span>'
+        + esc(pc) + '"></span>'
         + '<input type="checkbox" class="ellip"'
         + (self.state.ellipseOffPops.has(p) ? '' : ' checked')
         + ' data-ellip-pop="' + esc(p) + '"'
@@ -3327,6 +3557,7 @@
       makeHighlightToggle(d.querySelector('span:last-child'), 'pop', p, function () {
         self.state.highlightPop = self.state.highlightPop === p ? null : p;
         self.state.highlightGroup = null;
+        self.state.highlightTarget = false;
         self.draw();
       });
       pd.appendChild(d);
@@ -3452,11 +3683,13 @@
   PCAPlot.prototype._applyHighlightClasses = function () {
     var hg = this.state.highlightGroup;
     var hp = this.state.highlightPop;
+    var ht = !!this.state.highlightTarget;
     Array.prototype.forEach.call(
       document.querySelectorAll('[data-hl-kind]'),
       function (el) {
-        var on = (el.dataset.hlKind === 'group' && hg != null
-          && el.dataset.hlName === hg)
+        var on = (el.dataset.hlKind === 'target' && ht)
+          || (el.dataset.hlKind === 'group' && hg != null
+            && el.dataset.hlName === hg)
           || (el.dataset.hlKind === 'pop' && hp != null
             && el.dataset.hlName === hp);
         if (el.classList) el.classList.toggle('highlighted', !!on);
@@ -3496,6 +3729,7 @@
       self.state.view = self._ext();
       self.state.highlightGroup = null;
       self.state.highlightPop = null;
+      self.state.highlightTarget = false;
       self.state.selected.clear();
       self.state.zoomMode = false;
       setToggleState('toggleZoom', false);
@@ -3513,12 +3747,21 @@
       self.draw();
     });
 
+    var syncModernAlphaUi = function () {
+      var alphaVal = sanitizeAlpha(self.p.config.modern_background_alpha, 0.35);
+      var slider = document.getElementById('modernAlpha');
+      var label = document.getElementById('modernAlphaValue');
+      if (slider) slider.value = Math.round(alphaVal * 100);
+      if (label) label.textContent = alphaVal.toFixed(2);
+    };
+
     // ── Toggle: Modern as background ──
     document.getElementById('toggleModern').onclick = self._safe(function () {
       self.state.modernBackground = !self.state.modernBackground;
       setToggleState('toggleModern', self.state.modernBackground);
       var row = document.getElementById('modernAlphaRow');
       row.style.display = self.state.modernBackground ? 'grid' : 'none';
+      if (self.state.modernBackground) syncModernAlphaUi();
       // Rebuild legend to reflect modern bg state
       rebuildLegendLayer();
       self.draw();
@@ -3533,6 +3776,7 @@
         self.state.modernBackground = true;
         setToggleState('toggleModern', true);
         document.getElementById('modernAlphaRow').style.display = 'grid';
+        syncModernAlphaUi();
       }
       rebuildLegendLayer();
       self.draw();
@@ -3641,6 +3885,7 @@
       window.__legendScale = s;
       document.getElementById('legendScaleValue').textContent = e.target.value + '%';
       applyLegendScaleAll();
+      self._relayoutLegend();
     };
 
     document.getElementById('pointScale').oninput = function (e) {
@@ -3695,6 +3940,7 @@
           + '</body></html>'
         );
         win.document.close();
+        win.opener = null;
       } else {
         download(self.p.project + '_current_layout.svg', s, 'image/svg+xml');
       }
@@ -3804,7 +4050,15 @@
     var clearBtn = document.getElementById('aiClear');
     if (clearBtn) {
       clearBtn.onclick = self._safe(function () {
+        self.ai.gen += 1;
+        if (self.ai.controller) {
+          self.ai.controller.abort();
+          self.ai.controller = null;
+        }
+        self.ai.sending = false;
+        self.ai.usage = null;
         self.ai.messages.length = 0;
+        self._aiBusy(false);
         var log = document.getElementById('aiLog');
         if (log) log.innerHTML = '';
         self._aiStatus('Conversation cleared. The next ask starts from the view as '
@@ -3858,8 +4112,17 @@
       var csv = 'sample_id,population,group,PC1,PC2\n'
         + rows.map(function (p) {
             return [p.sample_id, p.population, p.group, p.PC1, p.PC2]
-              .map(function (v) {
-                return '"' + String(v).replaceAll('"', '""') + '"';
+              .map(function (v, idx) {
+                var isNumCol = idx >= 3;
+                if (isNumCol && typeof v === 'number' && isFinite(v)) {
+                  return '"' + String(v) + '"';
+                }
+                var s = String(v === null || v === undefined ? '' : v);
+                if ((!isNumCol || !/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s))
+                  && /^[=+\-@\t\r]/.test(s)) {
+                  s = "'" + s;
+                }
+                return '"' + s.replaceAll('"', '""') + '"';
               }).join(',');
           }).join('\n');
       download(self.p.project + '_selected.csv', csv, 'text/csv');
@@ -3916,9 +4179,11 @@
     // typed into the search box, and Esc is the one key that is safe there too.
     document.addEventListener('keydown', function (ev) {
       if (ev.key !== 'Escape') return;
-      if (!self.state.highlightGroup && !self.state.highlightPop) return;
+      if (!self.state.highlightGroup && !self.state.highlightPop
+        && !self.state.highlightTarget) return;
       self.state.highlightGroup = null;
       self.state.highlightPop = null;
+      self.state.highlightTarget = false;
       self.draw();
     });
 
@@ -3931,7 +4196,7 @@
     // cursor had been.
     var drag = null;
     this.svg.addEventListener('pointerdown', function (ev) {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || drag || panState) return;
       try { self.svg.setPointerCapture(ev.pointerId); } catch (e) { /* older engines */ }
       // A previous drag may have left the guard set with no marker under the
       // cursor to consume it; starting a new gesture invalidates it.
@@ -3951,7 +4216,7 @@
     });
 
     this.svg.addEventListener('pointermove', function (ev) {
-      if (!drag) return;
+      if (!drag || ev.pointerId !== drag.pointerId) return;
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
       var y = ev.clientY - r.top;
@@ -3967,10 +4232,10 @@
         // Draw the box the zoom can actually deliver: the view stays 1:1, so a
         // rectangle drag would show a frame that is not the one that lands.
         var side = Math.max(Math.abs(x - drag.x0), Math.abs(y - drag.y0));
-        var x1 = drag.x0 + (x >= drag.x0 ? side : -side);
-        var y1 = drag.y0 + (y >= drag.y0 ? side : -side);
-        drag.rect.setAttribute('x', Math.min(drag.x0, x1));
-        drag.rect.setAttribute('y', Math.min(drag.y0, y1));
+        var zx = drag.x0 + (x >= drag.x0 ? side : -side);
+        var zy = drag.y0 + (y >= drag.y0 ? side : -side);
+        drag.rect.setAttribute('x', Math.min(drag.x0, zx));
+        drag.rect.setAttribute('y', Math.min(drag.y0, zy));
         drag.rect.setAttribute('width', side);
         drag.rect.setAttribute('height', side);
         return;
@@ -3982,32 +4247,35 @@
     });
 
     this.svg.addEventListener('pointerup', function (ev) {
-      if (!drag) return;
+      if (!drag || ev.pointerId !== drag.pointerId) return;
       try { self.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already gone */ }
       if (drag.rect.parentNode) drag.rect.parentNode.removeChild(drag.rect);
       var r = self.svg.getBoundingClientRect();
       var x = ev.clientX - r.left;
       var y = ev.clientY - r.top;
-      var x1 = Math.min(x, drag.x0), x2 = Math.max(x, drag.x0);
-      var y1 = Math.min(y, drag.y0), y2 = Math.max(y, drag.y0);
+      var x0 = drag.x0, y0 = drag.y0;
+      var x1 = Math.min(x, x0), x2 = Math.max(x, x0);
+      var y1 = Math.min(y, y0), y2 = Math.max(y, y0);
       // A drag that travelled is a selection gesture; the click event that the
       // browser still fires on the marker under the cursor must not replace it.
-      if (Math.abs(x - drag.x0) > 3 || Math.abs(y - drag.y0) > 3) {
+      if (Math.abs(x - x0) > 3 || Math.abs(y - y0) > 3) {
         self._suppressNextClick = true;
       }
       drag = null;
 
       if (self.state.zoomMode) {
-        // A click without a drag has no box to zoom to; without this guard it
-        // collapsed the view onto one data point and the plot looked broken.
-        var span = Math.max(x2 - x1, y2 - y1);
+        // Land on the exact square shown during pointermove.
+        var span = Math.max(Math.abs(x - x0), Math.abs(y - y0));
         if (span >= 4) {
-          var zx1 = self._invSx(x1), zx2 = self._invSx(x2);
-          var zy1 = self._invSy(y2), zy2 = self._invSy(y1);
-          var dx = zx2 - zx1 || 1e-9, dy = zy2 - zy1 || 1e-9;
+          var qx = x0 + (x >= x0 ? span : -span);
+          var qy = y0 + (y >= y0 ? span : -span);
+          var bx1 = Math.min(x0, qx), bx2 = bx1 + span;
+          var by1 = Math.min(y0, qy), by2 = by1 + span;
+          var zx1 = self._invSx(bx1), zx2 = self._invSx(bx2);
+          var zy1 = self._invSy(by2), zy2 = self._invSy(by1);
           self.state.view = self._squareView({
-            minX: zx1 - dx * 0.06, maxX: zx2 + dx * 0.06,
-            minY: zy1 - dy * 0.06, maxY: zy2 + dy * 0.06
+            minX: zx1, maxX: zx2,
+            minY: zy1, maxY: zy2
           });
           self.state.selected.clear();
           self._startViewTravel();
@@ -4018,22 +4286,29 @@
         return;
       }
 
+      var f = self._plotFrame();
+      var sx1 = Math.max(x1, f.left), sx2 = Math.min(x2, f.right);
+      var sy1 = Math.max(y1, f.top), sy2 = Math.min(y2, f.bottom);
       self.state.selected = new Set();
-      self.p.points.forEach(function (p) {
-        var px = self._sx(+p.PC1), py = self._sy(+p.PC2);
-        if (px >= x1 && px <= x2 && py >= y1 && py <= y2 && self._visible(p)) {
-          self.state.selected.add(p.idx);
-        }
-      });
+      if (sx2 >= sx1 && sy2 >= sy1) {
+        self.p.points.forEach(function (p) {
+          var px = self._sx(+p.PC1), py = self._sy(+p.PC2);
+          if (px >= sx1 && px <= sx2 && py >= sy1 && py <= sy2 && self._visible(p)) {
+            self.state.selected.add(p.idx);
+          }
+        });
+      }
       self.draw();
     });
 
     // A touch that the browser takes back (a system gesture, or the palm being
     // lifted) fires pointercancel instead of pointerup; without this the box
     // would stay on screen and the next pointermove would keep dragging it.
-    this.svg.addEventListener('pointercancel', function () {
-      if (drag && drag.rect.parentNode) drag.rect.parentNode.removeChild(drag.rect);
+    this.svg.addEventListener('pointercancel', function (ev) {
+      if (!drag || ev.pointerId !== drag.pointerId) return;
+      if (drag.rect.parentNode) drag.rect.parentNode.removeChild(drag.rect);
       drag = null;
+      self._suppressNextClick = false;
     });
 
     // ── Hovering and clicking a merged background point ──
@@ -4053,10 +4328,11 @@
     });
 
     this.svg.addEventListener('click', function (ev) {
+      // The click that closes a box-select drag must be consumed even when no
+      // hit index is active, or it swallows the next unrelated point click.
+      if (self._suppressNextClick) { self._suppressNextClick = false; return; }
       if (ev.target.closest && ev.target.closest('[data-idx]')) return;
       if (!self._hit) return;
-      // The click that closes a box-select drag must not undo the selection.
-      if (self._suppressNextClick) { self._suppressNextClick = false; return; }
       var pos = self._pointerPos(ev);
       var p = self._hitTest(pos.x, pos.y);
       if (p) self._selectPoint(p, ev.shiftKey);
@@ -4080,11 +4356,18 @@
       if (!self.state.zoomMode) self.svg.style.cursor = '';
     };
     document.addEventListener('keydown', function (ev) {
-      if (ev.code === 'Space' && ev.target.tagName !== 'INPUT' && ev.target.tagName !== 'TEXTAREA') {
-        self._spaceDown = true;
-        ev.preventDefault();
-        self.svg.style.cursor = 'grab';
+      if (ev.code !== 'Space') return;
+      var t = ev.target;
+      var tag = t && t.tagName ? t.tagName.toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON'
+        || tag === 'SELECT' || tag === 'SUMMARY' || tag === 'A'
+        || (t && t.isContentEditable)
+        || (t && t.closest && t.closest('[role="button"]'))) {
+        return;
       }
+      self._spaceDown = true;
+      ev.preventDefault();
+      self.svg.style.cursor = 'grab';
     });
     document.addEventListener('keyup', function (ev) {
       if (ev.code === 'Space') abandonPan();
@@ -4104,7 +4387,7 @@
     // drag that runs off the canvas alive.
     this.svg.addEventListener('pointerdown', function (ev) {
       var touchPan = ev.pointerType === 'touch' && !self.state.zoomMode;
-      if (ev.button !== 0 || !(self._spaceDown || touchPan)) return;
+      if (ev.button !== 0 || panState || !(self._spaceDown || touchPan)) return;
       ev.stopImmediatePropagation();
       try { self.svg.setPointerCapture(ev.pointerId); } catch (e) { /* older engines */ }
       var r = self.svg.getBoundingClientRect();
@@ -4125,7 +4408,7 @@
       self.svg.style.cursor = 'grabbing';
     }, true); // capture phase so it fires first
     this.svg.addEventListener('pointermove', function (ev) {
-      if (!panState) return;
+      if (!panState || ev.pointerId !== panState.pointerId) return;
       var r = self.svg.getBoundingClientRect();
       // Normalise by the *plot* box, not the whole SVG: the data only spans
       // f.left..f.right, so dividing by the host width made the cloud slide at
@@ -4147,7 +4430,7 @@
       self._requestDraw();
     });
     this.svg.addEventListener('pointerup', function (ev) {
-      if (!panState) return;
+      if (!panState || ev.pointerId !== panState.pointerId) return;
       try { self.svg.releasePointerCapture(ev.pointerId); } catch (e) { /* already gone */ }
       // The move window records motion that may have ended before the release:
       // a pointer that rested before letting go has already stopped, so it must
@@ -4160,10 +4443,11 @@
       else if (!self.state.zoomMode) self.svg.style.cursor = '';
       if (flick) self._requestDraw();
     });
-    this.svg.addEventListener('pointercancel', function () {
-      if (!panState) return;
+    this.svg.addEventListener('pointercancel', function (ev) {
+      if (!panState || ev.pointerId !== panState.pointerId) return;
       panState = null;
-      if (!self.state.zoomMode) self.svg.style.cursor = '';
+      if (self._spaceDown) self.svg.style.cursor = 'grab';
+      else if (!self.state.zoomMode) self.svg.style.cursor = '';
     });
   };
 
@@ -4183,16 +4467,21 @@
     // The global view is cached, so this is one lookup, not a full scan of the
     // points; it used to run twice per render inside this very comparison.
     var g = this._ext();
-    var isGlobal = Math.abs(v.minX - g.minX) < 0.0001
-      && Math.abs(v.maxX - g.maxX) < 0.0001;
+    var tol = Math.max((g.maxX - g.minX) * 1e-4, 1e-9);
+    var isGlobal = Math.abs(v.minX - g.minX) < tol
+      && Math.abs(v.maxX - g.maxX) < tol
+      && Math.abs(v.minY - g.minY) < tol
+      && Math.abs(v.maxY - g.maxY) < tol;
     var f = this._plotFrame();
     // One number, because the view is square and the plot box is square: a unit
     // of PC1 and a unit of PC2 are the same length on screen.  Showing it makes
     // the 1:1 claim checkable without a ruler.
-    var pxPerUnit = (f.right - f.left) / (v.maxX - v.minX);
+    var span = v.maxX - v.minX;
+    var pxPerUnit = (isFinite(span) && span > 0) ? (f.right - f.left) / span : 0;
     // The same reason the legend gets a border: a highlight that only dims the
     // other points has no name attached to it, and no visible way out.
-    var hl = this.state.highlightGroup || this.state.highlightPop;
+    var hl = this.state.highlightTarget ? 'Target'
+      : (this.state.highlightGroup || this.state.highlightPop);
     el.innerHTML = '<span><b>' + total + '</b> points</span>'
       + '<span><b>' + sel + '</b> selected</span>'
       + (hl ? '<span class="hl-note">isolated: <b>' + esc(String(hl))
@@ -4207,21 +4496,170 @@
      Export methods
      --------------------------------------------------------------- */
 
+  function legendPanelLayoutItems(panel, plot, scale) {
+    var s = (typeof scale === 'number' && isFinite(scale) && scale > 0) ? scale : 1;
+    var color = sanitizeColor(panel.dataset.color, '#999999');
+    var target = panel.dataset.target === '1';
+    var group = panel.dataset.group || '';
+    var isBg = panel.dataset.modernBg === '1';
+    var pops = [];
+    try { pops = JSON.parse(panel.dataset.populations || '[]'); } catch (e) { pops = []; }
+    if (!Array.isArray(pops)) pops = [];
+
+    var titleText = isBg ? (group + ' (bg)') : group;
+    var pRect = panel.getBoundingClientRect ? panel.getBoundingClientRect() : null;
+    var titleEl = panel.querySelector ? panel.querySelector('.legendTitle') : null;
+    var titleLabelEl = panel.querySelector ? panel.querySelector('.legend-group-label') : null;
+    var titleMarkerEl = titleEl ? titleEl.querySelector('.legendMarker, .swatch') : null;
+    var popEls = panel.querySelectorAll ? Array.from(panel.querySelectorAll('.pop')) : [];
+    var sepEls = panel.querySelectorAll ? Array.from(panel.querySelectorAll('.sep')) : [];
+
+    var canMeasureDom = !!(pRect && pRect.width > 0 && pRect.height > 0 && titleLabelEl);
+    var rel = function (el) {
+      var r = el.getBoundingClientRect();
+      return {
+        x: (r.left - pRect.left) / s,
+        y: (r.top - pRect.top) / s,
+        w: r.width / s,
+        h: r.height / s
+      };
+    };
+    var baselineY = function (box, fontSize) {
+      return box.y + (box.h - fontSize) / 2 + fontSize * 0.82;
+    };
+
+    var out = {
+      width: 0,
+      height: 0,
+      color: color,
+      target: target,
+      isBg: isBg,
+      title: null,
+      items: [],
+      seps: []
+    };
+
+    if (canMeasureDom) {
+      var tl = rel(titleLabelEl);
+      var titleFs = 12;
+      var tm = titleMarkerEl ? rel(titleMarkerEl)
+        : { x: 7, y: tl.y + (tl.h - 8) / 2, w: 8, h: 8 };
+      out.title = {
+        text: titleText,
+        tx: tl.x,
+        ty: baselineY(tl, titleFs),
+        fontSize: titleFs,
+        mcx: tm.x + tm.w / 2,
+        mcy: tm.y + tm.h / 2,
+        mw: tm.w,
+        mh: tm.h,
+        isSwatch: !!(titleMarkerEl && titleMarkerEl.classList
+          && titleMarkerEl.classList.contains('swatch'))
+      };
+      out.width = Math.max(pRect.width / s, tl.x + tl.w + 4);
+      out.height = Math.max(pRect.height / s, tl.y + tl.h + 4, tm.y + tm.h + 4);
+
+      if (!isBg && popEls.length === pops.length) {
+        popEls.forEach(function (popEl, i) {
+          var mEl = popEl.querySelector('.legendMarker');
+          var tEl = popEl.querySelector('span:last-child');
+          if (!tEl) return;
+          var tr = rel(tEl);
+          var mr = mEl ? rel(mEl) : { x: tr.x - 13, y: tr.y + 1, w: 10, h: 10 };
+          var fs = 10.5;
+          out.items.push({
+            pop: pops[i],
+            tx: tr.x,
+            ty: baselineY(tr, fs),
+            fontSize: fs,
+            mcx: mr.x + mr.w / 2,
+            mcy: mr.y + mr.h / 2,
+            mw: mr.w,
+            mh: mr.h
+          });
+          out.width = Math.max(out.width, tr.x + tr.w + 4, mr.x + mr.w + 4);
+          out.height = Math.max(out.height, tr.y + tr.h + 4, mr.y + mr.h + 4);
+        });
+        sepEls.forEach(function (sepEl) {
+          var sr = rel(sepEl);
+          if (!(sr.w > 0 || sr.h > 0)) return;
+          out.seps.push({
+            text: ',',
+            x: sr.x,
+            y: baselineY(sr, 10.5),
+            fontSize: 10.5
+          });
+        });
+      }
+      return out;
+    }
+
+    var padX = 7, padY = 4, contentMax = 200 - padX * 2;
+    var titleW = titleText.length * 7.2 + 16;
+    out.title = {
+      text: titleText,
+      tx: padX + 12,
+      ty: padY + 12,
+      fontSize: 12,
+      mcx: padX + 4,
+      mcy: padY + 8,
+      mw: target ? 12 : 8,
+      mh: target ? 12 : 8,
+      isSwatch: !target
+    };
+    out.width = Math.max(titleW + padX * 2, 40);
+    out.height = padY * 2 + 16;
+    if (!isBg && pops.length) {
+      var curX = padX;
+      var curY = padY + 28;
+      var lineH = 14.5;
+      pops.forEach(function (pop, i) {
+        var name = String(pop.population || '');
+        var itemW = 13 + name.length * 6.0;
+        var sepW = (i < pops.length - 1) ? 7 : 0;
+        if (curX > padX && curX + itemW > padX + contentMax) {
+          curX = padX;
+          curY += lineH;
+        }
+        out.items.push({
+          pop: pop,
+          tx: curX + 13,
+          ty: curY,
+          fontSize: 10.5,
+          mcx: curX + 5,
+          mcy: curY - 3.5,
+          mw: 10,
+          mh: 10
+        });
+        out.width = Math.max(out.width, curX + itemW + sepW + padX);
+        out.height = Math.max(out.height, curY + 4 + padY);
+        if (i < pops.length - 1) {
+          out.seps.push({ text: ',', x: curX + itemW, y: curY, fontSize: 10.5 });
+        }
+        curX += itemW + sepW;
+      });
+    }
+    return out;
+  }
+
   PCAPlot.prototype._currentLayoutSvgString = function () {
     var w = this.svg.clientWidth || 900;
     var h = this.svg.clientHeight || 650;
     var panels = Array.from(document.querySelectorAll('.legendPanel'));
     var outW = w, outH = h;
+    var ls = (typeof window.__legendScale === 'number' && isFinite(window.__legendScale) && window.__legendScale > 0)
+      ? window.__legendScale : 1;
+    var self = this;
     panels.forEach(function (p) {
       // panelPagePos, not the raw offsets: a panel that lives in the scrolling
       // pane reports its place inside the pane, and the export shows the whole
       // legend, not the part the reader happens to have scrolled to.
       var at = panelPagePos(p);
-      outW = Math.max(outW, at.x + scaledPanelWidth(p) + 16);
-      outH = Math.max(outH, at.y + scaledPanelHeight(p) + 16);
+      var lay = legendPanelLayoutItems(p, self, ls);
+      outW = Math.max(outW, at.x + Math.max(scaledPanelWidth(p), lay.width * ls) + 16);
+      outH = Math.max(outH, at.y + Math.max(scaledPanelHeight(p), lay.height * ls) + 16);
     });
     var plotText = this._exportPlotContent();
-    var self = this;
     var legends = panels.map(function (p) { return panelToSvg(p, self); }).join('');
     return '<svg xmlns="http://www.w3.org/2000/svg" width="' + outW
       + '" height="' + outH + '" viewBox="0 0 ' + outW + ' ' + outH + '">'
@@ -4242,43 +4680,66 @@
   function panelToSvg(panel, plot) {
     var at = panelPagePos(panel);
     var x = at.x, y = at.y;
-    var color = panel.dataset.color || '#999';
-    var target = panel.dataset.target === '1';
-    var group = panel.dataset.group || '';
-    var pops = [], isBg = panel.dataset.modernBg === '1';
-    try { pops = JSON.parse(panel.dataset.populations || '[]'); } catch (e) { pops = []; }
+    var ls = (typeof window.__legendScale === 'number' && isFinite(window.__legendScale) && window.__legendScale > 0)
+      ? window.__legendScale : 1;
+    var lay = legendPanelLayoutItems(panel, plot, ls);
+    var color = sanitizeColor(lay.color, '#999999');
+    var target = lay.target;
+    var isBg = lay.isBg;
     var rows = [];
+    var tCol = sanitizeColor(PAYLOAD.config.target_color, '#FFD400');
+    var tShape = PAYLOAD.config.target_shape || 'star';
     if (isBg) {
-      var mc = mutedColor(color);
-      var bgA = PAYLOAD.config.modern_background_alpha || 0.35;
-      rows.push('<circle cx="14" cy="14" r="6" fill="' + mc + '" opacity="' + bgA + '"/>');
-      rows.push('<text x="28" y="18" font-family="Arial,Helvetica,sans-serif"'
-        + ' font-size="12" font-weight="700" fill="' + mc + '" opacity="'
-        + Math.max(0.72, bgA) + '">'
-        + esc(group + ' (bg)') + '</text>');
+      var mc = sanitizeColor(mutedColor(color), '#999999');
+      var bgA = sanitizeAlpha(PAYLOAD.config.modern_background_alpha, 0.35);
+      var textA = sanitizeAlpha(Math.max(0.72, bgA), 0.72);
+      var bgR = Math.max(3, Math.min(lay.title.mw, lay.title.mh) / 2);
+      rows.push('<circle cx="' + lay.title.mcx.toFixed(2) + '" cy="' + lay.title.mcy.toFixed(2)
+        + '" r="' + bgR.toFixed(2) + '" fill="' + esc(mc) + '" opacity="' + esc(bgA) + '"/>');
+      rows.push('<text x="' + lay.title.tx.toFixed(2) + '" y="' + lay.title.ty.toFixed(2)
+        + '" font-family="Arial,Helvetica,sans-serif"'
+        + ' font-size="' + lay.title.fontSize + '" font-weight="700" fill="' + esc(mc)
+        + '" opacity="' + esc(textA) + '">'
+        + esc(lay.title.text) + '</text>');
     } else {
-      rows.push(exportLegendMarker(
-        target ? (PAYLOAD.config.target_shape || 'star') : 'circle',
-        target ? (PAYLOAD.config.target_color || '#FFD400') : color,
-        target, 14, 14
-      ));
-      rows.push('<text x="28" y="18" font-family="Arial,Helvetica,sans-serif"'
-        + ' font-size="12" font-weight="700" fill="#1b252e">' + esc(group) + '</text>');
+      if (lay.title.isSwatch) {
+        var swR = Math.max(3, Math.min(lay.title.mw, lay.title.mh) / 2);
+        rows.push('<circle cx="' + lay.title.mcx.toFixed(2) + '" cy="' + lay.title.mcy.toFixed(2)
+          + '" r="' + swR.toFixed(2) + '" fill="' + esc(color) + '"/>');
+      } else {
+        var tScale = Math.min(lay.title.mw, lay.title.mh) / 13;
+        rows.push('<g transform="translate(' + lay.title.mcx.toFixed(2) + ' '
+          + lay.title.mcy.toFixed(2) + ') scale(' + tScale.toFixed(3) + ')">'
+          + exportLegendMarker(target ? tShape : 'circle', target ? tCol : color, target, 0, 0)
+          + '</g>');
+      }
+      rows.push('<text x="' + lay.title.tx.toFixed(2) + '" y="' + lay.title.ty.toFixed(2)
+        + '" font-family="Arial,Helvetica,sans-serif"'
+        + ' font-size="' + lay.title.fontSize + '" font-weight="700" fill="#1b252e">'
+        + esc(lay.title.text) + '</text>');
     }
-    pops.forEach(function (p, i) {
-      if (isBg) return;
-      var yy = 38 + i * 17;
-      rows.push(exportLegendMarker(
-        p.symbol,
-        target ? (PAYLOAD.config.target_color || '#FFD400')
-          : plot._legendRowColor(p.population, color),
-        target, 14, yy - 4
-      ));
-      rows.push('<text x="28" y="' + yy + '" font-family="Arial,Helvetica,sans-serif"'
-        + ' font-size="12" fill="#1b252e">' + esc(p.population) + '</text>');
+    lay.items.forEach(function (item) {
+      var rowCol = sanitizeColor(
+        target ? tCol : plot._legendRowColor(item.pop.population, color),
+        '#999999'
+      );
+      var mScale = Math.min(item.mw, item.mh) / 13;
+      rows.push('<g transform="translate(' + item.mcx.toFixed(2) + ' '
+        + item.mcy.toFixed(2) + ') scale(' + mScale.toFixed(3) + ')">'
+        + exportLegendMarker(item.pop.symbol, rowCol, target, 0, 0) + '</g>');
+      rows.push('<text x="' + item.tx.toFixed(2) + '" y="' + item.ty.toFixed(2)
+        + '" font-family="Arial,Helvetica,sans-serif"'
+        + ' font-size="' + item.fontSize + '" fill="#1b252e">'
+        + esc(item.pop.population) + '</text>');
     });
-    return '<g transform="translate(' + x + ' ' + y + ') scale('
-      + window.__legendScale + ')">' + rows.join('') + '</g>';
+    lay.seps.forEach(function (sep) {
+      rows.push('<text x="' + sep.x.toFixed(2) + '" y="' + sep.y.toFixed(2)
+        + '" font-family="Arial,Helvetica,sans-serif"'
+        + ' font-size="' + sep.fontSize + '" fill="#9aa7b4">'
+        + esc(sep.text) + '</text>');
+    });
+    return '<g transform="translate(' + x + ' ' + y + ') scale(' + ls + ')">'
+      + rows.join('') + '</g>';
   }
 
   PCAPlot.prototype._layoutSizeFromSvg = function (s) {
@@ -4302,24 +4763,25 @@
      came out at roughly 176 dpi for a 120 mm figure, while the methods text
      promises a journal 300-600.  Scaling from the measured print width is what
      makes the number in the control the number on the page. */
-  PCAPlot.prototype._exportScaleFor = function (layoutWidthPx) {
+  PCAPlot.prototype._exportScaleFor = function (layoutWidthPx, layoutHeightPx) {
     var el = document.getElementById('exportDpi');
     var dpi = el ? parseInt(el.value, 10) : NaN;
     if (!isFinite(dpi) || dpi <= 0) return 2;
     var px = dpi * (this._printWidthMm() / 25.4);
     // Engines refuse canvases past roughly 16384 px on a side, and silently
     // hand back a blank surface; clamping beats exporting a white page.
-    var maxScale = Math.min(20, 16000 / Math.max(layoutWidthPx, 1));
-    return Math.max(0.5, Math.min(maxScale, px / Math.max(layoutWidthPx, 1)));
+    var maxDim = Math.max(layoutWidthPx || 0, layoutHeightPx || 0, 1);
+    var maxScale = Math.min(20, 16000 / maxDim);
+    return Math.min(maxScale, Math.max(0.5, px / Math.max(layoutWidthPx, 1)));
   };
 
   PCAPlot.prototype._renderLayoutToCanvas = function () {
     var self = this;
     var size = this._layoutSizeFromSvg(this._currentLayoutSvgString());
-    var scale = this._exportScaleFor(size.w);
+    var scale = this._exportScaleFor(size.w, size.h);
     var c = document.createElement('canvas');
-    c.width = Math.round(size.w * scale);
-    c.height = Math.round(size.h * scale);
+    c.width = Math.max(1, Math.round(size.w * scale));
+    c.height = Math.max(1, Math.round(size.h * scale));
     var ctx = c.getContext('2d');
     if (!ctx) {
       return Promise.reject(new Error(
@@ -4352,7 +4814,7 @@
     var el = document.getElementById('exportDpiNote');
     if (!el) return;
     var size = this._layoutSizeFromSvg(this._currentLayoutSvgString());
-    var scale = this._exportScaleFor(size.w);
+    var scale = this._exportScaleFor(size.w, size.h);
     var mm = this._printWidthMm();
     var dpi = size.w * scale / (mm / 25.4);
     var sel = document.getElementById('exportDpi');
@@ -4397,6 +4859,7 @@
 
   PCAPlot.prototype._drawPlotOnCanvas = function (ctx) {
     var f = this._plotFrame();
+    this._f = f;
 
     // Border
     ctx.strokeStyle = '#1b252e';
@@ -4486,14 +4949,16 @@
         if (!self._visible(p)) return;
         var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._pointRadius(p);
         var shape = self._shapeForPoint(p);
+        var col = self._color(p);
+        var isLine = shape === 'cross' || shape === 'x';
         if (self._highlighted(p)) {
           hl.push({ p: p, x: x, y: y, r: r, shape: shape,
-            fill: self._color(p), stroke: '#ffffff', lw: 0.5 });
+            fill: col, stroke: isLine ? col : '#ffffff', lw: 0.5, filled: !isLine });
           return;
         }
         drawCanvasMarker(ctx, shape, x, y, r,
-          self._color(p), '#ffffff',
-          self._dim(p) ? 0.12 : self._alpha(p), true, 0.5);
+          col, isLine ? col : '#ffffff',
+          self._dim(p) ? 0.12 : self._alpha(p), !isLine, 0.5);
       });
     }
 
@@ -4508,15 +4973,18 @@
       if (self.state.modernBackground && p.is_modern_background) return;
       if (!self._visible(p)) return;
       var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._pointRadius(p);
+      var shape = p.symbol;
+      var col = self._color(p);
+      var isLine = shape === 'cross' || shape === 'x';
       if (self._highlighted(p)) {
-        hl.push({ p: p, x: x, y: y, r: r, shape: p.symbol,
-          fill: self._color(p), stroke: '#ffffff', lw: 0.7 });
+        hl.push({ p: p, x: x, y: y, r: r, shape: shape,
+          fill: col, stroke: isLine ? col : '#ffffff', lw: 0.7, filled: !isLine });
       } else {
-        drawCanvasMarker(ctx, p.symbol, x, y, r,
-          self._color(p), '#ffffff',
-          self._dim(p) ? 0.12 : self._alpha(p), true, 0.7);
+        drawCanvasMarker(ctx, shape, x, y, r,
+          col, isLine ? col : '#ffffff',
+          self._dim(p) ? 0.12 : self._alpha(p), !isLine, 0.7);
+        self._drawPointLabelCanvas(ctx, p, x, y, r);
       }
-      self._drawPointLabelCanvas(ctx, p, x, y, r);
     });
 
     // Targets
@@ -4524,32 +4992,36 @@
       if (!p.is_target) return;
       if (!self._visible(p)) return;
       var x = self._sx(+p.PC1), y = self._sy(+p.PC2), r = self._targetRadius();
+      var shape = self._shapeForPoint(p);
+      var tCol = self.p.config.target_color || '#FFD400';
+      var tOut = self.p.config.target_outline_color || '#FF0000';
+      var isLine = shape === 'cross' || shape === 'x';
       if (self._highlighted(p)) {
-        hl.push({ p: p, x: x, y: y, r: r, shape: self._shapeForPoint(p),
-          fill: self.p.config.target_color || '#FFD400',
-          stroke: self.p.config.target_outline_color || '#FF0000', lw: 0 });
+        hl.push({ p: p, x: x, y: y, r: r, shape: shape,
+          fill: tCol,
+          stroke: isLine ? tCol : tOut, lw: 0, filled: !isLine });
       } else {
-        drawCanvasMarker(ctx, self._shapeForPoint(p), x, y, r,
-          self.p.config.target_color || '#FFD400',
-          self.p.config.target_outline_color || '#FF0000', 1, true);
+        drawCanvasMarker(ctx, shape, x, y, r,
+          tCol,
+          isLine ? tCol : tOut, 1, !isLine);
+        // state.showTargetLabels, not config.label_targets: the config value is
+        // the *default* the checkbox was seeded from, and the canvas used to read
+        // it while the screen read the switch — untick "Target labels" and the
+        // exported PNG still came out labelled.
+        if (self.state.showTargetLabels) {
+          // Same white under-stroke the on-screen label uses, so the exported PNG
+          // matches what the user is looking at.
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 3;
+          ctx.lineJoin = 'round';
+          ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
+          ctx.textAlign = 'left';
+          ctx.strokeText(p.target_label || p.sample_id, x + 9, y - 9);
+          ctx.fillStyle = '#111';
+          ctx.fillText(p.target_label || p.sample_id, x + 9, y - 9);
+        }
+        self._drawPointLabelCanvas(ctx, p, x, y, r);
       }
-      // state.showTargetLabels, not config.label_targets: the config value is
-      // the *default* the checkbox was seeded from, and the canvas used to read
-      // it while the screen read the switch — untick "Target labels" and the
-      // exported PNG still came out labelled.
-      if (self.state.showTargetLabels) {
-        // Same white under-stroke the on-screen label uses, so the exported PNG
-        // matches what the user is looking at.
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 3;
-        ctx.lineJoin = 'round';
-        ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
-        ctx.textAlign = 'left';
-        ctx.strokeText(p.target_label || p.sample_id, x + 9, y - 9);
-        ctx.fillStyle = '#111';
-        ctx.fillText(p.target_label || p.sample_id, x + 9, y - 9);
-      }
-      self._drawPointLabelCanvas(ctx, p, x, y, r);
     });
 
     // Selection circles: the same dashed ring the screen draws, sized off the
@@ -4577,7 +5049,7 @@
     hl.forEach(function (h) {
       var a = self._alpha(h.p);
       if (h.shape === 'cross' || h.shape === 'x') {
-        drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r, h.fill, h.fill, a, false);
+        drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r, h.fill, h.stroke, a, false, h.lw || undefined);
         ctx.save();
         ctx.strokeStyle = '#1b252e';
         ctx.lineWidth = 2;
@@ -4587,12 +5059,27 @@
         ctx.restore();
       } else {
         drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r,
-          h.fill, h.stroke, a, true, h.lw || undefined);
+          h.fill, h.stroke, a, h.filled !== false, h.lw || undefined);
         // Transparent fill: drawCanvasMarker always fills a star, and the ring
         // must outline the shape, not paint over it.
         drawCanvasMarker(ctx, h.shape, h.x, h.y, h.r,
           'rgba(0,0,0,0)', '#1b252e', 1, true, 2);
       }
+    });
+    hl.forEach(function (h) {
+      var p = h.p;
+      if (!p.is_target && self.state.modernBackground && p.is_modern_background) return;
+      if (p.is_target && self.state.showTargetLabels) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.lineJoin = 'round';
+        ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.strokeText(p.target_label || p.sample_id, h.x + 9, h.y - 9);
+        ctx.fillStyle = '#111';
+        ctx.fillText(p.target_label || p.sample_id, h.x + 9, h.y - 9);
+      }
+      self._drawPointLabelCanvas(ctx, p, h.x, h.y, h.r);
     });
 
     ctx.restore();   // undo the axes-box clip
@@ -4615,59 +5102,81 @@
     var self = this;
     var at = panelPagePos(panel);
     var x = at.x, y = at.y;
-    var s = this.state.legendScale || 1;
-    var color = panel.dataset.color || '#999';
-    var target = panel.dataset.target === '1';
-    var group = panel.dataset.group || '';
-    var pops = [], isBg = panel.dataset.modernBg === '1';
-    try { pops = JSON.parse(panel.dataset.populations || '[]'); } catch (e) { pops = []; }
+    var s = (typeof this.state.legendScale === 'number' && isFinite(this.state.legendScale) && this.state.legendScale > 0)
+      ? this.state.legendScale : 1;
+    var lay = legendPanelLayoutItems(panel, this, s);
+    var color = sanitizeColor(lay.color, '#999999');
+    var target = lay.target;
+    var isBg = lay.isBg;
+    var tCol = sanitizeColor(this.p.config.target_color, '#FFD400');
+    var tOut = sanitizeColor(this.p.config.target_outline_color, '#FF0000');
+    var tShape = this.p.config.target_shape || 'star';
 
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(s, s);
 
     if (isBg) {
-      var mc = mutedColor(color);
-      var bgA = this.p.config.modern_background_alpha || 0.35;
+      var mc = sanitizeColor(mutedColor(color), '#999999');
+      var bgA = sanitizeAlpha(this.p.config.modern_background_alpha, 0.35);
+      var bgR = Math.max(3, Math.min(lay.title.mw, lay.title.mh) / 2);
       ctx.globalAlpha = bgA;
       ctx.fillStyle = mc;
       ctx.beginPath();
-      ctx.arc(14, 14, 6, 0, Math.PI * 2);
+      ctx.arc(lay.title.mcx, lay.title.mcy, bgR, 0, Math.PI * 2);
       ctx.fill();
       // Text keeps the same readability floor the on-screen legend uses.
       ctx.globalAlpha = Math.max(0.72, bgA);
       ctx.fillStyle = mc;
-      ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
+      ctx.font = 'bold ' + lay.title.fontSize + 'px Arial, Helvetica, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(group + ' (bg)', 28, 18);
+      ctx.fillText(lay.title.text, lay.title.tx, lay.title.ty);
     } else {
-      var markerColor = target
-        ? (this.p.config.target_color || '#FFD400')
-        : color;
-      drawCanvasMarker(ctx,
-        target ? (this.p.config.target_shape || 'star') : 'circle',
-        14, 14, 5.5, markerColor,
-        target ? (this.p.config.target_outline_color || '#FF0000') : color,
-        1, true);
+      if (lay.title.isSwatch) {
+        var swR = Math.max(3, Math.min(lay.title.mw, lay.title.mh) / 2);
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(lay.title.mcx, lay.title.mcy, swR, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        var markerColor = target ? tCol : color;
+        var titleShape = target ? tShape : 'circle';
+        var titleLine = titleShape === 'cross' || titleShape === 'x';
+        var tR = Math.max(3, Math.min(lay.title.mw, lay.title.mh) * 0.42);
+        drawCanvasMarker(ctx, titleShape,
+          lay.title.mcx, lay.title.mcy, tR, markerColor,
+          target ? (titleLine ? tCol : tOut) : color,
+          1, !titleLine, titleLine ? 1.5 : 1.0);
+      }
       ctx.fillStyle = '#1b252e';
-      ctx.font = 'bold 12px Arial, Helvetica, sans-serif';
+      ctx.font = 'bold ' + lay.title.fontSize + 'px Arial, Helvetica, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(group, 28, 18);
+      ctx.fillText(lay.title.text, lay.title.tx, lay.title.ty);
     }
 
-    pops.forEach(function (pop, i) {
-      if (isBg) return;
-      var yy = 38 + i * 17;
-      var rowCol = self._legendRowColor(pop.population, color);
-      drawCanvasMarker(ctx, pop.symbol, 14, yy - 4, 5.5,
-        target ? (PAYLOAD.config.target_color || '#FFD400') : rowCol,
-        target ? (PAYLOAD.config.target_outline_color || '#FF0000') : rowCol,
-        1, true);
-      ctx.font = '12px Arial, Helvetica, sans-serif';
+    lay.items.forEach(function (item) {
+      var rowCol = sanitizeColor(self._legendRowColor(item.pop.population, color), '#999999');
+      var isLinePop = item.pop.symbol === 'cross' || item.pop.symbol === 'x';
+      var mr = Math.max(2.5, Math.min(item.mw, item.mh) * 0.42);
+      drawCanvasMarker(ctx, item.pop.symbol, item.mcx, item.mcy, mr,
+        target ? tCol : rowCol,
+        target ? (isLinePop ? tCol : tOut) : rowCol,
+        1, !isLinePop, isLinePop ? 1.4 : 1.0);
+      ctx.font = item.fontSize + 'px Arial, Helvetica, sans-serif';
       ctx.fillStyle = '#1b252e';
-      ctx.fillText(pop.population, 28, yy);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(item.pop.population, item.tx, item.ty);
+    });
+
+    lay.seps.forEach(function (sep) {
+      ctx.font = sep.fontSize + 'px Arial, Helvetica, sans-serif';
+      ctx.fillStyle = '#9aa7b4';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(sep.text, sep.x, sep.y);
     });
 
     ctx.restore();

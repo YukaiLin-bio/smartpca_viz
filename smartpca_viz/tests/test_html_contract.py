@@ -341,7 +341,8 @@ class TestInteractionContract:
         )
         query = _function_body(js, "PCAPlot.prototype._hitTest")
         assert "h.cell" in query and "bestD" in query
-        for neighbour in ("-1; i <= 1", "-1; j <= 1"):
+        assert "var rad = Math.max(1, Math.ceil((h.maxReach || 0) / h.cell));" in query
+        for neighbour in ("-rad; i <= rad", "-rad; j <= rad"):
             assert neighbour in query, "the query has to see the neighbouring cells"
         # The canvas only answers for points that have no element of their own.
         hover = _function_body(js, "Hovering and clicking a merged background point")
@@ -924,8 +925,9 @@ class TestLegendPositionsSurviveRebuild:
             "groups new to the legend still need automatic layout"
         )
         layout = _function_body(_js(), "PCAPlot.prototype._layoutLegend = function")
-        assert "legendUserPos[panel.dataset.group]" in layout
-        assert layout.index("legendUserPos[panel.dataset.group]") < layout.index(
+        assert "var posKey = panel.dataset.posKey || panel.dataset.group;" in layout
+        assert "hasOwnProperty.call(legendUserPos, posKey)" in layout
+        assert layout.index("legendUserPos[posKey]") < layout.index(
             "layoutLegendPanels("), (
             "the saved positions have to be read before the packer decides where "
             "the remaining panels go"
@@ -933,7 +935,7 @@ class TestLegendPositionsSurviveRebuild:
 
     def test_only_the_explicit_reset_forgets_positions(self):
         js = _js()
-        assert "legendUserPos = {}" in _function_body(js, "function resetLegendLayout()")
+        assert "legendUserPos = Object.create(null)" in _function_body(js, "function resetLegendLayout()")
         for decl, label in [
             ("document.getElementById('toggleModern').onclick", "toggleModern"),
             ("document.getElementById('toggleModernPopLabels').onclick", "toggleModernPopLabels"),
@@ -1421,8 +1423,8 @@ class TestFlowLegendLayout:
         assert pane["x"] + pane["w"] == pytest.approx(frame["w"] - 4 - bar_room), (
             "a panel packed to the band's right edge would be cut by the scrollbar"
         )
-        assert pane["h"] == pytest.approx(frame["h"] - 4 - pane["y"]), (
-            "the pane ends where the drawing area does, or it covers the status bar"
+        assert pane["h"] == pytest.approx(frame["h"] - 28 - 4 - pane["y"]), (
+            "the pane stops above the 28 px status bar so the last row stays reachable"
         )
         # A window short enough that the strip under the labels is a slit gets
         # the floor instead — and says so by borrowing from below the box.
@@ -2736,7 +2738,8 @@ class TestInterruptibleMotion:
         assert "settle = null" in drag
         assert "dragBand(start.x + ev.clientX - sx, 0, max.x)" in drag
         assert "hist.push({ t: ev.timeStamp, x: last.x, y: last.y });" in drag
-        assert "var vel = dragVelocity(hist);" in drag
+        assert "var isFlick = ev.type === 'pointerup' && (ev.timeStamp - lastT <= FLICK_WINDOW_MS);" in drag
+        assert "var vel = isFlick ? dragVelocity(hist) : { x: 0, y: 0 };" in drag
         assert "Math.max(0, Math.min(last.x + projectTravel(" in drag
         assert "prefersReducedMotion()" in drag
         assert "springStep(s.pos.x, s.vel.x, to.x, dt, VIEW_OMEGA)" in drag
@@ -2744,7 +2747,7 @@ class TestInterruptibleMotion:
         # release, on a reduced-motion snap and again at rest: lg= holds where the
         # panel came to, never a mid-flight value, so the layout stays a position the
         # next reader can actually reach.
-        assert drag.count("legendUserPos[elm.dataset.group] =") == 1
+        assert drag.count("legendUserPos[posKey] =") == 1
         assert drag.count("var commit = function () {") == 1
         assert drag.count("commit();") == 3
 
@@ -2989,7 +2992,8 @@ class TestViewStateSurvivesAReload:
         # A legend drag does not redraw, so it has to ask for the write itself.
         drag = _function_body(js, "function makeDraggable(elm)")
         assert "_scheduleHashWrite()" in drag
-        assert "legendUserPos[elm.dataset.group]" in drag
+        assert "var posKey = elm.dataset.posKey || elm.dataset.group;" in drag
+        assert "legendUserPos[posKey] =" in drag
 
 
 def _run_state_round_trip(fragment: str) -> dict:

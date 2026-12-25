@@ -117,6 +117,121 @@ class TestInputBoundaries:
         text = (ROOT / "smartpca_viz" / "cli.py").read_text(encoding="utf-8")
         assert "atexit.register(meta_path.unlink, missing_ok=True)" in text
 
+    def test_a_missing_poplist_in_the_auto_merge_fails_cleanly(self, tmp_path, capsys):
+        # parse_poplist_groups only warns; the merge used to be the first code
+        # to open the file, outside every try, so a missing name gave a bare
+        # FileNotFoundError traceback.
+        from smartpca_viz.parser import parse_poplist_groups
+
+        evec, modern, _ = _tiny_inputs(tmp_path)
+        missing = tmp_path / "absent.poplist"
+        groups, warnings = parse_poplist_groups(missing)
+        assert groups == [] and any("not found" in w for w in warnings)
+
+        out = tmp_path / "out"
+        rc = main([
+            "--evec", evec, "--modern-poplist", modern,
+            "--ancient-poplist", str(missing), "--project", "t", "--out", str(out),
+        ])
+        err = capsys.readouterr().err
+        assert rc == 1
+        assert "--ancient-poplist not found" in err
+        assert "Traceback" not in err
+        assert not out.exists(), "a rejected run must not create an output directory"
+
+    def test_a_tab_separated_metadata_file_is_parsed(self, tmp_path):
+        # detect_meta_format() calls .tsv "csv", but DictReader used a comma,
+        # so the header was read as one field and the run died with ValueError.
+        from smartpca_viz.parser import parse_metadata
+
+        path = tmp_path / "meta.tsv"
+        path.write_text(
+            "population\tgroup\nPopA\tGrp1\nPopB\tGrp2\n", encoding="utf-8"
+        )
+        mapping, pop_order, group_order, warnings = parse_metadata(path, "auto")
+        assert mapping == {"PopA": "Grp1", "PopB": "Grp2"}
+        assert pop_order == ["PopA", "PopB"]
+        assert group_order == ["Grp1", "Grp2"]
+        assert not warnings
+
+    def test_an_explicit_num_pc_is_not_overwritten_by_eigvals(self, tmp_path):
+        # #eigvals used to overwrite --num-pc unconditionally, so "read two
+        # PCs" silently became "read three" whenever the header listed three.
+        path = tmp_path / "s.evec"
+        path.write_text(
+            "#eigvals: 5.0 3.0 2.0\n"
+            "S1 0.1 0.2 PopA\n"
+            "S2 0.3 -0.4 PopB\n",
+            encoding="utf-8",
+        )
+        rows, eigvals, warnings = parse_evec(path, num_pc=2)
+        assert len(rows) == 2
+        assert all("PC3" not in row for row in rows)
+        assert eigvals == [5.0, 3.0, 2.0]
+        assert any("keeping --num-pc" in w for w in warnings)
+
+    def test_a_renderer_failure_is_a_clean_cli_error(self, tmp_path, monkeypatch, capsys):
+        import smartpca_viz.cli as cli
+
+        evec, _, _ = _tiny_inputs(tmp_path)
+        meta = tmp_path / "meta.poplist"
+        meta.write_text("====Ancient====\nPopA\nPopB\n", encoding="utf-8")
+        cfg = tmp_path / "sci.yaml"
+        cfg.write_text("pdf_style: sci\n", encoding="utf-8")
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("deliberate renderer failure")
+
+        monkeypatch.setattr(cli, "generate_interactive_html", boom)
+        out = tmp_path / "out"
+        rc = main([
+            "--evec", evec, "--meta", str(meta), "--config", str(cfg),
+            "--project", "t", "--out", str(out),
+        ])
+        err = capsys.readouterr().err
+        assert rc == 1
+        assert "Rendering failed" in err and "deliberate renderer failure" in err
+        assert "Traceback" not in err
+        log = (out / "t_run.log").read_text(encoding="utf-8")
+        assert "STATUS: FAILED" in log
+        assert "deliberate renderer failure" in log
+
+    def test_a_renderer_failure_is_a_clean_api_error(self, tmp_path, monkeypatch):
+        from smartpca_viz import PCAVisualizer
+        import smartpca_viz as package
+
+        evec, _, _ = _tiny_inputs(tmp_path)
+        meta = tmp_path / "meta.poplist"
+        meta.write_text("====Ancient====\nPopA\nPopB\n", encoding="utf-8")
+        viz = PCAVisualizer(evec=evec, meta=meta, config={"pdf_style": "sci"})
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("deliberate renderer failure")
+
+        monkeypatch.setattr(package, "generate_interactive_html", boom)
+        out = tmp_path / "out"
+        with pytest.raises(RuntimeError, match="Rendering failed"):
+            viz.run(output_dir=out, project="t")
+        log = (out / "t_run.log").read_text(encoding="utf-8")
+        assert "STATUS: FAILED" in log
+
+    def test_the_api_preflights_natures_renderer_like_the_cli(self, tmp_path, monkeypatch):
+        # The API used to write CSV + HTML before discovering matplotlib was
+        # missing, while the CLI refused at the boundary.
+        from smartpca_viz import PCAVisualizer
+        import smartpca_viz.render_pdf as report
+
+        evec, _, _ = _tiny_inputs(tmp_path)
+        meta = tmp_path / "meta.poplist"
+        meta.write_text("====Ancient====\nPopA\nPopB\n", encoding="utf-8")
+        viz = PCAVisualizer(evec=evec, meta=meta, config={"pdf_style": "nature"})
+        monkeypatch.setattr(report, "HAS_MATPLOTLIB", False)
+
+        out = tmp_path / "out"
+        with pytest.raises(RuntimeError, match="requires Matplotlib"):
+            viz.run(output_dir=out, project="t")
+        assert not out.exists(), "the preflight runs before any file is written"
+
 
 @pytest.mark.skipif(not HAS_MATPLOTLIB, reason="the CLI run draws the publication PDF")
 class TestCLIEndToEnd:

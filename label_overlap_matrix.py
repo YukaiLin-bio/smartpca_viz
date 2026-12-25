@@ -27,10 +27,13 @@ import contextlib
 import hashlib
 import io
 import itertools
+import re
 import subprocess  # noqa: S403 - `yes` is the whole point of --busy
 import sys
 import time
 from pathlib import Path
+
+_TICK_RE = re.compile(r"^[\u2212+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -57,15 +60,20 @@ LOG_KEYS = (
 )
 
 
-def text_spans(pdf_path: Path) -> list[tuple[float, tuple[float, float, float, float]]]:
-    """Every drawn span as (rounded size, rounded bbox), in reading order."""
-    page = fitz.open(pdf_path)[0]
-    return [
-        (round(span["size"], 2), tuple(round(float(v), 2) for v in span["bbox"]))
-        for block in page.get_text("dict")["blocks"]
-        for line in block.get("lines", [])
-        for span in line.get("spans", [])
-    ]
+def text_spans(pdf_path: Path) -> list[tuple[float, tuple[float, float, float, float], str]]:
+    """Every drawn span as (rounded size, rounded bbox, stripped text)."""
+    with fitz.open(pdf_path) as doc:
+        page = doc[0]
+        return [
+            (
+                round(span["size"], 2),
+                tuple(round(float(v), 2) for v in span["bbox"]),
+                str(span.get("text", "")).strip(),
+            )
+            for block in page.get_text("dict")["blocks"]
+            for line in block.get("lines", [])
+            for span in line.get("spans", [])
+        ]
 
 
 def overlap_area(a, b) -> float:
@@ -75,24 +83,29 @@ def overlap_area(a, b) -> float:
     return max(0.0, dx) * max(0.0, dy)
 
 
-def crowding(spans, threshold=0.5, cross_max=8.0):
-    """Label counts and overlapping pairs per size, plus the cross-size count.
+def _is_axis_tick(text: str) -> bool:
+    return bool(text) and bool(_TICK_RE.match(text))
 
-    A size is only interesting as a "label size" when it recurs: the page also
-    carries one-off spans (title, axis labels, legend), and comparing two of
-    those says nothing.  The cross count pairs the smallest and largest
-    recurring size at or below `cross_max` pt — the sample-name labels and the
-    group names.  `cross_max` defaults to the shipping target-label fontsize,
-    because anything set larger is title or axis text that is not competing for
-    the same millimetres.
+
+def crowding(spans, threshold=0.5, cross_max=8.0):
+    """Label counts and overlapping pairs per size, plus cross-size overlaps.
+
+    Repeating axis tick numbers are excluded so they are not counted as labels,
+    and cross-size overlaps are summed across every distinct pair of recurring
+    label sizes at or below ``cross_max`` pt.
     """
-    counts = {}
-    for size, _box in spans:
+    filtered = [
+        (item[0], item[1])
+        for item in spans
+        if not (len(item) > 2 and _is_axis_tick(item[2]))
+    ]
+    counts: dict[float, int] = {}
+    for size, _box in filtered:
         counts[size] = counts.get(size, 0) + 1
     sizes = sorted(size for size, n in counts.items() if n > 3)
     per = {}
     for size in sizes:
-        boxes = [box for s, box in spans if s == size]
+        boxes = [box for s, box in filtered if s == size]
         pairs = sum(
             1 for a, b in itertools.combinations(boxes, 2)
             if overlap_area(a, b) > threshold
@@ -101,18 +114,23 @@ def crowding(spans, threshold=0.5, cross_max=8.0):
     cross = None
     label_sizes = [size for size in sizes if size <= cross_max]
     if len(label_sizes) >= 2:
-        low, high = label_sizes[0], label_sizes[-1]
+        by_size = {
+            size: [box for s, box in filtered if s == size]
+            for size in label_sizes
+        }
         cross = sum(
             1
-            for s1, x in spans if s1 == low
-            for s2, y in spans if s2 == high
+            for s1, s2 in itertools.combinations(label_sizes, 2)
+            for x in by_size[s1]
+            for y in by_size[s2]
             if overlap_area(x, y) > threshold
         )
     return per, cross, label_sizes
 
 
 def digest(spans) -> str:
-    blob = repr(sorted(spans)).encode("utf-8")
+    geom = [(item[0], item[1]) for item in spans]
+    blob = repr(sorted(geom)).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:12]
 
 
@@ -120,11 +138,21 @@ def read_log(log_path: Path) -> dict[str, str]:
     found: dict[str, str] = {}
     if not log_path.exists():
         return found
+    in_rendering = False
     for line in log_path.read_text(encoding="utf-8").splitlines():
+        if line == "Rendering:":
+            in_rendering = True
+            continue
+        if not in_rendering:
+            continue
+        if line and not line.startswith(" "):
+            break
         stripped = line.strip()
-        for key in LOG_KEYS:
-            if key in stripped and key not in found:
-                found[key] = stripped
+        if ":" not in stripped:
+            continue
+        key = stripped.split(":", 1)[0].strip()
+        if key in LOG_KEYS and key not in found:
+            found[key] = stripped
     return found
 
 
@@ -167,7 +195,14 @@ def main(argv=None) -> int:
         sys.path.insert(0, str(repo))
     from smartpca_viz import cli  # noqa: PLC0415 - see the note above
 
-    loads = [int(value) for value in str(args.busy).split(",")]
+    if args.repeat < 1:
+        sys.exit("--repeat must be >= 1")
+    try:
+        loads = [int(value.strip()) for value in str(args.busy).split(",")]
+    except ValueError:
+        sys.exit("--busy must be an integer or comma-separated integers")
+    if any(load < 0 for load in loads):
+        sys.exit("--busy values must be >= 0")
     if len(loads) == 1:
         loads = loads * args.repeat
     if len(loads) != args.repeat:
@@ -179,16 +214,21 @@ def main(argv=None) -> int:
 
     for index, load in enumerate(loads, start=1):
         run_dir = out / f"run{index}"
-        spinners = [
-            subprocess.Popen(  # noqa: S603 - fixed argv, `yes` writes nowhere
-                ["yes"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-            for _ in range(load)
-        ]
+        pdf = run_dir / f"{args.project}_pca_plot.pdf"
+        run_log = run_dir / f"{args.project}_run.log"
+        pdf.unlink(missing_ok=True)
+        run_log.unlink(missing_ok=True)
+        spinners: list[subprocess.Popen[bytes]] = []
         started = time.time()
         try:
+            for _ in range(load):
+                spinners.append(
+                    subprocess.Popen(  # noqa: S603 - fixed argv, `yes` writes nowhere
+                        ["yes"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                )
             with contextlib.redirect_stdout(io.StringIO()):
-                cli.main([
+                rc = cli.main([
                     "--evec", args.evec, "--eval", args.eval, "--meta", args.meta,
                     "--targets", args.targets, "--config", args.config,
                     "--project", args.project, "--out", str(run_dir),
@@ -198,22 +238,25 @@ def main(argv=None) -> int:
                 proc.kill()
             for proc in spinners:
                 proc.wait()
+        if rc != 0:
+            sys.exit(f"run{index} failed with exit code {rc}")
         wall = time.time() - started
 
-        pdf = run_dir / f"{args.project}_pca_plot.pdf"
         spans = text_spans(pdf)
         per, cross, sizes = crowding(spans)
-        page = fitz.open(pdf)[0]
+        with fitz.open(pdf) as doc:
+            page_w = doc[0].rect.width
+            page_h = doc[0].rect.height
         report = "  ".join(
             f"{size}pt:{count}/{pairs}" for size, (count, pairs) in sorted(per.items())
         )
         print(
             f"run{index} busy={load} wall {wall:5.1f}s  "
-            f"page {page.rect.width:.2f}x{page.rect.height:.2f} pt  "
+            f"page {page_w:.2f}x{page_h:.2f} pt  "
             f"spans {len(spans)}  digest {digest(spans)}  {report}"
             + (f"  cross:{cross}" if cross is not None else "")
         )
-        for key, line in sorted(read_log(run_dir / f"{args.project}_run.log").items()):
+        for key, line in sorted(read_log(run_log).items()):
             print(f"    {line}")
         results.append((digest(spans), len(spans), sizes))
 

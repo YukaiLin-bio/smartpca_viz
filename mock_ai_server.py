@@ -35,10 +35,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "deepseek-v4-flash"
 MODELS = [MODEL, "deepseek-v4-pro"]
+MAX_BODY_BYTES = 10 * 1024 * 1024
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _safe_log(value: object) -> str:
+    return _CTRL_RE.sub("?", _ANSI_RE.sub("", str(value)))
 
 ANSWER = (
     "Reading only the table above: the two modern-background classes nearest the "
@@ -96,6 +104,7 @@ def chunks(model: str) -> list[str]:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
     cors = True
 
     def log_message(self, fmt: str, *args) -> None:  # silence the default access log
@@ -142,38 +151,69 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Content-Length", "0")
         self.end_headers()
-        self._say(f"OPTIONS {self.path} private-network-request={pna}")
+        self._say(f"OPTIONS {_safe_log(self.path)} private-network-request={pna}")
 
-    def _body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(n)
-
-    def do_OPTIONS(self) -> None:  # preflight: Authorization makes every request one
-        self.send_response(204)
-        if self.cors:
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "authorization, content-type")
-            self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-            self.send_header("Access-Control-Max-Age", "0")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-        self._say(f"OPTIONS {self.path}")
+    def _body(self) -> bytes | None:
+        te = self.headers.get("Transfer-Encoding")
+        if te and te.strip().lower() != "identity":
+            self.close_connection = True
+            self._error(501, "Transfer-Encoding is not supported; send Content-Length.")
+            return None
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len.strip() == "":
+            return b""
+        stripped = raw_len.strip()
+        if not stripped.isascii() or not stripped.isdigit():
+            self.close_connection = True
+            self._error(400, "Invalid Content-Length header.")
+            return None
+        n = int(stripped)
+        if n > MAX_BODY_BYTES:
+            self.close_connection = True
+            self._error(413, f"Request body exceeds {MAX_BODY_BYTES} bytes.")
+            return None
+        try:
+            data = self.rfile.read(n)
+        except OSError:
+            self.close_connection = True
+            return None
+        if len(data) < n:
+            self.close_connection = True
+            self._error(400, "Request body ended prematurely.")
+            return None
+        return data
 
     def do_POST(self) -> None:
         raw = self._body()
+        if raw is None:
+            return
         try:
             req = json.loads(raw.decode("utf-8"))
         except Exception:
             self._error(400, "Body is not JSON.")
             return
-        msgs = req.get("messages") or []
+        if not isinstance(req, dict):
+            self._error(400, "Body must be a JSON object.")
+            return
+        msgs = req.get("messages")
+        if msgs is None:
+            msgs = []
+        if not isinstance(msgs, list) or not all(isinstance(m, dict) for m in msgs):
+            self._error(400, "`messages` must be a list of objects.")
+            return
+        if any("content" in m and not isinstance(m["content"], str) for m in msgs):
+            self._error(400, "Each message's `content` must be a string.")
+            return
         system = next((m.get("content", "") for m in msgs if m.get("role") == "system"), "")
         asked = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
         model = str(req.get("model"))
+        safe_model = _safe_log(model)
+        safe_path = _safe_log(self.path)
         self._say(
-            f"POST {self.path} {len(msgs)} msg(s), {len(raw)} B body, model={model} "
-            f"stream={req.get('stream')} auth={'yes' if self.headers.get('Authorization') else 'no'} "
-            f"origin={self.headers.get('Origin')!r}"
+            f"POST {safe_path} {len(msgs)} msg(s), {len(raw)} B body, model={safe_model} "
+            f"stream={_safe_log(req.get('stream'))} "
+            f"auth={'yes' if self.headers.get('Authorization') else 'no'} "
+            f"origin={_safe_log(self.headers.get('Origin'))!r}"
         )
         if system:
             lines = system.rstrip().split("\n")
@@ -196,23 +236,31 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if model == "nostream":
+            prompt_tokens = len(system) // 4
+            completion_tokens = len(ANSWER) // 4
             body = json.dumps({
                 "id": "mock-1", "model": MODEL,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": ANSWER},
                              "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": len(system) // 4,
-                          "completion_tokens": len(ANSWER) // 4, "total_tokens": 0},
+                "usage": {"prompt_tokens": prompt_tokens,
+                          "completion_tokens": completion_tokens,
+                          "total_tokens": prompt_tokens + completion_tokens},
             }).encode("utf-8")
-            self._headers(200, "application/json", len(body))
-            self.wfile.write(body)
+            try:
+                self._headers(200, "application/json", len(body))
+                self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
+                return
             self._say("  answered as one JSON body")
             return
 
         delay = 1.0 if model == "slow" else 0.0
-        self._headers(200, "text/event-stream", None)
         import time
         total = 0
         try:
+            self._headers(200, "text/event-stream", None)
             for payload in chunks(model):
                 # A payload already starting with ":" is a comment line, not a frame.
                 line = payload if payload.startswith(":") else "data: " + payload
@@ -222,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
                 total += len(frame)
                 if delay:
                     time.sleep(delay)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, OSError):
             self._say(f"  client went away after {total} B — abort reached the socket")
             # The socket is gone; without this the keep-alive loop reads from it
             # next and Python prints a ConnectionResetError traceback for nothing.
@@ -233,15 +281,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"%X\r\n%s\r\n" % (len(done), done))
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+            return
         self._say(f"  streamed {total} B of SSE then [DONE] ({len(system) // 4} prompt tokens)")
 
     def _error(self, status: int, message: str) -> None:
         body = json.dumps({"error": {"message": message, "type": "invalid_request_error"}}).encode()
-        self._headers(status, "application/json", len(body))
-        self.wfile.write(body)
-        self._say(f"  HTTP {status}: {message}")
+        try:
+            self._headers(status, "application/json", len(body))
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+            return
+        self._say(f"  HTTP {status}: {_safe_log(message)}")
 
 
 def main() -> None:

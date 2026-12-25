@@ -16,6 +16,7 @@ small scatter points.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 # ─── Group palette ─────────────────────────────────────────────────
 # 28 colours, ordered so that consecutive entries alternate hue family and
@@ -165,26 +166,45 @@ def nature_modern_color(group_color: str) -> str:
     return muted_color(group_color, strength=0.3)
 
 
-def hex_to_rgb(hex_color: str) -> tuple[float, float, float]:
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+_MAX_PREFIX_BYTES = 180
+
+
+def normalize_hex_color(hex_color: Any, fallback: str = "#999999") -> str:
+    """Normalize #RGB/RGB/#RRGGBB/RRGGBB to uppercase #RRGGBB, else fallback."""
+    if not isinstance(hex_color, str):
+        return fallback
+    match = _HEX_COLOR_RE.match(hex_color.strip())
+    if not match:
+        return fallback
+    body = match.group(1)
+    if len(body) == 3:
+        body = "".join(ch * 2 for ch in body)
+    return f"#{body.upper()}"
+
+
+def hex_to_rgb(hex_color: Any) -> tuple[float, float, float]:
     """Convert hex color (#RRGGBB or #RGB) to (R, G, B) in 0-1 range.
 
     Unparseable input degrades to mid-grey rather than raising: this is called
     on config-supplied colors during rendering, where a bad color should not
     abort an hour-long run.
     """
-    value = hex_color.strip().lstrip("#")
-    if len(value) == 3:
-        value = "".join(ch * 2 for ch in value)
-    if len(value) != 6:
+    normalized = normalize_hex_color(hex_color, fallback="")
+    if not normalized:
         return 0.5, 0.5, 0.5
-    try:
-        return (
-            int(value[0:2], 16) / 255,
-            int(value[2:4], 16) / 255,
-            int(value[4:6], 16) / 255,
-        )
-    except ValueError:
-        return 0.5, 0.5, 0.5
+    return (
+        int(normalized[1:3], 16) / 255,
+        int(normalized[3:5], 16) / 255,
+        int(normalized[5:7], 16) / 255,
+    )
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def sanitize_prefix(value: str) -> str:
@@ -192,7 +212,9 @@ def sanitize_prefix(value: str) -> str:
 
     ``\\w`` is Unicode-aware, so CJK labels survive; a Python-identifier-style
     blacklist (``[^A-Za-z0-9_.-]``) turned every Chinese project name into ``_``.
+    Caps length by UTF-8 byte count without splitting multi-byte characters.
     """
     cleaned = re.sub(r"[^\w.-]+", "_", value.strip(), flags=re.UNICODE)
     cleaned = cleaned.strip("._-")
+    cleaned = _truncate_utf8_bytes(cleaned, _MAX_PREFIX_BYTES).strip("._-")
     return cleaned or "smartpca_viz"

@@ -58,6 +58,11 @@
   var NAME_STEP_PX = NAME_PLATE_PX;
   var NAME_RINGS = 6;
 
+  var DEFAULT_NOTE_TEXT = '3D view — PC1, PC2 and PC3 share one scale. Drag to rotate, '
+    + 'scroll to zoom, double-click or 0 to reset, click a point to select it. '
+    + 'The 95% ellipses become rings in the three coordinate planes; density and '
+    + 'convex hull stay with the flat figure.';
+
   var AXES = ['PC1', 'PC2', 'PC3'];
   var box = dataBox(points);
   var yaw = DEF_YAW, pitch = DEF_PITCH, dist = DEF_DIST;
@@ -74,10 +79,16 @@
     var hi = [-Infinity, -Infinity, -Infinity];
     for (var i = 0; i < list.length; i++) {
       for (var a = 0; a < 3; a++) {
-        var v = Number(list[i][AXES[a]]);
+        var v = finiteNum(list[i][AXES[a]]);
         if (!isFinite(v)) continue;
         if (v < lo[a]) lo[a] = v;
         if (v > hi[a]) hi[a] = v;
+      }
+    }
+    for (var ax = 0; ax < 3; ax++) {
+      if (!isFinite(lo[ax]) || !isFinite(hi[ax])) {
+        lo[ax] = 0;
+        hi[ax] = 0;
       }
     }
     // One scale for all three axes, taken from the widest span: a unit of PC3 is
@@ -92,6 +103,18 @@
       mid: [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2],
       span: span
     };
+  }
+
+  function finiteNum(v) {
+    if (v === null || v === undefined || typeof v === 'boolean') return NaN;
+    if (typeof v === 'string' && v.trim() === '') return NaN;
+    var n = Number(v);
+    return isFinite(n) ? n : NaN;
+  }
+
+  function hasValidPC3(p) {
+    return !!p && isFinite(finiteNum(p.PC1))
+      && isFinite(finiteNum(p.PC2)) && isFinite(finiteNum(p.PC3));
   }
 
   /* The data cube maps onto a cube of side 2 centred on the origin, so camera
@@ -134,14 +157,20 @@
      figure, and the points can then stay in the opaque queue with depth writes
      on — which is what makes a near point cover a far one as the cloud turns. */
   function mixToWhite(hex, alpha) {
-    if (typeof hex !== 'string' || hex.charAt(0) !== '#' || hex.length < 7) {
-      return '#999999';
+    if (typeof hex !== 'string') return '#999999';
+    var raw = hex.trim();
+    if (raw.charAt(0) === '#') raw = raw.slice(1);
+    if (/^[0-9a-fA-F]{3}$/.test(raw)) {
+      raw = raw.charAt(0) + raw.charAt(0)
+        + raw.charAt(1) + raw.charAt(1)
+        + raw.charAt(2) + raw.charAt(2);
     }
+    if (!/^[0-9a-fA-F]{6}$/.test(raw)) return '#999999';
     var a = Math.max(0, Math.min(1, alpha));
     var out = '#';
-    for (var i = 1; i < 7; i += 2) {
-      var c = parseInt(hex.substr(i, 2), 16);
-      if (!isFinite(c)) return hex;
+    for (var i = 0; i < 6; i += 2) {
+      var c = parseInt(raw.substr(i, 2), 16);
+      if (!isFinite(c)) return '#999999';
       var m = Math.round(c * a + 255 * (1 - a));
       out += (m < 16 ? '0' : '') + m.toString(16);
     }
@@ -161,14 +190,16 @@
      Done by projecting the points that were actually drawn rather than by
      raycasting: no threshold to tune against the marker size, and hidden groups
      are already out of the list. */
-  function pickPoint(hits, viewMatrix, projMatrix, x, y, width, height) {
+  function pickPoint(hits, viewMatrix, projMatrix, x, y, width, height, near) {
     var view = new THREE.Vector3();
     var clip = new THREE.Vector3();
+    var minDepth = (typeof near === 'number' && isFinite(near) && near > 0)
+      ? near : 0.02;
     var best = -1, bestErr = Infinity, bestDepth = Infinity;
     for (var i = 0; i < hits.length; i++) {
       var h = hits[i];
       view.set(h.x, h.y, h.z).applyMatrix4(viewMatrix);
-      if (view.z >= -0.001) continue;                 // behind the camera
+      if (view.z >= -minDepth) continue;              // behind the near plane
       // applyMatrix4 already does the perspective divide, so the result is NDC:
       // there is no homogeneous w left to divide by a second time.
       clip.copy(view).applyMatrix4(projMatrix);
@@ -185,8 +216,20 @@
     return best;
   }
 
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
   function isBackgroundPoint(p) {
     return plot.state.modernBackground && p.is_modern_background && !p.is_target;
+  }
+
+  function wrapYaw(y) {
+    if (!isFinite(y)) return DEF_YAW;
+    var twoPi = Math.PI * 2;
+    var w = ((y + Math.PI) % twoPi + twoPi) % twoPi - Math.PI;
+    if (w === -Math.PI && y > 0) return Math.PI;
+    return w;
   }
 
   function alphaOf(p) {
@@ -210,9 +253,10 @@
     + '#plot3d.dragging{cursor:grabbing}'
     + '#plot3d:focus-visible{outline:2px solid #145aa0;outline-offset:-2px}'
     + '.plot3d-note{position:absolute;left:50%;top:6px;transform:translateX(-50%);'
-    + 'max-width:76%;padding:3px 10px;border:1px solid #d0d7de;border-radius:8px;'
-    + 'background:rgba(255,255,255,.92);font-size:11px;line-height:1.35;'
-    + 'color:#5c6a77;text-align:center;pointer-events:none;display:none}';
+    + 'max-width:min(76%,720px);padding:3px 9px;border:1px solid #d0d7de;'
+    + 'border-radius:8px;background:rgba(255,255,255,.92);font-size:10.5px;'
+    + 'line-height:1.3;color:#5c6a77;text-align:center;pointer-events:none;'
+    + 'z-index:3;display:none}';
   document.head.appendChild(style);
 
   var canvas = document.createElement('canvas');
@@ -223,10 +267,7 @@
 
   var note = document.createElement('div');
   note.className = 'plot3d-note';
-  note.textContent = '3D view — PC1, PC2 and PC3 share one scale. Drag to rotate, '
-    + 'scroll to zoom, double-click or 0 to reset, click a point to select it. '
-    + 'The 95% ellipses become rings in the three coordinate planes; density and '
-    + 'convex hull stay with the flat figure.';
+  note.textContent = DEFAULT_NOTE_TEXT;
   plot.svg.parentNode.appendChild(note);
 
   var toggle = document.createElement('button');
@@ -257,12 +298,42 @@
      ──────────────────────────────────────────────────────────────── */
 
   var renderer = null;
-  try {
-    renderer = new THREE.WebGLRenderer({
-      canvas: canvas, antialias: true, preserveDrawingBuffer: true
-    });
-  } catch (e) {
-    renderer = null;                     // no WebGL: the page stays 2D, see setMode
+  var rendererAttempted = false;
+  var contextLost = false;
+
+  function ensureRenderer() {
+    if (renderer || rendererAttempted) return renderer;
+    rendererAttempted = true;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        canvas: canvas, antialias: true, preserveDrawingBuffer: true
+      });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      canvas.addEventListener('webglcontextlost', function (ev) {
+        ev.preventDefault();
+        contextLost = true;
+        exportBtn.disabled = true;
+        note.style.display = 'block';
+        note.textContent = 'WebGL context was lost. Waiting for the browser to '
+          + 'restore the 3D view; the flat figure is untouched.';
+      });
+      canvas.addEventListener('webglcontextrestored', function () {
+        contextLost = false;
+        note.textContent = DEFAULT_NOTE_TEXT;
+        if (mode === '3d') {
+          exportBtn.disabled = false;
+          dirty = true;
+          lastSize.w = 0;
+          lastSize.h = 0;
+          lastSize.dpr = 0;
+          render();
+        }
+      });
+    } catch (e) {
+      renderer = null;                   // no WebGL: the page stays 2D, see setMode
+    }
+    if (window.pca3d) window.pca3d.renderer = renderer;
+    return renderer;
   }
 
   var scene = new THREE.Scene();
@@ -380,7 +451,17 @@
     pentagon: 1.15, hexagon: 1.15, x: 1.42, star: 1.35
   };
 
-  var symbolTex = {};
+  var symbolTex = Object.create(null);
+  var symbolTexScale = Object.create(null);
+  var paintScale = 1;
+
+  function texQuant(r) {
+    return Math.round(r * 4) / 4;
+  }
+
+  function extentOf(sym) {
+    return hasOwn(EXTENT, sym) ? EXTENT[sym] : 1.42;
+  }
 
   function samplePointFor(symbol) {
     for (var i = 0; i < points.length; i++) {
@@ -413,26 +494,37 @@
         ctx.fill();
       } else if (tag === 'path') {
         // app.js's cross and x are plain M/L paths; Path2D reads that string, so
-        // the stroke stays app.js's geometry rather than a copy of it.
-        ctx.lineWidth = parseFloat(el.getAttribute('stroke-width')) || 0.7;
+        // the stroke stays app.js's geometry rather than a copy of it.  Floor
+        // at ~2.5 texels so strokes stay above alphaTest: 0.5 at large radii.
+        var lw = parseFloat(el.getAttribute('stroke-width')) || 0.7;
+        ctx.lineWidth = Math.max(lw, 2.5 / (paintScale || 1));
         ctx.stroke(new Path2D(el.getAttribute('d')));
       }
     }
   }
 
   function symbolTexture(symbol) {
-    if (symbolTex[symbol]) return symbolTex[symbol];
     var p = samplePointFor(symbol);
     if (!p || typeof plot._marker !== 'function') {
+      if (symbolTex[symbol] && symbolTex[symbol] !== dotTex) {
+        symbolTex[symbol].dispose();
+      }
       symbolTex[symbol] = dotTex;
+      delete symbolTexScale[symbol];
       return dotTex;
     }
     var r = radiusOf(p) || 4;
+    var q = texQuant(r);
+    if (symbolTex[symbol] && symbolTexScale[symbol] === q) return symbolTex[symbol];
+    if (symbolTex[symbol] && symbolTex[symbol] !== dotTex) {
+      symbolTex[symbol].dispose();
+    }
     var c = document.createElement('canvas');
     c.width = 64;
     c.height = 64;
     var ctx = c.getContext('2d');
     var s = REACH / (r * (EXTENT[symbol] || 1.42));
+    paintScale = s;
     ctx.save();
     ctx.translate(32, 32);
     ctx.scale(s, s);
@@ -442,11 +534,13 @@
     ctx.lineJoin = 'round';
     paintMarker(ctx, plot._marker(p, 0, 0, r));
     ctx.restore();
+    paintScale = 1;
     var tex = new THREE.CanvasTexture(c);
     tex.minFilter = THREE.LinearFilter;
     tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
     symbolTex[symbol] = tex;
+    symbolTexScale[symbol] = q;
     return tex;
   }
 
@@ -455,17 +549,27 @@
      Line symbols have no fill to outline, so they get the same circle of r + 2
      the flat figure gives them.  Keyed by origin class and symbol because the
      stroke is absolute in page pixels while the radius differs per class. */
-  var hlTex = {};
+  var hlTex = Object.create(null);
+  var hlTexScale = Object.create(null);
 
   function hlRingTexture(rkey) {
-    if (hlTex[rkey]) return hlTex[rkey];
-    var cls = rkey.split(':')[0], sym = rkey.split(':')[1];
+    var parts = rkey.split(':');
+    var cls = parts[0], sym = parts[1];
     var p = samplePointFor(sym);
     var r = cls === 'tg' ? plot._targetRadius()
       : plot._pointRadius({ is_modern_background: cls === 'bg' });
     if (!p || typeof plot._marker !== 'function' || !(r > 0)) {
+      if (hlTex[rkey] && hlTex[rkey] !== ringTex) {
+        hlTex[rkey].dispose();
+      }
       hlTex[rkey] = ringTex;
+      delete hlTexScale[rkey];
       return ringTex;
+    }
+    var q = texQuant(r);
+    if (hlTex[rkey] && hlTexScale[rkey] === q) return hlTex[rkey];
+    if (hlTex[rkey] && hlTex[rkey] !== ringTex) {
+      hlTex[rkey].dispose();
     }
     var line = (sym === 'cross' || sym === 'x');
     var outer = line ? r + 2 + HL_RING_WIDTH / 2
@@ -495,6 +599,7 @@
     tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = false;
     hlTex[rkey] = tex;
+    hlTexScale[rkey] = q;
     return tex;
   }
 
@@ -546,7 +651,7 @@
   });
 
   function cloudFor(key, symbol) {
-    var mesh = clouds[key].meshes[symbol];
+    var mesh = hasOwn(clouds[key].meshes, symbol) ? clouds[key].meshes[symbol] : null;
     if (mesh) return mesh;
     var geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
@@ -560,11 +665,17 @@
       mesh.renderOrder = HL_ORDER;
       mesh.material.depthTest = false;
       mesh.material.depthWrite = false;
+    } else if (key === 'sel') {
+      mesh.renderOrder = HL_ORDER;
+      mesh.material.depthTest = false;
+      mesh.material.depthWrite = false;
     }
     mesh.frustumCulled = false;
     mesh.visible = false;
     scene.add(mesh);
-    clouds[key].meshes[symbol] = mesh;
+    Object.defineProperty(clouds[key].meshes, symbol, {
+      value: mesh, writable: true, enumerable: true, configurable: true
+    });
     return mesh;
   }
 
@@ -572,17 +683,23 @@
   var scratch = [0, 0, 0];
   var tmpColor = new THREE.Color();
   var counts = { bg: 0, fg: 0, tg: 0, sel: 0, hl: 0 };
-  var symbolCounts = {};
+  var symbolCounts = Object.create(null);
 
   function rebuild() {
-    var buckets = { bg: {}, fg: {}, tg: {}, sel: {}, hl: {} };
+    var buckets = {
+      bg: Object.create(null),
+      fg: Object.create(null),
+      tg: Object.create(null),
+      sel: Object.create(null),
+      hl: Object.create(null)
+    };
     var totals = { bg: 0, fg: 0, tg: 0, sel: 0, hl: 0 };
     var order = { bg: [], fg: [], tg: [], sel: [], hl: [] };
-    var bySymbol = {};
+    var bySymbol = Object.create(null);
     var widest = 0;
     for (var i = 0; i < points.length; i++) {
       var p = points[i];
-      if (!plot._visible(p)) continue;
+      if (!plot._visible(p) || !hasValidPC3(p)) continue;
       worldOf(p, box, scratch);
       var rgb = mixToWhite(plot._color(p), alphaOf(p));
       var r = radiusOf(p);
@@ -616,8 +733,14 @@
     Object.keys(buckets).forEach(function (key) {
       order[key].forEach(function (sym) {
         var list = buckets[key][sym];
-        var pos = new Float32Array(list.length * 3);
-        var col = new Float32Array(list.length * 3);
+        var mesh = cloudFor(key, sym);
+        var need = list.length * 3;
+        var posAttr = mesh.geometry.getAttribute('position');
+        var colAttr = mesh.geometry.getAttribute('color');
+        var reuse = !!(posAttr && colAttr
+          && posAttr.array.length >= need && colAttr.array.length >= need);
+        var pos = reuse ? posAttr.array : new Float32Array(need);
+        var col = reuse ? colAttr.array : new Float32Array(need);
         for (var j = 0; j < list.length; j++) {
           pos[j * 3] = list[j].x;
           pos[j * 3 + 1] = list[j].y;
@@ -628,9 +751,18 @@
           col[j * 3 + 1] = tmpColor.g;
           col[j * 3 + 2] = tmpColor.b;
         }
-        var mesh = cloudFor(key, sym);
-        mesh.geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-        mesh.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        if (reuse) {
+          posAttr.needsUpdate = true;
+          colAttr.needsUpdate = true;
+          mesh.geometry.setDrawRange(0, list.length);
+        } else {
+          mesh.geometry.dispose();
+          var nextGeo = new THREE.BufferGeometry();
+          nextGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+          nextGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+          nextGeo.setDrawRange(0, list.length);
+          mesh.geometry = nextGeo;
+        }
         mesh.visible = list.length > 0;
         if (key !== 'sel' && key !== 'hl') drawn.push.apply(drawn, list);
       });
@@ -650,6 +782,58 @@
     // both read state that this function has just walked over.
     drawEnvelope();
     buildNames();
+  }
+
+  function rebuildSelection() {
+    var rings = [];
+    var widest = 0;
+    for (var i = 0; i < hitsAll.length; i++) {
+      var hit = hitsAll[i];
+      if (!plot.state.selected.has(hit.idx)) continue;
+      var ring = { x: hit.x, y: hit.y, z: hit.z, r: hit.r + 2.5, idx: hit.idx };
+      widest = Math.max(widest, ring.r);
+      rings.push(ring);
+    }
+    selRadius = widest || (plot._pointRadius({ is_target: false }) + 2.5);
+    clouds.sel.hits = rings;
+    counts.sel = rings.length;
+    if (!rings.length) {
+      if (hasOwn(clouds.sel.meshes, 'ring')) {
+        clouds.sel.meshes.ring.visible = false;
+        clouds.sel.meshes.ring.geometry.setDrawRange(0, 0);
+      }
+      return;
+    }
+    var mesh = cloudFor('sel', 'ring');
+    var need = rings.length * 3;
+    var posAttr = mesh.geometry.getAttribute('position');
+    var colAttr = mesh.geometry.getAttribute('color');
+    var reuse = !!(posAttr && colAttr
+      && posAttr.array.length >= need && colAttr.array.length >= need);
+    var pos = reuse ? posAttr.array : new Float32Array(need);
+    var col = reuse ? colAttr.array : new Float32Array(need);
+    tmpColor.set(RING_COLOR);
+    for (var j = 0; j < rings.length; j++) {
+      pos[j * 3] = rings[j].x;
+      pos[j * 3 + 1] = rings[j].y;
+      pos[j * 3 + 2] = rings[j].z;
+      col[j * 3] = tmpColor.r;
+      col[j * 3 + 1] = tmpColor.g;
+      col[j * 3 + 2] = tmpColor.b;
+    }
+    if (reuse) {
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      mesh.geometry.setDrawRange(0, rings.length);
+    } else {
+      mesh.geometry.dispose();
+      var nextGeo = new THREE.BufferGeometry();
+      nextGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      nextGeo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      nextGeo.setDrawRange(0, rings.length);
+      mesh.geometry = nextGeo;
+    }
+    mesh.visible = true;
   }
 
   function eachCloud(fn) {
@@ -678,15 +862,27 @@
     var pad = 32 / REACH;
     eachCloud(function (mesh, key, sym) {
       if (key === 'hl') {
+        var nextHl = hlRingTexture(sym);
+        if (mesh.material.map !== nextHl) {
+          mesh.material.map = nextHl;
+          mesh.material.needsUpdate = true;
+        }
         // The ring's quad is sized off its own class's radius, with the same
         // outer reach the texture was drawn at (stroke half-width included).
         var cls = sym.split(':')[0], rsym = sym.split(':')[1];
         var rr = cls === 'tg' ? plot._targetRadius()
           : plot._pointRadius({ is_modern_background: cls === 'bg' });
         var outer = (rsym === 'cross' || rsym === 'x') ? rr + 2 + HL_RING_WIDTH / 2
-          : rr * (EXTENT[rsym] || 1.42) + HL_RING_WIDTH / 2;
+          : rr * extentOf(rsym) + HL_RING_WIDTH / 2;
         mesh.material.size = 2 * outer * pad;
         return;
+      }
+      if (key !== 'sel') {
+        var nextSym = symbolTexture(sym);
+        if (mesh.material.map !== nextSym) {
+          mesh.material.map = nextSym;
+          mesh.material.needsUpdate = true;
+        }
       }
       var reach = key === 'sel' ? 1 : (EXTENT[sym] || 1.42);
       mesh.material.size = diameter[key] * reach * pad;
@@ -709,12 +905,13 @@
   var RING_ORDER = -1;
   var LEADER_ORDER = -2;
 
-  var ringMeshes = {};                      // class name -> LineSegments, once
-  var ringShapes = { src: null, byName: {} };  // vertices, per ellipse cache
+  var ringMeshes = Object.create(null);         // class name -> LineSegments, once
+  var ringShapes = { src: null, byName: Object.create(null) };  // vertices, per ellipse cache
   var envClasses = 0;
   var envVertices = 0;
 
   function meanOf(list) {
+    if (!list.length) return 0;
     var s = 0;
     for (var i = 0; i < list.length; i++) s += list[i];
     return s / list.length;
@@ -726,10 +923,23 @@
   function ringShape(name, cache) {
     if (ringShapes.byName[name]) return ringShapes.byName[name];
     var members = cache.members[name];
-    var zs = [];
-    for (var r = 0; r < members.rows.length; r++) zs.push(+members.rows[r].PC3);
-    var cols = [members.xs, members.ys, zs];
-    var means = [meanOf(members.xs), meanOf(members.ys), meanOf(zs)];
+    var xs = [], ys = [], zs = [];
+    for (var r = 0; r < members.rows.length; r++) {
+      var zv = finiteNum(members.rows[r].PC3);
+      var xv = finiteNum(members.xs[r]);
+      var yv = finiteNum(members.ys[r]);
+      if (!isFinite(xv) || !isFinite(yv) || !isFinite(zv)) continue;
+      xs.push(xv);
+      ys.push(yv);
+      zs.push(zv);
+    }
+    if (!zs.length) {
+      ringShapes.byName[name] = { pos: new Float32Array(0), planes: [],
+        color: cache.byName[name].color };
+      return ringShapes.byName[name];
+    }
+    var cols = [xs, ys, zs];
+    var means = [meanOf(xs), meanOf(ys), meanOf(zs)];
     var pos = new Float32Array(PLANES.length * RING_SEGMENTS * 6);
     var pt = [0, 0];
     var pc = [0, 0, 0];
@@ -788,10 +998,17 @@
   function drawEnvelope() {
     var cache = plot.state.showEllipses ? plot._classEllipses() : null;
     if (cache && ringShapes.src !== cache) {
+      Object.keys(ringMeshes).forEach(function (name) {
+        var old = ringMeshes[name];
+        scene.remove(old);
+        old.geometry.dispose();
+        old.material.dispose();
+        delete ringMeshes[name];
+      });
       ringShapes.src = cache;
-      ringShapes.byName = {};
+      ringShapes.byName = Object.create(null);
     }
-    var seen = {};
+    var seen = Object.create(null);
     var ink = cache ? plot._ellipseInk() : null;
     envClasses = 0;
     envVertices = 0;
@@ -803,10 +1020,14 @@
         var style = plot._ellipseStyle(name);
         if (!style || !cache.byName[name]) return;
         var shape = ringShape(name, cache);
+        if (!shape.pos.length) return;
         var mesh = ringMesh(name);
         if (mesh.userData.shape !== shape) {
-          mesh.geometry.setAttribute('position',
+          mesh.geometry.dispose();
+          var nextGeo = new THREE.BufferGeometry();
+          nextGeo.setAttribute('position',
             new THREE.BufferAttribute(shape.pos, 3));
+          mesh.geometry = nextGeo;
           mesh.userData.shape = shape;
         }
         mesh.material.color.set(mixToWhite(shape.color, ink.stroke * style.opacity));
@@ -826,7 +1047,7 @@
      ──────────────────────────────────────────────────────────────── */
 
   var labelsOn = true;
-  var nameTags = {};        // point idx -> { sprite, aspect, wx, wy, wz, r }
+  var nameTags = Object.create(null);  // point idx -> { sprite, aspect, wx, wy, wz, r }
   var nameOrder = [];       // idx of every plate this frame has to place
   var nameView = new THREE.Vector3();
   var nameElbow = new THREE.Vector3();
@@ -852,7 +1073,7 @@
     // One canvas per target, kept for the life of the page: a name does not
     // change when the view turns, and re-rasterising 47 of them per frame is how
     // a label layer starts to stutter.
-    var text = String(p.sample_id);
+    var text = String(p.target_label || p.sample_id);
     var sprite = textSprite(text, '600', NAME_CANVAS_PX, NAME_PLATE_PX, true);
     scene.add(sprite);
     tag = nameTags[p.idx] = { sprite: sprite, aspect: sprite.userData.aspect,
@@ -862,11 +1083,12 @@
 
   function buildNames() {
     nameOrder.length = 0;
-    var seen = {};
+    var seen = Object.create(null);
     if (labelsOn) {
       for (var i = 0; i < points.length; i++) {
         var p = points[i];
         if (!p.is_target || !plot._visible(p)) continue;
+        if (!hasValidPC3(p)) continue;
         worldOf(p, box, scratch);
         var tag = nameTagFor(p);
         tag.wx = scratch[0]; tag.wy = scratch[1]; tag.wz = scratch[2];
@@ -882,8 +1104,11 @@
     var need = nameOrder.length * 6;
     if (!leaderPos || leaderPos.length !== need) {
       leaderPos = new Float32Array(need);
-      leaderObj.geometry.setAttribute('position',
+      leaderObj.geometry.dispose();
+      var nextLeaderGeo = new THREE.BufferGeometry();
+      nextLeaderGeo.setAttribute('position',
         new THREE.BufferAttribute(leaderPos, 3));
+      leaderObj.geometry = nextLeaderGeo;
     }
     leaderObj.visible = nameOrder.length > 0;
   }
@@ -909,7 +1134,7 @@
   var LEAD_DX = [1, 1, -1, -1];
   var LEAD_DY = [-1, 1, 1, -1];      // view space, where +y is up the screen
   var layoutOrder = [];
-  var declutter = {};                // cell key -> 1, rebuilt every frame
+  var declutter = Object.create(null); // cell key -> 1, rebuilt every frame
   var nameShown = 0, nameHidden = 0;
 
   /* Occupancy in a grid one plate tall: a name is a handful of cells wide, so
@@ -945,11 +1170,11 @@
   function layoutNames() {
     nameShown = 0; nameHidden = 0;
     if (!nameOrder.length) { leaderObj.visible = false; return; }
-    var vh = canvas.clientHeight || 1;
-    var vw = canvas.clientWidth || 1;
+    var vh = canvas.clientHeight || plot.svg.clientHeight || 650;
+    var vw = canvas.clientWidth || plot.svg.clientWidth || 900;
     var perPx = 2 * Math.tan(camera.fov * (Math.PI / 360)) / vh;
     var plate = NAME_PLATE_PX * perPx;
-    declutter = {};
+    declutter = Object.create(null);
     layoutOrder.length = 0;
     for (var i = 0; i < nameOrder.length; i++) {
       var tag = nameTags[nameOrder[i]];
@@ -965,7 +1190,7 @@
       tag.samplePx = viewPx(tag.vx, tag.vy, tag.vz, vw, vh);
       // At the closest allowed zoom a cube corner is behind the camera; a plate
       // for it would mirror across the eye, so it and its leader are dropped.
-      if (tag.depth > 0) layoutOrder.push(nameOrder[i]);
+      if (tag.depth > camera.near) layoutOrder.push(nameOrder[i]);
       else collapseLeader(tag);
     }
     // The front of the cloud owns the pixels it covers, so nearer names win a
@@ -1032,24 +1257,51 @@
     camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
   }
 
-  var lastSize = { w: 0, h: 0 };
+  var lastSize = { w: 0, h: 0, dpr: 0 };
+
+  function updateNoteOffset() {
+    if (mode !== '3d') return;
+    var host = plot.svg.parentNode;
+    var hostRect = host.getBoundingClientRect();
+    var topBottom = 0;
+    var panels = document.querySelectorAll('#legend > .legendPanel');
+    for (var i = 0; i < panels.length; i++) {
+      var pr = panels[i].getBoundingClientRect();
+      if (!pr.width || !pr.height) continue;
+      if (pr.top - hostRect.top < Math.max(80, hostRect.height * 0.25)) {
+        topBottom = Math.max(topBottom, pr.bottom - hostRect.top);
+      }
+    }
+    var targetTop = topBottom > 0 ? topBottom + 6 : 6;
+    if (hostRect.height > 120) {
+      targetTop = Math.min(targetTop, hostRect.height - 100);
+    }
+    note.style.top = Math.max(6, Math.round(targetTop)) + 'px';
+  }
 
   function resize() {
     var w = canvas.clientWidth || plot.svg.clientWidth || 900;
     var h = canvas.clientHeight || plot.svg.clientHeight || 650;
-    if (w === lastSize.w && h === lastSize.h) return;
-    lastSize.w = w;
-    lastSize.h = h;
-    if (renderer) renderer.setSize(w, h, false);
-    camera.aspect = w / Math.max(1, h);
-    camera.updateProjectionMatrix();
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (w !== lastSize.w || h !== lastSize.h || dpr !== lastSize.dpr) {
+      lastSize.w = w;
+      lastSize.h = h;
+      lastSize.dpr = dpr;
+      if (renderer) {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.setSize(w, h, false);
+      }
+      camera.aspect = w / Math.max(1, h);
+      camera.updateProjectionMatrix();
+    }
+    updateNoteOffset();
   }
 
   var pendingFrame = 0;
   var draws = 0;
 
   function render() {
-    if (mode !== '3d') return;
+    if (mode !== '3d' || contextLost) return;
     resize();
     placeCamera();
     if (dirty) { rebuild(); dirty = false; }
@@ -1108,7 +1360,7 @@
       // Three numbers are the whole of the older form; a fourth is accepted only
       // when it is a number at all, so a damaged address keeps the view.
       if (n.length < 3 || n.length > 4 || !n.slice(0, 3).every(isFinite)) return;
-      yaw = clamp(n[0], -Math.PI * 2, Math.PI * 2);
+      yaw = wrapYaw(n[0]);
       pitch = clamp(n[1], -PITCH_LIMIT, PITCH_LIMIT);
       dist = clamp(n[2], MIN_DIST, MAX_DIST);
       if (isFinite(n[3])) labelsOn = n[3] !== 0;
@@ -1116,6 +1368,32 @@
       setMode('3d', true);
       return;
     }
+  }
+
+  // Suppress 2D spring travel while the 3D scene is active.
+  plot._suppressViewTravel = function () { return mode === '3d'; };
+
+  function updateStatusBar3d() {
+    var el = document.getElementById('statusBar');
+    if (!el) return;
+    var hl = plot.state.highlightGroup || plot.state.highlightPop
+      || (plot.state.highlightTarget ? 'Target' : null);
+    el.innerHTML = '<span><b>' + points.length + '</b> points</span>'
+      + '<span><b>' + plot.state.selected.size + '</b> selected</span>'
+      + (hl ? '<span class="hl-note">isolated: <b>' + esc(String(hl))
+          + '</b> — click the name again, or Esc</span>' : '')
+      + '<span>3D view — 1:1:1 shared scale</span>'
+      + '<span>PC1 [' + box.lo[0].toFixed(3) + ', ' + box.hi[0].toFixed(3) + ']'
+      + ' &middot; PC2 [' + box.lo[1].toFixed(3) + ', ' + box.hi[1].toFixed(3) + ']'
+      + ' &middot; PC3 [' + box.lo[2].toFixed(3) + ', ' + box.hi[2].toFixed(3) + ']</span>';
+  }
+
+  var baseUpdateStatus = plot._updateStatus ? plot._updateStatus.bind(plot) : null;
+  if (baseUpdateStatus) {
+    plot._updateStatus = function () {
+      if (mode === '3d') { updateStatusBar3d(); return; }
+      baseUpdateStatus();
+    };
   }
 
   // draw() is the one function every control change passes through, and app.js
@@ -1137,8 +1415,10 @@
   plot._showTooltip = function (p, clientX, clientY) {
     baseTooltip(p, clientX, clientY);
     if (p.PC3 === undefined) return;
+    var pc3 = finiteNum(p.PC3);
+    if (!isFinite(pc3)) return;
     plot.tip.insertAdjacentHTML('beforeend',
-      '<div class="tipRow"><span>PC3</span><em>' + (+p.PC3).toFixed(5) + '</em></div>');
+      '<div class="tipRow"><span>PC3</span><em>' + pc3.toFixed(5) + '</em></div>');
     // app.js placed the chip for its own height; the extra row can push it past
     // the bottom edge, so clamp vertically and leave the horizontal choice alone.
     var host = plot.tip.parentNode.getBoundingClientRect();
@@ -1188,8 +1468,12 @@
       var csv = 'sample_id,population,group,PC1,PC2,PC3\n'
         + rows.map(function (p) {
             return [p.sample_id, p.population, p.group, p.PC1, p.PC2, p.PC3]
-              .map(function (v) {
-                return '"' + String(v).replaceAll('"', '""') + '"';
+              .map(function (v, idx) {
+                var s = String(v === null || v === undefined ? '' : v);
+                var isNumeric = (typeof v === 'number' && isFinite(v))
+                  || (idx >= 3 && s !== '' && isFinite(Number(s)));
+                if (!isNumeric && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+                return '"' + s.replaceAll('"', '""') + '"';
               }).join(',');
           }).join('\n');
       var a = document.createElement('a');
@@ -1209,6 +1493,7 @@
      ──────────────────────────────────────────────────────────────── */
 
   function setMode(next, quiet) {
+    if (next === '3d') ensureRenderer();
     if (next === '3d' && !renderer) {
       note.style.display = 'block';
       note.textContent = 'This browser could not create a WebGL context, so the 3D '
@@ -1221,7 +1506,8 @@
     var on = mode === '3d';
     canvas.style.display = on ? 'block' : 'none';
     note.style.display = on ? 'block' : 'none';
-    exportBtn.disabled = !on;
+    if (on && !contextLost) note.textContent = DEFAULT_NOTE_TEXT;
+    exportBtn.disabled = !on || contextLost;
     labelBtn.disabled = !on;
     toggle.classList[on ? 'add' : 'remove']('on');
     toggle.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -1236,6 +1522,8 @@
       // the frame the reader last saw, so switching back to 2D resumes there
       // instead of jumping to a destination nobody watched it reach.
       if (plot._stopViewTravel) plot._stopViewTravel();
+      updateNoteOffset();
+      updateStatusBar3d();
       dirty = true;
       render();
       if (!quiet) canvas.focus();
@@ -1271,7 +1559,7 @@
   var drag = null;
 
   canvas.addEventListener('pointerdown', function (ev) {
-    if (ev.button !== 0 || mode !== '3d') return;
+    if (ev.button !== 0 || mode !== '3d' || drag) return;
     drag = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, moved: 0 };
     try { canvas.setPointerCapture(ev.pointerId); } catch (e) { /* older engines */ }
     canvas.classList.add('dragging');
@@ -1279,11 +1567,12 @@
 
   canvas.addEventListener('pointermove', function (ev) {
     if (mode !== '3d') return;
-    if (drag && ev.pointerId === drag.id) {
+    if (drag) {
+      if (ev.pointerId !== drag.id) return;
       var dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
       drag.x = ev.clientX; drag.y = ev.clientY;
       drag.moved += Math.abs(dx) + Math.abs(dy);
-      yaw += dx * ROTATE_PER_PX;
+      yaw = wrapYaw(yaw + dx * ROTATE_PER_PX);
       pitch = clamp(pitch + dy * ROTATE_PER_PX, -PITCH_LIMIT, PITCH_LIMIT);
       scheduleRender();
       plot._scheduleHashWrite();
@@ -1301,10 +1590,7 @@
   }
 
   canvas.addEventListener('pointerup', endDrag);
-  canvas.addEventListener('pointercancel', function () {
-    drag = null;
-    canvas.classList.remove('dragging');
-  });
+  canvas.addEventListener('pointercancel', endDrag);
   canvas.addEventListener('pointerleave', function () {
     if (!drag) plot.tip.style.display = 'none';
   });
@@ -1329,17 +1615,26 @@
     if (mode !== '3d') return;
     var step = 0.12;
     var used = true;
-    if (ev.key === 'ArrowLeft') yaw -= step;
-    else if (ev.key === 'ArrowRight') yaw += step;
+    if (ev.key === 'ArrowLeft') yaw = wrapYaw(yaw - step);
+    else if (ev.key === 'ArrowRight') yaw = wrapYaw(yaw + step);
     else if (ev.key === 'ArrowUp') pitch = clamp(pitch + step, -PITCH_LIMIT, PITCH_LIMIT);
     else if (ev.key === 'ArrowDown') pitch = clamp(pitch - step, -PITCH_LIMIT, PITCH_LIMIT);
     else if (ev.key === '+' || ev.key === '=') dist = clamp(dist * 0.85, MIN_DIST, MAX_DIST);
     else if (ev.key === '-' || ev.key === '_') dist = clamp(dist * 1.18, MIN_DIST, MAX_DIST);
     else if (ev.key === '0') resetView();
     else if (ev.key === 'Escape') {
-      plot.state.selected.clear();
-      plot._updateSelected();
-      plot.draw();
+      var isolated = !!(plot.state.highlightGroup || plot.state.highlightPop
+        || plot.state.highlightTarget);
+      if (isolated) return;
+      if (plot.state.selected.size > 0) {
+        ev.stopPropagation();
+        plot.state.selected.clear();
+        plot._updateSelected();
+        rebuildSelection();
+        updateStatusBar3d();
+      } else {
+        used = false;
+      }
     } else used = false;
     if (used) {
       ev.preventDefault();
@@ -1350,8 +1645,10 @@
 
   function hitUnder(ev) {
     var rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
     var i = pickPoint(hitsAll, camera.matrixWorldInverse, camera.projectionMatrix,
-      ev.clientX - rect.left, ev.clientY - rect.top, rect.width, rect.height);
+      ev.clientX - rect.left, ev.clientY - rect.top, rect.width, rect.height,
+      camera.near);
     return i < 0 ? null : hitsAll[i];
   }
 
@@ -1361,6 +1658,7 @@
       if (hitsAll[i].idx !== idx) continue;
       var view = new THREE.Vector3(hitsAll[i].x, hitsAll[i].y, hitsAll[i].z)
         .applyMatrix4(camera.matrixWorldInverse);
+      if (view.z >= -camera.near) return null;
       var clip = view.applyMatrix4(camera.projectionMatrix);
       var rect = canvas.getBoundingClientRect();
       return {
@@ -1371,6 +1669,19 @@
     return null;
   }
 
+  function safeCssColor(c) {
+    var s = String(c || '').trim();
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(s)) return s;
+    if (/^rgba?\(\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i.test(s)) return s;
+    if (/^[a-zA-Z]{1,32}$/.test(s)) return s;
+    return '#999999';
+  }
+
+  function fmtCoord(v) {
+    var n = finiteNum(v);
+    return isFinite(n) ? n.toFixed(5) : 'n/a';
+  }
+
   function hover(ev) {
     var h = hitUnder(ev);
     if (!h) { plot.tip.style.display = 'none'; return; }
@@ -1378,15 +1689,15 @@
     // Its own chip and rows: the 2D chip has no PC3 line, and the third
     // coordinate is the whole reason the cursor is here.
     plot.tip.innerHTML = '<div class="tipHead">'
-      + '<span class="tipChip" style="background:' + esc(plot._color(p)) + '"></span>'
+      + '<span class="tipChip" style="background:' + safeCssColor(plot._color(p)) + '"></span>'
       + '<b>' + esc(p.sample_id) + '</b>'
       + (p.is_target ? '<span class="tipTag">target</span>' : '')
       + '</div>'
       + '<div class="tipRow"><span>group</span><em>' + esc(p.group) + '</em></div>'
       + '<div class="tipRow"><span>population</span><em>' + esc(p.population) + '</em></div>'
-      + '<div class="tipRow"><span>PC1</span><em>' + (+p.PC1).toFixed(5) + '</em></div>'
-      + '<div class="tipRow"><span>PC2</span><em>' + (+p.PC2).toFixed(5) + '</em></div>'
-      + '<div class="tipRow"><span>PC3</span><em>' + (+p.PC3).toFixed(5) + '</em></div>';
+      + '<div class="tipRow"><span>PC1</span><em>' + fmtCoord(p.PC1) + '</em></div>'
+      + '<div class="tipRow"><span>PC2</span><em>' + fmtCoord(p.PC2) + '</em></div>'
+      + '<div class="tipRow"><span>PC3</span><em>' + fmtCoord(p.PC3) + '</em></div>';
     plot.tip.style.display = 'block';
     var host = plot.tip.parentNode.getBoundingClientRect();
     var x = ev.clientX - host.left + 12, y = ev.clientY - host.top + 12;
@@ -1406,12 +1717,18 @@
     if (plot.state.selected.has(h.idx)) plot.state.selected.delete(h.idx);
     else plot.state.selected.add(h.idx);
     plot._updateSelected();
-    plot.draw();                 // the 2D view keeps the same selection set
+    if (mode === '3d') {
+      rebuildSelection();
+      updateStatusBar3d();
+      scheduleRender();
+    } else {
+      plot.draw();               // the 2D view keeps the same selection set
+    }
   }
 
   function esc(s) {
-    return String(s).replace(/[&<>"]/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
 
@@ -1420,8 +1737,12 @@
      ──────────────────────────────────────────────────────────────── */
 
   exportBtn.onclick = function () {
-    if (mode !== '3d' || !renderer) return;
+    if (mode !== '3d' || !renderer || contextLost) return;
     flushRender();
+    if (renderer.getContext && renderer.getContext().isContextLost()) {
+      window.alert('3D PNG export failed: WebGL context is lost.');
+      return;
+    }
     try {
       var a = document.createElement('a');
       a.href = canvas.toDataURL('image/png');
@@ -1441,8 +1762,6 @@
      Boot
      ──────────────────────────────────────────────────────────────── */
 
-  if (renderer) renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  resize();
   readD3(location.hash);
   dirty = true;
   if (mode === '3d') render();
@@ -1473,8 +1792,9 @@
           ink = 0;
           for (var i = 3; i < d.length; i += 4) if (d[i] > 127) ink++;
         }
+        var posAttr = mesh.geometry.getAttribute('position');
         out[key + '/' + sym] = { visible: mesh.visible, size: mesh.material.size,
-          points: mesh.geometry.getAttribute('position').count, ink: ink };
+          points: Math.min(posAttr.count, mesh.geometry.drawRange.count), ink: ink };
       });
       return out;
     },
@@ -1483,8 +1803,9 @@
     // every ring was built from.  Each class's first plane is the very object the
     // 2D page drew, so these figures can be laid next to its <ellipse> attributes.
     envelopes: function () {
+      var ec = plot._classEllipses();
       var out = { requested: !!plot.state.showEllipses, classes: envClasses,
-        vertices: envVertices, dim: plot._classEllipses().dim, byName: {} };
+        vertices: envVertices, dim: ec ? ec.dim : null, byName: {} };
       Object.keys(ringMeshes).forEach(function (name) {
         var mesh = ringMeshes[name];
         if (!mesh.visible) return;
@@ -1538,9 +1859,9 @@
     },
     view: function () { return { yaw: yaw, pitch: pitch, dist: dist, mode: mode }; },
     setView: function (y, p, d) {
-      yaw = y;
-      pitch = clamp(p, -PITCH_LIMIT, PITCH_LIMIT);
-      if (d) dist = clamp(d, MIN_DIST, MAX_DIST);
+      if (isFinite(y)) yaw = wrapYaw(y);
+      if (isFinite(p)) pitch = clamp(p, -PITCH_LIMIT, PITCH_LIMIT);
+      if (isFinite(d) && d > 0) dist = clamp(d, MIN_DIST, MAX_DIST);
       render();
       // An external view change is as shareable as a dragged one.
       plot._scheduleHashWrite();

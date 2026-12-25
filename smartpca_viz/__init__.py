@@ -10,6 +10,7 @@ from __future__ import annotations
 __version__ = "2.0.0"
 __all__ = ["PCAVisualizer"]
 
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,8 @@ class PCAVisualizer:
         self.eval_path = Path(eval_path) if eval_path else None
         self.meta_format = meta_format
         self.num_pc = num_pc
+        self.config_path: Path | None = None
+        self._init_warnings: list[str] = []
 
         if isinstance(config, dict):
             self._config = dict(default_config())
@@ -76,9 +79,11 @@ class PCAVisualizer:
             # figure requested through the API stayed un-styled.
             apply_style_preset(self._config, set(config))
         elif config is not None:
+            self.config_path = Path(config)
             base = default_config()
-            loaded, _warnings = load_config(Path(config), base)
+            loaded, config_warnings = load_config(self.config_path, base)
             self._config = loaded
+            self._init_warnings = list(config_warnings)
         else:
             self._config = default_config()
 
@@ -88,7 +93,10 @@ class PCAVisualizer:
 
     @config.setter
     def config(self, value: dict[str, Any]) -> None:
+        prev_style = self._config.get("pdf_style")
         self._config.update(value)
+        if "pdf_style" in value and value["pdf_style"] != prev_style:
+            apply_style_preset(self._config, set(value))
 
     def _parse_and_merge(self) -> tuple[dict[str, Any], list[str]]:
         """Run the parse/merge stage once, returning intermediates and warnings.
@@ -96,7 +104,7 @@ class PCAVisualizer:
         v2.0.0 discarded every parser warning here, so the programmatic API could
         report success while quietly having dropped rows or mis-detected formats.
         """
-        warnings: list[str] = []
+        warnings: list[str] = list(self._init_warnings)
 
         config_issues = validate_config(self._config)
         warnings.extend(config_issues)
@@ -151,6 +159,22 @@ class PCAVisualizer:
         project: str | None = None,
     ) -> ParsedData:
         """Run the full pipeline: parse, process, generate all outputs."""
+        # The CLI preflights Nature's renderer before writing anything; the API
+        # used to discover the missing matplotlib halfway through, after CSV
+        # and HTML had already been left on disk. Fail at the same boundary.
+        if self._config.get("pdf_style") == "nature":
+            from smartpca_viz.render_pdf import HAS_MATPLOTLIB
+
+            if not HAS_MATPLOTLIB:
+                raise RuntimeError(
+                    "Nature publication output requires Matplotlib; no PDF was written"
+                )
+            if self._config.get("publication_renderer") != "matplotlib":
+                raise RuntimeError(
+                    "Nature publication output requires Matplotlib; "
+                    f"publication_renderer is {self._config.get('publication_renderer')!r}"
+                )
+
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -173,63 +197,96 @@ class PCAVisualizer:
             out_dir / f"{project_prefix}_run.log",
         ]
 
-        write_merged_data(output_files[3], merged)
+        try:
+            write_merged_data(output_files[3], merged)
 
-        kde_image = compute_kde_base64(merged, self._config)
-        generate_interactive_html(
-            output_files[0], merged, group_order, pop_order, styles, eigvals,
-            self._config, project_prefix, kde_image=kde_image,
-        )
-        raster_paths, format_notes = raster_plot_paths(out_dir, project_prefix, self._config)
-        warnings.extend(format_notes)
-        render_result = generate_publication_pdf(
-            output_files[1], merged, group_order, pop_order, styles, eigvals,
-            self._config, project_prefix, raster_paths=raster_paths,
-        )
-        for raster in raster_paths:
-            if raster.exists():
-                output_files.append(raster)
-        # Same hand-off as the CLI: the page's export control needs the width the
-        # figure was actually measured at, which only exists after the render.
-        if render_result.get("figure_width_mm"):
-            record_print_width_mm(
-                output_files[0], render_result["figure_width_mm"]
+            kde_image = compute_kde_base64(merged, self._config)
+            generate_interactive_html(
+                output_files[0], merged, group_order, pop_order, styles, eigvals,
+                self._config, project_prefix, kde_image=kde_image,
             )
-        input_paths = {
-            "evec": self.evec_path,
-            "meta": self.meta_path,
-            "targets": self.targets_path,
-            "eval": data["eval_source"],
-        }
-        # The CLI's README, report and run log all carry the render provenance
-        # and the third-axis declaration.  The API used to omit both, so its
-        # outputs could not be reproduced from the files it wrote.  The
-        # eigenvalue source is part of that record, and _parse_and_merge used
-        # to throw it away.
-        provenance = {
-            "renderer": render_result.get("renderer", "unknown"),
-            "fallback_reason": render_result.get("fallback_reason"),
-            "figure_width_mm": render_result.get("figure_width_mm"),
-            "figure_height_mm": render_result.get("figure_height_mm"),
-            "pc_axes_plotted": 3 if merged and "PC3" in merged[0] else 2,
-            **data["eigenvalue_provenance"],
-        }
-        generate_report_pdf(
-            output_files[2], output_files[1], merged, group_order, pop_order,
-            styles, eigvals, input_paths, output_files, self._config, project_prefix,
-            provenance=provenance, warning_sink=warnings,
-        )
-        write_yaml(output_files[4], self._config)
-        command = f"python -m smartpca_viz --evec {self.evec_path} --meta {self.meta_path}"
-        write_readme(
-            output_files[5], project_prefix, command, self._config, output_files,
-            third_axis="PC3" in csv_columns(merged),
-        )
-        write_log(
-            output_files[6], input_paths, out_dir, merged, warnings, output_files,
-            provenance=provenance,
-        )
+            raster_paths, format_notes = raster_plot_paths(out_dir, project_prefix, self._config)
+            warnings.extend(format_notes)
+            render_result = generate_publication_pdf(
+                output_files[1], merged, group_order, pop_order, styles, eigvals,
+                self._config, project_prefix, raster_paths=raster_paths,
+            )
+            for raster in raster_paths:
+                if raster.exists():
+                    output_files.append(raster)
+            # Same hand-off as the CLI: the page's export control needs the width the
+            # figure was actually measured at, which only exists after the render.
+            if render_result.get("figure_width_mm"):
+                if not record_print_width_mm(
+                    output_files[0], render_result["figure_width_mm"]
+                ):
+                    warnings.append(
+                        "[html] Could not record measured figure width "
+                        f"({render_result['figure_width_mm']} mm) in {output_files[0].name}"
+                    )
+            input_paths = {
+                "evec": self.evec_path,
+                "meta": self.meta_path,
+                "targets": self.targets_path,
+                "eval": data["eval_source"],
+            }
+            # The CLI's README, report and run log all carry the render provenance
+            # and the third-axis declaration.  The API used to omit both, so its
+            # outputs could not be reproduced from the files it wrote.  The
+            # eigenvalue source is part of that record, and _parse_and_merge used
+            # to throw it away.
+            provenance = {
+                "renderer": render_result.get("renderer", "unknown"),
+                "fallback_reason": render_result.get("fallback_reason"),
+                "figure_width_mm": render_result.get("figure_width_mm"),
+                "figure_height_mm": render_result.get("figure_height_mm"),
+                "pc_axes_plotted": 3 if merged and "PC3" in merged[0] else 2,
+                **data["eigenvalue_provenance"],
+            }
+            generate_report_pdf(
+                output_files[2], output_files[1], merged, group_order, pop_order,
+                styles, eigvals, input_paths, output_files, self._config, project_prefix,
+                provenance=provenance, warning_sink=warnings,
+            )
+            write_yaml(output_files[4], self._config)
+            cmd_parts = [
+                "python", "-m", "smartpca_viz",
+                "--evec", str(self.evec_path),
+                "--meta", str(self.meta_path),
+            ]
+            if self.targets_path is not None:
+                cmd_parts.extend(["--targets", str(self.targets_path)])
+            if self.eval_path is not None:
+                cmd_parts.extend(["--eval", str(self.eval_path)])
+            if self.config_path is not None:
+                cmd_parts.extend(["--config", str(self.config_path)])
+            if self.num_pc is not None:
+                cmd_parts.extend(["--num-pc", str(self.num_pc)])
+            if project:
+                cmd_parts.extend(["--project", project])
+            cmd_parts.extend(["--out", str(out_dir)])
+            command = shlex.join(cmd_parts)
+            write_readme(
+                output_files[5], project_prefix, command, self._config, output_files,
+                third_axis="PC3" in csv_columns(merged),
+            )
+            write_log(
+                output_files[6], input_paths, out_dir, merged, warnings, output_files,
+                provenance=provenance,
+            )
 
+        except Exception as exc:
+            # Same boundary as the CLI: a renderer failure used to leave a
+            # half-written output directory and a deep traceback with no log.
+            message = f"Rendering failed: {type(exc).__name__}: {exc}"
+            try:
+                (out_dir / f"{project_prefix}_run.log").write_text(
+                    f"STATUS: FAILED\n{message}\nPartial outputs may remain in {out_dir}\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            raise RuntimeError(message) from exc
         return ParsedData(
             samples=merged,
             group_order=group_order,

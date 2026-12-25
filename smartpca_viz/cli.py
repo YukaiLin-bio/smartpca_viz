@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import atexit
+import shlex
 import sys
+import tempfile
 from pathlib import Path
 
 from smartpca_viz import __version__
@@ -230,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Auto-merge modern + ancient poplists if no --meta given
     meta_path = args.meta
+    auto_merged_meta_path: Path | None = None
     if meta_path is None:
         if args.modern_poplist and args.ancient_poplist:
             # The merge writes a ====Group==== poplist.  Feeding that to the CSV
@@ -245,228 +249,284 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            import atexit
-            import tempfile
-            modern_bytes = args.modern_poplist.read_bytes()
-            ancient_bytes = args.ancient_poplist.read_bytes()
-            merged = modern_bytes.rstrip(b"\n\r") + b"\n" + ancient_bytes
-            tmp = tempfile.NamedTemporaryFile(mode="wb", suffix=".poplist", delete=False)
-            tmp.write(merged)
-            tmp.close()
+            # parse_poplist_groups() only warns about a missing poplist, so the
+            # merge below was the first code to actually open them — outside
+            # every try, which turned one missing file into a traceback.
+            for label, poplist in (
+                ("--modern-poplist", args.modern_poplist),
+                ("--ancient-poplist", args.ancient_poplist),
+            ):
+                if not poplist.is_file():
+                    print(
+                        f"ERROR: {label} not found: {poplist}; the automatic "
+                        "modern+ancient poplist merge needs both files.",
+                        file=sys.stderr,
+                    )
+                    return 1
+            try:
+                modern_text = args.modern_poplist.read_text(encoding="utf-8-sig")
+                ancient_text = args.ancient_poplist.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                print(
+                    f"ERROR: Could not read poplist for auto-merge: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            merged_text = modern_text.rstrip("\r\n") + "\n" + ancient_text
+            tmp = tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".poplist", delete=False
+            )
+            try:
+                tmp.write(merged_text)
+            finally:
+                tmp.close()
             meta_path = Path(tmp.name)
-            # delete=False is required because parse_metadata() opens the path,
-            # but nothing ever removed it: every merge leaked one file into
-            # /tmp.  an exit hook also covers every early-return error path.
+            auto_merged_meta_path = meta_path
+            # Keep the process-exit fallback hook for unexpected termination;
+            # the try/finally below also deletes the temp file immediately on
+            # return from main() so in-process callers do not accumulate files.
             atexit.register(meta_path.unlink, missing_ok=True)
             warnings.add(f"[cli] Auto-merged modern+ancient poplists to {meta_path.name}")
         else:
             print("ERROR: --meta is required when neither --modern-poplist nor --ancient-poplist is given.", file=sys.stderr)
             return 1
 
-    # Validate config
-    config_issues = validate_config(config)
-    warnings.extend(config_issues)
-
-    # ── Parse inputs ─────────────────────────────────────────
-    # A malformed metadata or targets file is a mistake in the user's input, so
-    # it ends the run with a one-line error; the parsers raise ValueError for
-    # it, and without this boundary that became a Python traceback.
     try:
-        pca_rows, evec_eigvals, evec_warnings = parse_evec(args.evec, num_pc=args.num_pc)
-        warnings.extend(evec_warnings)
-        if not pca_rows:
-            print("ERROR: No valid samples parsed from evec file. Aborting.", file=sys.stderr)
-            return 1
-        info("Read evec file")
+        # Validate config
+        config_issues = validate_config(config)
+        warnings.extend(config_issues)
 
-        eval_eigvals, eval_source, eval_warnings = parse_eval(args.eval_path, args.evec)
-        warnings.extend(eval_warnings)
+        # ── Parse inputs ─────────────────────────────────────────
+        # A malformed metadata or targets file is a mistake in the user's input, so
+        # it ends the run with a one-line error; the parsers raise ValueError for
+        # it, and without this boundary that became a Python traceback.
+        try:
+            pca_rows, evec_eigvals, evec_warnings = parse_evec(args.evec, num_pc=args.num_pc)
+            warnings.extend(evec_warnings)
+            if not pca_rows:
+                print("ERROR: No valid samples parsed from evec file. Aborting.", file=sys.stderr)
+                return 1
+            info("Read evec file")
 
-        eigvals, eigenvalue_provenance, resolve_warnings = resolve_eigenvalues(
-            eval_eigvals, eval_source, evec_eigvals, config
-        )
-        warnings.extend(resolve_warnings)
+            eval_eigvals, eval_source, eval_warnings = parse_eval(args.eval_path, args.evec)
+            warnings.extend(eval_warnings)
 
-        metadata, pop_order, group_order, meta_warnings = parse_metadata(meta_path, args.meta_format)
-        warnings.extend(meta_warnings)
-        info("Read metadata")
-
-        targets, target_warnings = parse_targets(args.targets)
-        warnings.extend(target_warnings)
-        info("Read target samples")
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    # ── Preflight renderer availability ──────────────────────
-    if config.get("pdf_style") == "nature":
-        from smartpca_viz.render_pdf import HAS_MATPLOTLIB
-        if not HAS_MATPLOTLIB:
-            print(
-                "ERROR: Nature publication output requires Matplotlib; no PDF was written",
-                file=sys.stderr,
+            eigvals, eigenvalue_provenance, resolve_warnings = resolve_eigenvalues(
+                eval_eigvals, eval_source, evec_eigvals, config
             )
+            warnings.extend(resolve_warnings)
+
+            metadata, pop_order, group_order, meta_warnings = parse_metadata(meta_path, args.meta_format)
+            warnings.extend(meta_warnings)
+            info("Read metadata")
+
+            targets, target_warnings = parse_targets(args.targets)
+            warnings.extend(target_warnings)
+            info("Read target samples")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        if config.get("publication_renderer") != "matplotlib":
-            print(
-                "ERROR: Nature publication output requires Matplotlib; "
-                f"publication_renderer is {config.get('publication_renderer')!r}",
-                file=sys.stderr,
+
+        # ── Preflight renderer availability ──────────────────────
+        if config.get("pdf_style") == "nature":
+            from smartpca_viz.render_pdf import HAS_MATPLOTLIB
+            if not HAS_MATPLOTLIB:
+                print(
+                    "ERROR: Nature publication output requires Matplotlib; no PDF was written",
+                    file=sys.stderr,
+                )
+                return 1
+            if config.get("publication_renderer") != "matplotlib":
+                print(
+                    "ERROR: Nature publication output requires Matplotlib; "
+                    f"publication_renderer is {config.get('publication_renderer')!r}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # ── Process data ──────────────────────────────────────────
+        project = resolve_project_prefix(args.project, targets)
+        out_dir = args.out
+
+        try:
+            merged, merge_warnings = merge_data(pca_rows, metadata, targets, config)
+            warnings.extend(merge_warnings)
+            info("Merged PCA data")
+
+            group_order, pop_order = build_orders(merged, pop_order, group_order)
+            styles, style_warnings = assign_styles(merged, group_order, pop_order, config)
+            warnings.extend(style_warnings)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            # ── Generate outputs ──────────────────────────────────────
+            output_files = [
+                out_dir / f"{project}_pca_interactive.html",
+                out_dir / f"{project}_pca_plot.pdf",
+                out_dir / f"{project}_pca_report.pdf",
+                out_dir / f"{project}_pca_merged_data.csv",
+                out_dir / f"{project}_config.yaml",
+                out_dir / f"{project}_README.txt",
+                out_dir / f"{project}_run.log",
+            ]
+
+            write_merged_data(output_files[3], merged)
+            info("Wrote merged data")
+
+            kde_image = compute_kde_base64(merged, config)
+            if kde_image:
+                info("Computed KDE heatmap")
+
+            generate_interactive_html(
+                output_files[0], merged, group_order, pop_order, styles, eigvals, config, project,
+                kde_image=kde_image,
             )
+            info("Generated interactive HTML")
+
+            # The PDF is always written and the SVG is the Nature sidecar, so only the
+            # bitmaps requested through output_formats need acting on here.
+            raster_paths, format_notes = raster_plot_paths(out_dir, project, config)
+            warnings.extend(format_notes)
+
+            render_result = generate_publication_pdf(
+                output_files[1], merged, group_order, pop_order, styles, eigvals, config, project,
+                raster_paths=raster_paths,
+            )
+            info(f"Generated publication PDF (renderer: {render_result.get('renderer', 'unknown')})")
+            for raster in raster_paths:
+                if raster.exists():
+                    output_files.append(raster)
+                    info(f"Wrote {raster.name}")
+            if render_result.get("figure_width_mm"):
+                info(
+                    f"Figure measures {render_result['figure_width_mm']} x "
+                    f"{render_result['figure_height_mm']} mm"
+                )
+                # Hand the measured width to the page that was already written, so its
+                # export control can promise a dpi that the raster actually delivers.
+                if record_print_width_mm(
+                    output_files[0], render_result["figure_width_mm"]
+                ):
+                    info("Recorded the measured figure width in the interactive HTML")
+                else:
+                    warnings.add(
+                        "[html] Could not record measured figure width "
+                        f"({render_result['figure_width_mm']} mm) in {output_files[0].name}"
+                    )
+
+            # Build provenance dict
+            from smartpca_viz.render_pdf import HAS_MATPLOTLIB
+            from smartpca_viz.render_matplotlib import HAS_SCIPY, HAS_ADJUSTTEXT
+            import sys as _sys
+            try:
+                import matplotlib as _mpl
+                _mpl_version = _mpl.__version__
+            except ImportError:
+                _mpl_version = None
+
+            provenance = {
+                "renderer": render_result.get("renderer", "unknown"),
+                "fallback_reason": render_result.get("fallback_reason"),
+                "matplotlib_version": _mpl_version,
+                "scipy_available": HAS_SCIPY,
+                "adjusttext_available": HAS_ADJUSTTEXT,
+                "python_version": _sys.version.split()[0],
+                "publication_svg_path": str(output_files[1].with_suffix(".svg"))
+                    if config.get("pdf_style") == "nature" and config.get("publication_output_svg", True)
+                    else None,
+                "modern_label_mode": config.get("modern_label_mode", "none"),
+                # The 95% envelope layer and this count are gated on the same flag, so a
+                # figure that drew no envelope can be explained from the log alone: zero
+                # here means the run was given no --modern-poplist to mark with.
+                "modern_background_samples": sum(
+                    1 for row in merged if row.get("is_modern_background")
+                ),
+                # The same sentence the layer printed to stderr, but only for the runs
+                # where it drew nothing: a batch run that redirected stderr used to read an
+                # empty figure and a silent log and had no way to tell that apart from a
+                # broken switch.  The exporter drops a None key, so a run that drew its
+                # envelopes gets no extra line at all.
+                "group_envelope_notice": render_result.get("group_envelope_notice"),
+                "modern_population_label_count": len(set(
+                    row["population"] for row in merged if row.get("is_modern_background")
+                )),
+                "figure_width_mm": render_result.get("figure_width_mm"),
+                "figure_height_mm": render_result.get("figure_height_mm"),
+                "publication_legend_columns": render_result.get("legend_columns"),
+                "raster_dpi": render_result.get("raster_dpi"),
+                # The equal-aspect claim (pdf_equal_aspect): what one PC unit costs on
+                # each axis, in points.  Two numbers, not a boolean, so a reader can
+                # check the figure is isotropic without opening it.
+                "points_per_pc_unit": render_result.get("points_per_pc_unit"),
+                # V3's reproducibility claim: adjustText's own default is a one-second
+                # clock, which places labels differently on a busy machine.  A number
+                # here means the pass was bounded by iterations instead.
+                "label_adjust_iter_budget": render_result.get("label_adjust_iter_budget"),
+                # What the figures actually got. *_config.yaml records what was asked
+                # for, so a view_3d run on a two-axis evec would read back as "true"
+                # while every figure stayed flat; this line is the one that says
+                # whether PC3 travelled.
+                "pc_axes_plotted": 3 if merged and "PC3" in merged[0] else 2,
+                **eigenvalue_provenance,
+            }
+
+            input_paths = {
+                "evec": args.evec,
+                "meta": meta_path,
+                "targets": args.targets,
+                "eval": eval_source,
+                "config": args.config,
+            }
+
+            generate_report_pdf(
+                output_files[2], output_files[1], merged, group_order, pop_order,
+                styles, eigvals, input_paths, output_files, config, project,
+                provenance=provenance, warning_sink=warnings.messages,
+            )
+            info("Generated report PDF")
+
+            write_yaml(output_files[4], config)
+            info("Wrote config")
+
+            # parse_args() receives the arguments without a program name, so slicing
+            # argv[1:] here dropped the first flag from the command recorded in README.
+            raw_argv = sys.argv[1:] if argv is None else argv
+            command = "python -m smartpca_viz" + (
+                " " + shlex.join(raw_argv) if raw_argv else ""
+            )
+            write_readme(
+                output_files[5],
+                project,
+                command,
+                config,
+                output_files,
+                third_axis="PC3" in csv_columns(merged),
+            )
+            info("Wrote README")
+
+            write_log(output_files[6], input_paths, out_dir, merged, warnings.messages, output_files,
+                      provenance=provenance)
+            info("Wrote log")
+
+        except Exception as exc:
+            # Any renderer/template failure used to escape as a traceback and
+            # leave a directory of unexplained, half-finished outputs.  A batch
+            # run redirects stderr, so record the failure in the run log too.
+            message = f"Rendering failed: {type(exc).__name__}: {exc}"
+            print(f"ERROR: {message}", file=sys.stderr)
+            try:
+                (out_dir / f"{project}_run.log").write_text(
+                    f"STATUS: FAILED\n{message}\nPartial outputs may remain in {out_dir}\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             return 1
-
-    # ── Process data ──────────────────────────────────────────
-    project = resolve_project_prefix(args.project, targets)
-    out_dir = args.out
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    merged, merge_warnings = merge_data(pca_rows, metadata, targets, config)
-    warnings.extend(merge_warnings)
-    info("Merged PCA data")
-
-    group_order, pop_order = build_orders(merged, pop_order, group_order)
-    styles, style_warnings = assign_styles(merged, group_order, pop_order, config)
-    warnings.extend(style_warnings)
-
-    # ── Generate outputs ──────────────────────────────────────
-    output_files = [
-        out_dir / f"{project}_pca_interactive.html",
-        out_dir / f"{project}_pca_plot.pdf",
-        out_dir / f"{project}_pca_report.pdf",
-        out_dir / f"{project}_pca_merged_data.csv",
-        out_dir / f"{project}_config.yaml",
-        out_dir / f"{project}_README.txt",
-        out_dir / f"{project}_run.log",
-    ]
-
-    write_merged_data(output_files[3], merged)
-    info("Wrote merged data")
-
-    kde_image = compute_kde_base64(merged, config)
-    if kde_image:
-        info("Computed KDE heatmap")
-
-    generate_interactive_html(
-        output_files[0], merged, group_order, pop_order, styles, eigvals, config, project,
-        kde_image=kde_image,
-    )
-    info("Generated interactive HTML")
-
-    # The PDF is always written and the SVG is the Nature sidecar, so only the
-    # bitmaps requested through output_formats need acting on here.
-    raster_paths, format_notes = raster_plot_paths(out_dir, project, config)
-    warnings.extend(format_notes)
-
-    render_result = generate_publication_pdf(
-        output_files[1], merged, group_order, pop_order, styles, eigvals, config, project,
-        raster_paths=raster_paths,
-    )
-    info(f"Generated publication PDF (renderer: {render_result.get('renderer', 'unknown')})")
-    for raster in raster_paths:
-        if raster.exists():
-            output_files.append(raster)
-            info(f"Wrote {raster.name}")
-    if render_result.get("figure_width_mm"):
-        info(
-            f"Figure measures {render_result['figure_width_mm']} x "
-            f"{render_result['figure_height_mm']} mm"
-        )
-        # Hand the measured width to the page that was already written, so its
-        # export control can promise a dpi that the raster actually delivers.
-        if record_print_width_mm(
-            output_files[0], render_result["figure_width_mm"]
-        ):
-            info("Recorded the measured figure width in the interactive HTML")
-
-    # Build provenance dict
-    from smartpca_viz.render_pdf import HAS_MATPLOTLIB
-    from smartpca_viz.render_matplotlib import HAS_SCIPY, HAS_ADJUSTTEXT
-    import sys as _sys
-    try:
-        import matplotlib as _mpl
-        _mpl_version = _mpl.__version__
-    except ImportError:
-        _mpl_version = None
-
-    provenance = {
-        "renderer": render_result.get("renderer", "unknown"),
-        "fallback_reason": render_result.get("fallback_reason"),
-        "matplotlib_version": _mpl_version,
-        "scipy_available": HAS_SCIPY,
-        "adjusttext_available": HAS_ADJUSTTEXT,
-        "python_version": _sys.version.split()[0],
-        "publication_svg_path": str(output_files[1].with_suffix(".svg"))
-            if config.get("pdf_style") == "nature" and config.get("publication_output_svg", True)
-            else None,
-        "modern_label_mode": config.get("modern_label_mode", "none"),
-        # The 95% envelope layer and this count are gated on the same flag, so a
-        # figure that drew no envelope can be explained from the log alone: zero
-        # here means the run was given no --modern-poplist to mark with.
-        "modern_background_samples": sum(
-            1 for row in merged if row.get("is_modern_background")
-        ),
-        # The same sentence the layer printed to stderr, but only for the runs
-        # where it drew nothing: a batch run that redirected stderr used to read an
-        # empty figure and a silent log and had no way to tell that apart from a
-        # broken switch.  The exporter drops a None key, so a run that drew its
-        # envelopes gets no extra line at all.
-        "group_envelope_notice": render_result.get("group_envelope_notice"),
-        "modern_population_label_count": len(set(
-            row["population"] for row in merged if row.get("is_modern_background")
-        )),
-        "figure_width_mm": render_result.get("figure_width_mm"),
-        "figure_height_mm": render_result.get("figure_height_mm"),
-        "publication_legend_columns": render_result.get("legend_columns"),
-        "raster_dpi": render_result.get("raster_dpi"),
-        # The equal-aspect claim (pdf_equal_aspect): what one PC unit costs on
-        # each axis, in points.  Two numbers, not a boolean, so a reader can
-        # check the figure is isotropic without opening it.
-        "points_per_pc_unit": render_result.get("points_per_pc_unit"),
-        # V3's reproducibility claim: adjustText's own default is a one-second
-        # clock, which places labels differently on a busy machine.  A number
-        # here means the pass was bounded by iterations instead.
-        "label_adjust_iter_budget": render_result.get("label_adjust_iter_budget"),
-        # What the figures actually got. *_config.yaml records what was asked
-        # for, so a view_3d run on a two-axis evec would read back as "true"
-        # while every figure stayed flat; this line is the one that says
-        # whether PC3 travelled.
-        "pc_axes_plotted": 3 if merged and "PC3" in merged[0] else 2,
-        **eigenvalue_provenance,
-    }
-
-    input_paths = {
-        "evec": args.evec,
-        "meta": meta_path,
-        "targets": args.targets,
-        "eval": eval_source,
-        "config": args.config,
-    }
-
-    generate_report_pdf(
-        output_files[2], output_files[1], merged, group_order, pop_order,
-        styles, eigvals, input_paths, output_files, config, project,
-        provenance=provenance, warning_sink=warnings.messages,
-    )
-    info("Generated report PDF")
-
-    write_yaml(output_files[4], config)
-    info("Wrote config")
-
-    # parse_args() receives the arguments without a program name, so slicing
-    # argv[1:] here dropped the first flag from the command recorded in README.
-    command = "python -m smartpca_viz " + " ".join(sys.argv[1:] if argv is None else argv)
-    write_readme(
-        output_files[5],
-        project,
-        command,
-        config,
-        output_files,
-        third_axis="PC3" in csv_columns(merged),
-    )
-    info("Wrote README")
-
-    write_log(output_files[6], input_paths, out_dir, merged, warnings.messages, output_files,
-              provenance=provenance)
-    info("Wrote log")
-
-    return 0
+        return 0
+    finally:
+        if auto_merged_meta_path is not None:
+            auto_merged_meta_path.unlink(missing_ok=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +52,10 @@ def raster_plot_paths(
     CLI and :class:`PCAVisualizer` call this so a config cannot mean one thing
     on the command line and another through the API.
     """
-    formats = [str(f).lower() for f in (config.get("output_formats") or ["pdf"])]
+    raw_formats = config.get("output_formats")
+    if raw_formats is None or not isinstance(raw_formats, list):
+        raw_formats = ["pdf"]
+    formats = [str(f).lower() for f in raw_formats]
     paths = [out_dir / f"{project}_pca_plot.{fmt}" for fmt in formats if fmt in RASTER_FORMATS]
     notes: list[str] = []
     if "svg" in formats and config.get("pdf_style") != "nature":
@@ -62,6 +66,26 @@ def raster_plot_paths(
     return paths, notes
 
 
+_CSV_TEXT_COLUMNS = frozenset({"sample_id", "population", "group", "target_label"})
+_CSV_FORMULA_PREFIXES = ("=", "@", "\t", "\r")
+
+
+def _escape_csv_cell(key: str, value: Any) -> Any:
+    """Neutralize spreadsheet formula prefixes in exported text columns."""
+    if key not in _CSV_TEXT_COLUMNS or not isinstance(value, str) or not value:
+        return value
+    if value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    if value[0] in ("+", "-"):
+        try:
+            parsed = float(value)
+        except ValueError:
+            return "'" + value
+        if not math.isfinite(parsed):
+            return "'" + value
+    return value
+
+
 def write_merged_data(path: Path, rows: list[dict[str, Any]]) -> None:
     """Write merged PCA data as CSV."""
     columns = csv_columns(rows)
@@ -69,7 +93,9 @@ def write_merged_data(path: Path, rows: list[dict[str, Any]]) -> None:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for row in rows:
-            writer.writerow({key: row.get(key, "") for key in columns})
+            writer.writerow(
+                {key: _escape_csv_cell(key, row.get(key, "")) for key in columns}
+            )
 
 
 def write_readme(

@@ -3,6 +3,8 @@
 面向 `smartpca` PCA 结果（`.evec` / `.eval`）的可视化工具，一次运行生成出版级静态图（Nature / SCI 风格 PDF、SVG、可选 PNG/TIFF）、多页统计报告 PDF、合并数据 CSV，以及单文件交互式 HTML（支持缩放、框选、图例拖拽与高亮、95% 置信椭圆、可选 PC1/PC2/PC3 3D 视图、可选 AI 助手面板）。
 
 > 当前分支（`pca-viz-tool-test`）基于 `smartpca_viz 2.0.0` 开发与测试。
+>
+> **示例交互式 HTML**：[examples/demo_pca_interactive.html](examples/demo_pca_interactive.html)（含 2D + 3D 视图与 KDE 热图，下载后用浏览器打开即可离线交互）。
 
 ---
 
